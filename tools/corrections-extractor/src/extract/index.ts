@@ -179,6 +179,22 @@ function withAllObjectivesMatched(
   return complete;
 }
 
+/**
+ * Drops triggerEnds taken from monster objectives credited without an NPC (medium confidence) for
+ * quests whose every objective was matched to an id: no objective is left that could be such a credit,
+ * so the sessions behind the triggerEnd just never targeted the NPC they killed.
+ */
+function withoutCreditsOfMatchedObjectives(
+  triggerEnds: Map<number, Fact<QuestTriggerEndValue>>,
+  objectives: Map<number, Fact<QuestObjectivesValue>>,
+): Map<number, Fact<QuestTriggerEndValue>> {
+  const kept = new Map<number, Fact<QuestTriggerEndValue>>();
+  for (const [questId, fact] of triggerEnds) {
+    if (fact.confidence !== "medium" || !objectives.has(questId)) kept.set(questId, fact);
+  }
+  return kept;
+}
+
 /** Drops facts whose merge decided not to export a value. */
 function onlyDefinedFacts<T>(facts: Map<number, Fact<T | undefined>>): Map<number, Fact<T>> {
   const out = new Map<number, Fact<T>>();
@@ -263,18 +279,22 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
     const mask = mergeRequiredRaces(fact.value, npcStarters, siblingFactions);
     if (mask !== undefined) requiredRacesFacts.set(questId, { ...fact, value: mask });
   }
+  const objectivesFacts = withAllObjectivesMatched(
+    field("objectives", mergeQuestObjectives),
+    aggregateScalarSummary(scalars.objectiveCount),
+  );
   const questRecords = emitQuestRecords({
     name: aggregateNewestScalarSummary(scalars.questName),
     questLevel: questLevelFacts,
     requiredLevel: field("requiredLevel", mergeRequiredLevel),
     zoneOrSort: zoneOrSortFacts,
-    objectives: withAllObjectivesMatched(
-      field("objectives", mergeQuestObjectives),
-      aggregateScalarSummary(scalars.objectiveCount),
-    ),
+    objectives: objectivesFacts,
     objectivesText: aggregateScalarSummary(scalars.objectivesText),
-    triggerEnd: field<QuestTriggerEndValue, ReturnType<typeof mergeQuestTriggerEnds>>("triggerEnd", (observations) =>
-      mergeQuestTriggerEnds(observations, zoneOrSortFacts.get(observations[0]?.entityId)?.value),
+    triggerEnd: withoutCreditsOfMatchedObjectives(
+      field<QuestTriggerEndValue, ReturnType<typeof mergeQuestTriggerEnds>>("triggerEnd", (observations) =>
+        mergeQuestTriggerEnds(observations, zoneOrSortFacts.get(observations[0]?.entityId)?.value),
+      ),
+      objectivesFacts,
     ),
     startedBy: startedByFacts,
     requiredRaces: requiredRacesFacts,
