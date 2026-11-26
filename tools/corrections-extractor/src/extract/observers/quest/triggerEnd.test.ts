@@ -175,4 +175,114 @@ describe("observeTriggerEnd", () => {
       },
     ]);
   });
+
+  describe("monster objectives completed without an NPC", () => {
+    const pouchObjective = (text: string, finished: boolean, numRequired = 1) => ({
+      type: "monster",
+      text,
+      finished,
+      numRequired,
+      numFulfilled: finished ? numRequired : 0,
+    });
+
+    function pouchSession(extra: SessionRecord["functions"] = {}): SessionRecord {
+      return makeSession({
+        GetLocale: { player: [{ t: 0, tp: 0, v: "enUS" }] },
+        "C_QuestLog.GetQuestObjectives": {
+          "33": [
+            { t: 5, tp: 5, v: [pouchObjective("0/1 Pouch thrown into the sea", false)] },
+            { t: 10, tp: 10, v: [pouchObjective("1/1 Pouch thrown into the sea", true)] },
+          ],
+        },
+        "C_Map.GetBestMapForUnit": { player: [{ t: 0, tp: 0, v: 1436 }] },
+        "C_Map.GetPlayerMapPosition": {
+          player: [
+            { t: 5, tp: 5, v: { x: 0.3, y: 0.3 } },
+            { t: 10, tp: 10, v: { x: 0.1548, y: 0.7044 } },
+          ],
+        },
+        ...extra,
+      });
+    }
+
+    it("should extract a single-credit monster objective at the completion position without its progress counter", () => {
+      expect(observeTriggerEnd(pouchSession())).toEqual([
+        {
+          entityId: 33,
+          value: ["Pouch thrown into the sea", { 40: [[15.48, 70.44]] }],
+          confidence: "medium",
+          provenance: { session: "test-session", t: 10 },
+        },
+      ]);
+    });
+
+    it("should strip a trailing progress counter", () => {
+      const session = pouchSession();
+      session.functions["C_QuestLog.GetQuestObjectives"] = {
+        "33": [
+          { t: 5, tp: 5, v: [pouchObjective("Pouch thrown into the sea: 0/1", false)] },
+          { t: 10, tp: 10, v: [pouchObjective("Pouch thrown into the sea: 1/1", true)] },
+        ],
+      };
+
+      expect(observeTriggerEnd(session).map((observation) => observation.value[0])).toEqual(["Pouch thrown into the sea"]);
+    });
+
+    it("should ignore monster objectives that need more than one credit", () => {
+      const session = pouchSession();
+      session.functions["C_QuestLog.GetQuestObjectives"] = {
+        "33": [
+          { t: 5, tp: 5, v: [pouchObjective("0/3 Pouch thrown into the sea", false, 3)] },
+          { t: 10, tp: 10, v: [pouchObjective("3/3 Pouch thrown into the sea", true, 3)] },
+        ],
+      };
+
+      expect(observeTriggerEnd(session)).toEqual([]);
+    });
+
+    it("should ignore monster objectives that are first seen already finished", () => {
+      const session = pouchSession();
+      session.functions["C_QuestLog.GetQuestObjectives"] = {
+        "33": [{ t: 10, tp: 10, v: [pouchObjective("1/1 Pouch thrown into the sea", true)] }],
+      };
+
+      expect(observeTriggerEnd(session)).toEqual([]);
+    });
+
+    it("should ignore kill objectives", () => {
+      const session = pouchSession();
+      session.functions["C_QuestLog.GetQuestObjectives"] = {
+        "33": [
+          { t: 5, tp: 5, v: [pouchObjective("0/1 Kobold Vermin slain", false)] },
+          { t: 10, tp: 10, v: [pouchObjective("1/1 Kobold Vermin slain", true)] },
+        ],
+      };
+
+      expect(observeTriggerEnd(session)).toEqual([]);
+    });
+
+    it("should ignore a monster objective whose name matches an NPC seen in the session", () => {
+      const session = pouchSession({
+        UnitGUID: { target: [{ t: 8, tp: 8, v: "Creature-0-5208-0-7-299-000123" }] },
+        UnitName: { target: [{ t: 8, tp: 8, v: { 1: "Pouch thrown into the sea", n: 1 } }] },
+      });
+
+      expect(observeTriggerEnd(session)).toEqual([]);
+    });
+
+    it("should ignore a monster objective whose name without its trailing verb matches an NPC seen in the session", () => {
+      const session = pouchSession({
+        UnitGUID: { target: [{ t: 8, tp: 8, v: "Creature-0-5208-0-7-299-000123" }] },
+        UnitName: { target: [{ t: 8, tp: 8, v: { 1: "Pouch thrown into the sea", n: 1 } }] },
+      });
+      session.functions["C_QuestLog.GetQuestObjectives"] = {
+        "33": [
+          { t: 5, tp: 5, v: [pouchObjective("0/1 Pouch thrown into the sea destroyed", false)] },
+          { t: 10, tp: 10, v: [pouchObjective("1/1 Pouch thrown into the sea destroyed", true)] },
+        ],
+      };
+
+      expect(observeTriggerEnd(session)).toEqual([]);
+    });
+  });
 });

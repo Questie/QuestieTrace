@@ -70,6 +70,11 @@ function normalizeName(name: string): string {
   return name.trim().toLocaleLowerCase();
 }
 
+/** Strip the objective's progress counter, in either the prefix ("0/1 Name") or suffix ("Name: 0/1") layout. */
+export function stripObjectiveProgress(text: string): string {
+  return text.replace(/^\s*\d+\s*\/\s*\d+\s*/, "").replace(/\s*:\s*\d+\s*\/\s*\d+\s*$/, "");
+}
+
 /**
  * Strip the objective's progress counter and, for kill objectives, a trailing
  * " slain" suffix. Real enUS Classic objective text uses two different
@@ -83,8 +88,7 @@ function normalizeName(name: string): string {
  * untouched.
  */
 function objectiveName(text: string, kind: ObjectiveKind): string | null {
-  const withoutPrefix = text.replace(/^\s*\d+\s*\/\s*\d+\s*/, "");
-  const withoutSuffix = withoutPrefix.replace(/\s*:\s*\d+\s*\/\s*\d+\s*$/, "");
+  const withoutSuffix = stripObjectiveProgress(text);
   const withoutKillSuffix = kind === "monster" ? withoutSuffix.replace(/\s+slain$/i, "") : withoutSuffix;
   const trimmed = withoutKillSuffix.trim();
   return trimmed.length > 0 ? trimmed : null;
@@ -206,6 +210,23 @@ function collectLinkEvidence(session: SessionRecord): Evidence[] {
     });
   }
   return evidence;
+}
+
+/** Normalized names of the NPCs the player targeted, moused over or talked to in the session. */
+export function observedNpcNames(session: SessionRecord): Set<string> {
+  return new Set(
+    collectUnitEvidence(session)
+      .filter((evidence) => evidence.kind === "npc")
+      .map((evidence) => normalizeName(evidence.name)),
+  );
+}
+
+/** Whether a monster objective's text names one of `npcNames`, also without a trailing past-tense verb. */
+export function monsterObjectiveNamesNpc(npcNames: Set<string>, text: string): boolean {
+  const name = objectiveName(text, "monster");
+  if (name === null) return false;
+  const shortName = nameWithoutTrailingVerb(name, "monster");
+  return npcNames.has(normalizeName(name)) || (shortName !== null && npcNames.has(normalizeName(shortName)));
 }
 
 function collectUnitEvidence(session: SessionRecord): Evidence[] {
