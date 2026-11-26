@@ -21,7 +21,7 @@
 
 import { emulate, getParamKeys, getStream } from "../../../core/emulator";
 import { getLocaleAt, playerPosAt, playerZoneAt, toQuestieMapPosition } from "../../probes";
-import { sessionLabel, type FieldObserver, type Observation } from "../../observation";
+import { sessionLabel, type Confidence, type FieldObserver, type Observation } from "../../observation";
 import { monsterObjectiveNamesNpc, observedNpcNames, stripObjectiveProgress } from "./objectives";
 
 export type QuestTriggerEndValue = [text: string, locations: Record<number, Array<[number, number]>>];
@@ -52,9 +52,11 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
     if (!Number.isFinite(questID)) continue;
 
     const stream = getStream(session, "C_QuestLog.GetQuestObjectives", questIdKey) ?? [];
-    // Objective text -> finished state of the previous positioned sample
-    // (undefined = not sampled before). Repeated completed samples are stale
-    // re-reads, not completions, so only the transition emits.
+    // Objective text -> finished state of the previous sample (undefined = not
+    // sampled before). Repeated completed samples are stale re-reads, not
+    // completions, so only the transition emits. A sample without a position
+    // only records an unfinished state: a completion in it is left for the
+    // next positioned sample to emit.
     const previousFinished = new Map<string, boolean | undefined>();
     const previousMonsterFinished = new Map<string, boolean | undefined>();
     let npcNames: Set<string> | undefined;
@@ -65,7 +67,17 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
 
       const zoneID = playerZoneAt(session, entry.t);
       const position = playerPosAt(session, entry.t);
-      if (zoneID === null || position === null) continue;
+      const positioned = zoneID !== null && position !== null;
+      const emit = (text: string, confidence: Confidence) => {
+        if (zoneID === null || position === null) return;
+        const questiePosition = toQuestieMapPosition(position);
+        observations.push({
+          entityId: questID,
+          value: [text, { [zoneID]: [[questiePosition.x, questiePosition.y]] }],
+          confidence,
+          provenance: { session: sessionLabel(session), t: entry.t },
+        });
+      };
 
       for (const objective of readObjectiveList(entry.v)) {
         if (objective.type === "monster") {
@@ -74,20 +86,14 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
           if (name.length === 0 || /\sslain$/i.test(name)) continue;
 
           const finished = objective.finished === true;
+          if (finished && !positioned) continue;
           const wasFinished = previousMonsterFinished.get(name);
           previousMonsterFinished.set(name, finished);
           if (!finished || wasFinished !== false) continue;
 
           npcNames ??= observedNpcNames(session);
           if (monsterObjectiveNamesNpc(npcNames, objective.text)) continue;
-
-          const questiePosition = toQuestieMapPosition(position);
-          observations.push({
-            entityId: questID,
-            value: [name, { [zoneID]: [[questiePosition.x, questiePosition.y]] }],
-            confidence: "medium",
-            provenance: { session: sessionLabel(session), t: entry.t },
-          });
+          emit(name, "medium");
           continue;
         }
         if (objective.type !== "event" || objective.finished === undefined) continue;
@@ -96,6 +102,7 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
         if (text.length === 0) continue;
 
         const finished = objective.finished === true;
+        if (finished && !positioned) continue;
         const wasFinished = previousFinished.get(text);
         previousFinished.set(text, finished);
 
@@ -104,14 +111,7 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
         // completed sample when the objective was never seen incomplete
         // (e.g. the trace starts with the objective already finished).
         if (wasFinished === true) continue;
-
-        const questiePosition = toQuestieMapPosition(position);
-        observations.push({
-          entityId: questID,
-          value: [text, { [zoneID]: [[questiePosition.x, questiePosition.y]] }],
-          confidence: wasFinished === false ? "high" : "low",
-          provenance: { session: sessionLabel(session), t: entry.t },
-        });
+        emit(text, wasFinished === false ? "high" : "low");
       }
     }
   }
