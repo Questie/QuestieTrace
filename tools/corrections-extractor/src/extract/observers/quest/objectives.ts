@@ -1,8 +1,8 @@
 // questKeys.objectives - Questie field 10, positional table
 // {creatureObjective, objectObjective, itemObjective, reputationObjective,
 // killCreditObjective, spellObjective}. Only the first four are populated
-// here, plus the reputation pair {faction, value} at position 4; the others are
-// never written (see merge/quest/objectives.ts).
+// here, the reputation one as a {faction, value} pair; the others are never
+// written (see merge/quest/objectives.ts).
 //
 // C_QuestLog.GetQuestObjectives exposes the objective type, display text, and
 // progress, but not the entity IDs required by Questie. This observer matches

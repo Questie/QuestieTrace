@@ -187,7 +187,7 @@ export function writeQuestieCorrectionsLua(
       if (isFieldExcluded(fieldName)) continue;
       const value = record![fieldName];
       let rendered: string;
-      // Quest objectives use a positional 3-element table: {creatureObj, objectObj, itemObj, reputationObj}.
+      // Quest objectives use a positional 4-element table: {creatureObj, objectObj, itemObj, reputationObj}.
       // Missing positions become nil so indices line up (e.g. only items → {nil,nil,{{id}}}).
       // Each objective ID must be wrapped in its own table: {{id1},{id2},...}
       if (fieldName === "objectives" && typeof value === "object" && value !== null && !Array.isArray(value)) {
