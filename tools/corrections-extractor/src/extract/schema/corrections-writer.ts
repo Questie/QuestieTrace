@@ -187,17 +187,19 @@ export function writeQuestieCorrectionsLua(
       if (isFieldExcluded(fieldName)) continue;
       const value = record![fieldName];
       let rendered: string;
-      // Quest objectives use a positional 3-element table: {creatureObj, objectObj, itemObj}.
+      // Quest objectives use a positional 3-element table: {creatureObj, objectObj, itemObj, reputationObj}.
       // Missing positions become nil so indices line up (e.g. only items → {nil,nil,{{id}}}).
       // Each objective ID must be wrapped in its own table: {{id1},{id2},...}
       if (fieldName === "objectives" && typeof value === "object" && value !== null && !Array.isArray(value)) {
         const obj = value as Record<number, number[]>;
-        const positions: (number[] | null)[] = [obj[1] ?? null, obj[2] ?? null, obj[3] ?? null];
+        const positions: (number[] | null)[] = [obj[1] ?? null, obj[2] ?? null, obj[3] ?? null, obj[4] ?? null];
         // Drop trailing nulls only if at least one position is filled
         while (positions.length > 1 && positions[positions.length - 1] === null) {
           positions.pop();
         }
-        const renderedPositions = positions.map((p) => p === null ? "nil" : `{${p.map((id) => `{${id}}`).join(",")}}`,
+        // Position 4 (reputation) is a single {faction, value} pair, not a list of ids.
+        const renderedPositions = positions.map((p, i) =>
+          p === null ? "nil" : i === 3 ? `{${p.join(",")}}` : `{${p.map((id) => `{${id}}`).join(",")}}`,
         );
         rendered = `{${renderedPositions.join(",")}}`;
       } else {rendered = luaValue(value);
