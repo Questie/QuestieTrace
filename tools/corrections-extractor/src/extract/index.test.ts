@@ -424,6 +424,56 @@ describe("extractAll (quest/item/object entities)", () => {
     // zoneOrSort not extracted in tests due to CSV loading limitations
     expect(questFixes).toContain('[questKeys.triggerEnd] = {"Light the campfire",{[40]={{56.11,61.64}}}},');
   });
+
+  describe("triggerEnd of monster objectives credited without an NPC", () => {
+    const objective = (text: string, finished: boolean) => ({ type: "monster", text, finished, numRequired: 1, numFulfilled: finished ? 1 : 0 });
+
+    function creditSession(text: string, unit?: { guid: string; name: string }) {
+      return makeForeverSession({
+        "C_QuestLog.GetQuestObjectives": {
+          "96659": [apiSample(8, 8, [objective(`0/1 ${text}`, false)]), apiSample(12, 12, [objective(`1/1 ${text}`, true)])],
+        },
+        "C_Map.GetBestMapForUnit": { player: [apiSample(0, 0, 1436)] },
+        "C_Map.GetPlayerMapPosition": { player: [apiSample(12, 12, { x: 0.5611, y: 0.6164 })] },
+        ...(unit && {
+          UnitGUID: { target: [apiSample(10, 10, unit.guid)] },
+          UnitName: { target: [apiSample(10, 10, { 1: unit.name, n: 1 })] },
+        }),
+      });
+    }
+
+    const extract = (sessions: SessionRecord[]) =>
+      extractAll(sessions, { sourceFileNames: ["test.lua"], maxIds: { npc: 0, quest: 0, item: 0, object: 0 } }).questFixes;
+
+    it("should export the completion position when no session matched the objective to an NPC", () => {
+      expect(extract([creditSession("Pouch thrown into the sea")])).toContain(
+        '[questKeys.triggerEnd] = {"Pouch thrown into the sea",{[40]={{56.11,61.64}}}},',
+      );
+    });
+
+    it("should not export it when another session matched every objective of the quest", () => {
+      // The first session never targets the Thug, so it alone yields the credit triggerEnd.
+      const fixes = extract([
+        creditSession("Defias Thug"),
+        creditSession("Defias Thug", { guid: "Creature-0-5208-0-7-299-000123", name: "Defias Thug" }),
+      ]);
+
+      expect(fixes).toContain("[questKeys.objectives] = {{{299}}},");
+      expect(fixes).not.toContain("questKeys.triggerEnd");
+    });
+
+    it("should export it when another objective of the quest stays unmatched", () => {
+      const session = creditSession("Pouch thrown into the sea", { guid: "Creature-0-5208-0-7-299-000123", name: "Defias Thug" });
+      session.functions["C_QuestLog.GetQuestObjectives"] = {
+        "96659": [
+          apiSample(8, 8, [objective("0/1 Pouch thrown into the sea", false), { type: "monster", text: "0/5 Defias Thug slain", finished: false, numRequired: 5 }]),
+          apiSample(12, 12, [objective("1/1 Pouch thrown into the sea", true), { type: "monster", text: "0/5 Defias Thug slain", finished: false, numRequired: 5 }]),
+        ],
+      };
+
+      expect(extract([session])).toContain('[questKeys.triggerEnd] = {"Pouch thrown into the sea",{[40]={{56.11,61.64}}}},');
+    });
+  });
 });
 
 describe("extractAll interfaceVersion filtering", () => {
