@@ -8,6 +8,9 @@
 // finished state long after the actual completion, so a location is recorded
 // only on an objective's incomplete->complete transition - or, when the
 // objective is first seen already finished, on that first completed sample.
+// That sample usually comes from the session start, so its position is where
+// the player logged in: it gets low confidence and only counts for quests
+// without an observed transition.
 //
 // Some objectives of type "monster" are credited without any NPC being
 // interacted with (Blizzard uses invisible credit NPCs, e.g. "0/1 Pouch of Tomb
@@ -106,7 +109,7 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
         observations.push({
           entityId: questID,
           value: [text, { [zoneID]: [[questiePosition.x, questiePosition.y]] }],
-          confidence: "high",
+          confidence: wasFinished === false ? "high" : "low",
           provenance: { session: sessionLabel(session), t: entry.t },
         });
       }

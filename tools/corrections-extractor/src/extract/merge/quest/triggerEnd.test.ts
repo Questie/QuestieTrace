@@ -73,4 +73,15 @@ describe("mergeQuestTriggerEnds", () => {
   it("should return no location when there are no samples", () => {
     expect(mergeQuestTriggerEnds([])).toEqual(["", {}]);
   });
+
+  it("should only use the samples of the highest confidence", () => {
+    expect(
+      mergeQuestTriggerEnds([
+        { ...base, value: ["Light the campfire", { 40: [[56.11, 61.64]] }], provenance: { session: "test", t: 10 } },
+        { ...base, confidence: "medium", value: ["Pouch thrown into the sea", { 45: [[15.48, 70.44]] }], provenance: { session: "test", t: 20 } },
+        { ...base, confidence: "low", value: ["Light the campfire", { 12: [[30, 40]] }], provenance: { session: "test", t: 30 } },
+        { ...base, confidence: "low", value: ["Light the campfire", { 12: [[30, 40]] }], provenance: { session: "test", t: 40 } },
+      ]),
+    ).toEqual(["Light the campfire", { 40: [[56.11, 61.64]] }]);
+  });
 });

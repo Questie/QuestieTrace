@@ -1,5 +1,6 @@
 // questKeys.triggerEnd - Questie field 9. Observed in observers/quest/triggerEnd.ts.
 
+import { highestConfidence } from "../../aggregate";
 import type { Observation } from "../../observation";
 import type { QuestTriggerEndValue } from "../../observers/quest/triggerEnd";
 
@@ -20,6 +21,9 @@ interface ZoneTally {
  * Questie's triggerEnd carries exactly one zone with exactly one coordinate
  * pair, so the merge always produces `[text, { [zone]: [[x, y]] }]`:
  *
+ * 0. Only samples of the highest confidence are considered: event objectives
+ *    seen completing beat credited monster objectives, and both beat event
+ *    objectives first seen already completed (usually the login position).
  * 1. Only samples sharing the winning text are considered (same rule as
  *    before; the merge is still per-entity, so cross-quest text cannot leak).
  * 2. The zone is picked once for the whole merge: the quest's zoneOrSort zone
@@ -34,6 +38,8 @@ export function mergeQuestTriggerEnds(
   observations: Observation<QuestTriggerEndValue>[],
   preferredZone?: number,
 ): QuestTriggerEndValue {
+  const confidence = highestConfidence(observations);
+  observations = observations.filter((observation) => observation.confidence === confidence);
   const latestText = [...observations]
     .sort((a, b) => b.provenance.t - a.provenance.t)
     .find((observation) => observation.value[0].trim().length > 0)?.value[0];
