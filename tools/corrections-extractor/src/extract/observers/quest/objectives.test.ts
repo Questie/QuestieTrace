@@ -407,4 +407,38 @@ describe("observeObjectives", () => {
       ]);
     }
   });
+
+  describe("reputation objectives", () => {
+    const sessionWith = (text: string, locale = "enUS") =>
+      makeSession({
+        GetLocale: { player: [{ t: 0, tp: 0, v: locale }] },
+        "C_QuestLog.GetQuestObjectives": { "92743": [{ t: 3, tp: 3, v: [{ type: "reputation", text }] }] },
+      });
+
+    it("should match the required standing and faction of a progress text", () => {
+      const text = "Friendly / Friendly Magram Clan Centaur";
+
+      expect(observeObjectives(sessionWith(text))[0].value).toEqual([
+        { kind: "reputation", name: text, text, id: 93, value: 3000, index: 0 },
+      ]);
+    });
+
+    it("should ignore the player's current standing", () => {
+      const text = "Honored / Friendly Magram Clan Centaur";
+
+      expect(observeObjectives(sessionWith(text))[0].value[0]).toMatchObject({ id: 93, value: 3000 });
+    });
+
+    it("should match the no-progress text", () => {
+      expect(observeObjectives(sessionWith("Honored Gelkis Clan Centaur"))[0].value[0]).toMatchObject({ id: 92, value: 9000 });
+    });
+
+    it("should skip an unknown faction", () => {
+      expect(observeObjectives(sessionWith("Friendly / Friendly Nobody"))).toEqual([]);
+    });
+
+    it("should skip standings without a known value", () => {
+      expect(observeObjectives(sessionWith("Neutral / Neutral Magram Clan Centaur"))).toEqual([]);
+    });
+  });
 });

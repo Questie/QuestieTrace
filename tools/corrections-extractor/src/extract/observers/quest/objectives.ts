@@ -1,7 +1,8 @@
 // questKeys.objectives - Questie field 10, positional table
 // {creatureObjective, objectObjective, itemObjective, reputationObjective,
-// killCreditObjective, spellObjective}. Only the first three are populated
-// here; the remaining positions are never written (see merge/quest/objectives.ts).
+// killCreditObjective, spellObjective}. Only the first four are populated
+// here, plus the reputation pair {faction, value} at position 4; the others are
+// never written (see merge/quest/objectives.ts).
 //
 // C_QuestLog.GetQuestObjectives exposes the objective type, display text, and
 // progress, but not the entity IDs required by Questie. This observer matches
@@ -28,15 +29,19 @@ import type { FunctionStreamEntry, SessionRecord } from "../../../core/types";
 import { getLocaleAt, unitNameAt } from "../../probes";
 import { parseGuid } from "../../guid";
 import { parseItemLink } from "../../itemLink";
+import { factionIdForName } from "../../resources/faction";
 import { sessionLabel, type FieldObserver, type Observation } from "../../observation";
 
-export type ObjectiveKind = "item" | "monster" | "object";
+export type ObjectiveKind = "item" | "monster" | "object" | "reputation";
 
 export interface ObjectiveMatch {
   kind: ObjectiveKind;
   name: string;
   text: string;
+  /** Entity id; the faction id for reputation objectives. */
   id: number;
+  /** Reputation objectives only: the standing value required with the faction. */
+  value?: number;
   /** Position in the C_QuestLog.GetQuestObjectives result (0-based). */
   index: number;
 }
@@ -106,7 +111,33 @@ function nameWithoutTrailingVerb(name: string, kind: ObjectiveKind): string | nu
   return stripped.length > 0 && stripped !== name ? stripped : null;
 }
 
+// Standing thresholds as written in Questie's reputationObjective. Standings
+// without an entry (e.g. Neutral, hostile ones) are not exported.
+const STANDING_VALUES: Array<[label: string, value: number]> = [
+  ["Friendly", 3000],
+  ["Honored", 9000],
+  ["Revered", 21000],
+  ["Exalted", 42000],
+];
+
+/**
+ * Blizzard's QUEST_FACTION_NEEDED is "%2$s / %3$s %1$s" (current standing /
+ * required standing + faction name) and QUEST_FACTION_NEEDED_NOPROGRESS is
+ * "%2$s %1$s". The current standing depends on the player, so only the
+ * required one is read.
+ */
+function parseReputationObjective(text: string): { faction: number; value: number } | null {
+  const required = text.includes(" / ") ? text.slice(text.indexOf(" / ") + 3) : text;
+  for (const [label, value] of STANDING_VALUES) {
+    if (!required.toLocaleLowerCase().startsWith(`${label.toLocaleLowerCase()} `)) continue;
+    const faction = factionIdForName(required.slice(label.length + 1));
+    return faction === null ? null : { faction, value };
+  }
+  return null;
+}
+
 function objectiveKind(type: unknown): ObjectiveKind | null {
+  if (type === "reputation") return "reputation";
   if (type === "item") return "item";
   if (type === "monster") return "monster";
   if (type === "object") return "object";
@@ -308,6 +339,11 @@ export const observeObjectives: FieldObserver<ObjectiveMatch[]> = (session) => {
         if (!isRawObjective(rawObjective)) continue;
         const kind = objectiveKind(rawObjective.type);
         const text = typeof rawObjective.text === "string" ? rawObjective.text : null;
+        if (kind === "reputation") {
+          const reputation = text ? parseReputationObjective(text) : null;
+          if (text && reputation) matches.push({ kind, name: text, text, id: reputation.faction, value: reputation.value, index });
+          continue;
+        }
         const name = kind && text ? objectiveName(text, kind) : null;
         if (!kind || !text || !name) continue;
 

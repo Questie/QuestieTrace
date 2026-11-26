@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ObjectiveMatch } from "../../observers/quest/objectives";
-import { CREATURE_OBJECTIVE_INDEX, ITEM_OBJECTIVE_INDEX, OBJECT_OBJECTIVE_INDEX, mergeQuestObjectives } from "./objectives";
+import { CREATURE_OBJECTIVE_INDEX, ITEM_OBJECTIVE_INDEX, OBJECT_OBJECTIVE_INDEX, REPUTATION_OBJECTIVE_INDEX, mergeQuestObjectives } from "./objectives";
 
 describe("mergeQuestObjectives", () => {
   function obs(value: ObjectiveMatch[], t = 1, session = "s") {
@@ -101,5 +101,27 @@ describe("mergeQuestObjectives", () => {
     expect(result[CREATURE_OBJECTIVE_INDEX]).toEqual([200, 100]);
     expect(result[OBJECT_OBJECTIVE_INDEX]).toEqual([100, 200]);
     expect(result[ITEM_OBJECTIVE_INDEX]).toEqual([300, 100]);
+  });
+
+  describe("reputation objective", () => {
+    const reputation = (id: number, value: number): ObjectiveMatch => ({
+      kind: "reputation", name: "Friendly Magram Clan Centaur", text: "Friendly / Friendly Magram Clan Centaur", id, value, index: 1,
+    });
+
+    it("should emit the faction and value pair next to other objectives", () => {
+      const result = mergeQuestObjectives([obs([item(254392, 0), reputation(93, 3000)])]);
+
+      expect(result).toEqual({ [ITEM_OBJECTIVE_INDEX]: [254392], [REPUTATION_OBJECTIVE_INDEX]: [93, 3000] });
+    });
+
+    it("should pick the pair seen in the most sessions", () => {
+      const result = mergeQuestObjectives([
+        obs([reputation(93, 9000)], 1, "a"),
+        obs([reputation(93, 3000)], 2, "b"),
+        obs([reputation(93, 3000)], 3, "c"),
+      ]);
+
+      expect(result[REPUTATION_OBJECTIVE_INDEX]).toEqual([93, 3000]);
+    });
   });
 });

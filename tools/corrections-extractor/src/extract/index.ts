@@ -13,7 +13,13 @@
 
 import type { SessionRecord } from "../core/types";
 import { aggregateAgreedScalarSummary, aggregateNewestScalarSummary, highestConfidence, aggregateScalarSummary, addScalarGroup, addToScalarSummary, type Fact, type ScalarGroup, type ScalarSummary } from "./aggregate";
-import type { QuestObjectivesValue } from "./merge/quest/objectives";
+import {
+  CREATURE_OBJECTIVE_INDEX,
+  ITEM_OBJECTIVE_INDEX,
+  OBJECT_OBJECTIVE_INDEX,
+  REPUTATION_OBJECTIVE_INDEX,
+  type QuestObjectivesValue,
+} from "./merge/quest/objectives";
 import type { Observation } from "./observation";
 import { ObservationStore } from "./observation-store";
 import { emitItemRecords } from "./emit/item";
@@ -163,7 +169,11 @@ function withAllObjectivesMatched(
 ): Map<number, Fact<QuestObjectivesValue>> {
   const complete = new Map<number, Fact<QuestObjectivesValue>>();
   for (const [questId, fact] of objectives) {
-    const matched = Object.values(fact.value).reduce((sum, ids) => sum + ids.length, 0);
+    const matched =
+      (fact.value[CREATURE_OBJECTIVE_INDEX]?.length ?? 0) +
+      (fact.value[OBJECT_OBJECTIVE_INDEX]?.length ?? 0) +
+      (fact.value[ITEM_OBJECTIVE_INDEX]?.length ?? 0) +
+      (fact.value[REPUTATION_OBJECTIVE_INDEX] ? 1 : 0);
     if (matched === objectiveCounts.get(questId)?.value) complete.set(questId, fact);
   }
   return complete;
