@@ -137,12 +137,12 @@ describe("observeTriggerEnd", () => {
     ]);
   });
 
-  it("should track each objective's state independently and skip samples without position data", () => {
+  it("should track each objective's state independently and remember the state of samples without position data", () => {
     const session = makeSession({
       "C_QuestLog.GetQuestObjectives": {
         "33": [
-          // No position at t=5: the incomplete state must NOT be remembered,
-          // so the completed sample at t=10 is a first sighting and emits.
+          // No position at t=5: nothing is emitted there, but the incomplete
+          // state is remembered, so the sample at t=10 is a transition.
           { t: 5, tp: 5, v: [{ type: "event", text: "Unpositioned", finished: false }] },
           { t: 10, tp: 10, v: [{ type: "event", text: "Unpositioned", finished: true }] },
           // A different objective reaching completion in the same stream.
@@ -164,7 +164,7 @@ describe("observeTriggerEnd", () => {
       {
         entityId: 33,
         value: ["Unpositioned", { 40: [[30, 40]] }],
-        confidence: "low",
+        confidence: "high",
         provenance: { session: "test-session", t: 10 },
       },
       {
@@ -226,6 +226,33 @@ describe("observeTriggerEnd", () => {
       };
 
       expect(observeTriggerEnd(session).map((observation) => observation.value[0])).toEqual(["Pouch thrown into the sea"]);
+    });
+
+    it("should remember the unfinished state of a sample without position data", () => {
+      const session = pouchSession();
+      session.functions["C_Map.GetPlayerMapPosition"] = { player: [{ t: 10, tp: 10, v: { x: 0.1548, y: 0.7044 } }] };
+
+      expect(observeTriggerEnd(session).map((observation) => [observation.provenance.t, observation.confidence])).toEqual([[10, "medium"]]);
+    });
+
+    it("should emit a completion first sampled without position data at the next positioned sample", () => {
+      const session = pouchSession();
+      session.functions["C_QuestLog.GetQuestObjectives"] = {
+        "33": [
+          { t: 5, tp: 5, v: [pouchObjective("0/1 Pouch thrown into the sea", false)] },
+          { t: 8, tp: 8, v: [pouchObjective("1/1 Pouch thrown into the sea", true)] },
+          { t: 10, tp: 10, v: [pouchObjective("1/1 Pouch thrown into the sea", true)] },
+        ],
+      };
+      session.functions["C_Map.GetBestMapForUnit"] = {
+        player: [
+          { t: 0, tp: 0, v: 1436 },
+          { t: 8, tp: 8, v: null },
+          { t: 10, tp: 10, v: 1436 },
+        ],
+      };
+
+      expect(observeTriggerEnd(session).map((observation) => observation.provenance.t)).toEqual([10]);
     });
 
     it("should ignore monster objectives that need more than one credit", () => {
