@@ -46,6 +46,7 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
   const observations: Observation<QuestTriggerEndValue>[] = [];
   const objectivesRoot = session.functions["C_QuestLog.GetQuestObjectives"];
   if (!objectivesRoot || Array.isArray(objectivesRoot)) return observations;
+  let npcNames: Set<string> | undefined;
 
   for (const questIdKey of getParamKeys(objectivesRoot)) {
     const questID = Number(questIdKey);
@@ -59,7 +60,6 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
     // next positioned sample to emit.
     const previousFinished = new Map<string, boolean | undefined>();
     const previousMonsterFinished = new Map<string, boolean | undefined>();
-    let npcNames: Set<string> | undefined;
 
     for (const entry of stream) {
       const locale = getLocaleAt(session, entry.t);
