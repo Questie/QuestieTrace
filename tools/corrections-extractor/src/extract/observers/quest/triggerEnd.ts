@@ -8,10 +8,18 @@
 // finished state long after the actual completion, so a location is recorded
 // only on an objective's incomplete->complete transition - or, when the
 // objective is first seen already finished, on that first completed sample.
+//
+// Some objectives of type "monster" are credited without any NPC being
+// interacted with (Blizzard uses invisible credit NPCs, e.g. "0/1 Pouch of Tomb
+// Dust thrown into the sea behind Stromgarde"). Their name matches no NPC the
+// player ever saw, so they are exported here too, at medium confidence. Only a
+// single-credit objective (numRequired 1) that is seen turning finished counts:
+// a first completed sample says nothing about where the player was.
 
 import { emulate, getParamKeys, getStream } from "../../../core/emulator";
 import { getLocaleAt, playerPosAt, playerZoneAt, toQuestieMapPosition } from "../../probes";
 import { sessionLabel, type FieldObserver, type Observation } from "../../observation";
+import { monsterObjectiveNamesNpc, observedNpcNames, stripObjectiveProgress } from "./objectives";
 
 export type QuestTriggerEndValue = [text: string, locations: Record<number, Array<[number, number]>>];
 
@@ -19,6 +27,7 @@ interface RawObjective {
   type?: unknown;
   text?: unknown;
   finished?: unknown;
+  numRequired?: unknown;
 }
 
 function readObjectiveList(value: unknown): RawObjective[] {
@@ -44,6 +53,8 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
     // (undefined = not sampled before). Repeated completed samples are stale
     // re-reads, not completions, so only the transition emits.
     const previousFinished = new Map<string, boolean | undefined>();
+    const previousMonsterFinished = new Map<string, boolean | undefined>();
+    let npcNames: Set<string> | undefined;
 
     for (const entry of stream) {
       const locale = getLocaleAt(session, entry.t);
@@ -54,6 +65,28 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
       if (zoneID === null || position === null) continue;
 
       for (const objective of readObjectiveList(entry.v)) {
+        if (objective.type === "monster") {
+          if (objective.numRequired !== 1 || objective.finished === undefined || typeof objective.text !== "string") continue;
+          const name = stripObjectiveProgress(objective.text).trim();
+          if (name.length === 0 || /\sslain$/i.test(name)) continue;
+
+          const finished = objective.finished === true;
+          const wasFinished = previousMonsterFinished.get(name);
+          previousMonsterFinished.set(name, finished);
+          if (!finished || wasFinished !== false) continue;
+
+          npcNames ??= observedNpcNames(session);
+          if (monsterObjectiveNamesNpc(npcNames, objective.text)) continue;
+
+          const questiePosition = toQuestieMapPosition(position);
+          observations.push({
+            entityId: questID,
+            value: [name, { [zoneID]: [[questiePosition.x, questiePosition.y]] }],
+            confidence: "medium",
+            provenance: { session: sessionLabel(session), t: entry.t },
+          });
+          continue;
+        }
         if (objective.type !== "event" || objective.finished === undefined) continue;
         if (typeof objective.text !== "string") continue;
         const text = objective.text.trim();
