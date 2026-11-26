@@ -211,6 +211,22 @@ describe("writeQuestieCorrectionsLua", () => {
     expect(lua).toContain("[questKeys.objectives] = {{{504},{95}},{{589}}},");
   });
 
+  it("should render a reputation objective as a single {faction, value} pair", () => {
+    const records = new Map([[92743, { objectives: { 3: [254392], 4: [93, 3000] } }]]);
+
+    const lua = writeQuestieCorrectionsLua("ForeverQuestTraces", "questKeys", records, header);
+
+    expect(lua).toContain("[questKeys.objectives] = {nil,nil,{{254392}},{93,3000}},");
+  });
+
+  it("should render a reputation-only objective with leading nils", () => {
+    const records = new Map([[1, { objectives: { 4: [93, 3000] } }]]);
+
+    const lua = writeQuestieCorrectionsLua("ForeverQuestTraces", "questKeys", records, header);
+
+    expect(lua).toContain("[questKeys.objectives] = {nil,nil,nil,{93,3000}},");
+  });
+
   it("should render item npcDrops and objectDrops with _add suffix", () => {
     const records = new Map([
       [
