@@ -19,7 +19,7 @@ function makeSession(functions: SessionRecord["functions"]): SessionRecord {
 }
 
 describe("observeTriggerEnd", () => {
-  it("should extract a completed event objective at the player's map position", () => {
+  it("should extract an event objective first seen completed at the player's map position at low confidence", () => {
     const session = makeSession({
       "C_QuestLog.GetQuestObjectives": {
         "33": [
@@ -38,7 +38,7 @@ describe("observeTriggerEnd", () => {
       {
         entityId: 33,
         value: ["Light the campfire", { 40: [[56.11, 61.64]] }],
-        confidence: "high",
+        confidence: "low",
         provenance: { session: "test-session", t: 10 },
       },
     ]);
@@ -110,7 +110,7 @@ describe("observeTriggerEnd", () => {
     ]);
   });
 
-  it("should keep the first completed sample when the objective is finished from the first positioned sample on", () => {
+  it("should keep the first completed sample at low confidence when the objective is finished from the first positioned sample on", () => {
     const session = makeSession({
       "C_QuestLog.GetQuestObjectives": {
         "33": [
@@ -131,7 +131,7 @@ describe("observeTriggerEnd", () => {
       {
         entityId: 33,
         value: ["Light the campfire", { 40: [[56.11, 61.64]] }],
-        confidence: "high",
+        confidence: "low",
         provenance: { session: "test-session", t: 10 },
       },
     ]);
@@ -164,7 +164,7 @@ describe("observeTriggerEnd", () => {
       {
         entityId: 33,
         value: ["Unpositioned", { 40: [[30, 40]] }],
-        confidence: "high",
+        confidence: "low",
         provenance: { session: "test-session", t: 10 },
       },
       {
