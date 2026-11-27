@@ -496,7 +496,7 @@ describe("observeObjectives", () => {
     });
 
     it("should not match NPCs hovered more than 30 seconds before the objective completed", () => {
-      const session = talkSession("Speak with Elrick and learn more", [[25, 221575, "Elrick"]]);
+      const session = talkSession("Speak with Elrick and learn more", [[25, 221575, "Elrick Stormhand"]]);
       session.functions["C_QuestLog.GetQuestObjectives"] = {
         "33": [
           { t: 5, tp: 5, v: [talk("Speak with Elrick and learn more", false)] },
@@ -508,7 +508,7 @@ describe("observeObjectives", () => {
     });
 
     it("should not match NPCs hovered before the previous objective sample", () => {
-      const session = talkSession("Speak with Elrick and learn more", [[14, 221575, "Elrick"]]);
+      const session = talkSession("Speak with Elrick and learn more", [[14, 221575, "Elrick Stormhand"]]);
       session.functions["C_QuestLog.GetQuestObjectives"] = {
         "33": [
           { t: 15, tp: 15, v: [talk("Speak with Elrick and learn more", false)] },
@@ -520,8 +520,8 @@ describe("observeObjectives", () => {
     });
 
     it("should prefer the NPC seen last when several share as many words with the text", () => {
-      const session = talkSession("Speak with Talaanis Shadowsong", [
-        [15, 1, "Talaanis Shadowsong"],
+      const session = talkSession("Speak with Talaanis", [
+        [15, 1, "Talaanis Brightleaf"],
         [18, 2, "Talaanis Shadowsong"],
       ]);
 
@@ -530,6 +530,36 @@ describe("observeObjectives", () => {
 
     it("should not treat objectives with other verbs as talk objectives", () => {
       expect(matchesOf(talkSession("Obtain Instructions from Nazgrel", [[19, 3230, "Nazgrel"]]))).toEqual([]);
+    });
+
+    it("should match the NPC whose full name the text has, seen anywhere in the session", () => {
+      // Rathiril gives the quest and speaks for about 40 seconds before the objective completes.
+      const session = talkSession("Listen to Rathiril Sunlance", [[1, 251903, "Rathiril Sunlance"]]);
+
+      expect(matchesOf(session)[0]?.[0]).toMatchObject({ id: 251903, icon: "event" });
+    });
+
+    it("should prefer the NPC whose full name the text has over one seen closer to the completion", () => {
+      const session = talkSession("Report to Shari Stilwell in Brill", [
+        [1, 246152, "Shari Stilwell"],
+        [19, 2, "Brill Innkeeper"],
+      ]);
+
+      expect(matchesOf(session)[0]?.[0]?.id).toEqual(246152);
+    });
+
+    it("should take the sighting closest before the completion among NPCs of the same name", () => {
+      const session = talkSession("Speak with Lady Sylvanas Windrunner", [
+        [1, 10181, "Lady Sylvanas Windrunner"],
+        [3, 999, "Lady Sylvanas Windrunner"],
+        [25, 1, "Lady Sylvanas Windrunner"],
+      ]);
+
+      expect(matchesOf(session)[0]?.[0]?.id).toEqual(999);
+    });
+
+    it("should only match one-word names seen right before the completion", () => {
+      expect(matchesOf(talkSession("Speak with the Peasant", [[1, 251320, "Peasant"]]))).toEqual([]);
     });
   });
 });

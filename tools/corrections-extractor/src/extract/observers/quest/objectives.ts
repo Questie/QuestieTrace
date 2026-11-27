@@ -325,7 +325,10 @@ function candidateForObjective(objective: { kind: ObjectiveKind; name: string },
 }
 
 // Talk objectives are "monster" objectives credited by talking to an NPC, e.g. "0/1 Speak with
-// Elrick and learn more" or "0/1 Elder Mistpaw met". Their text is no NPC name, so the NPC is the
+// Elrick and learn more" or "0/1 Elder Mistpaw met". Their text is no NPC name. When it has the
+// full name (two or more words) of an NPC seen in the session before the completion ("Listen to
+// Rathiril Sunlance"), that NPC is matched: a quest giver can speak for a while after the quest
+// was accepted. Otherwise the NPC is the
 // one the player had the mouse over (or targeted, or talked to) right before the objective
 // completed whose name shares the most words with the text. On real traces, that NPC is recorded
 // mostly within 8 seconds before the completion, but up to 20 seconds when the dialog was read.
@@ -350,27 +353,64 @@ function nameWords(text: string): string[] {
     .filter((word) => word.length >= 3 && !NAME_STOPWORDS.has(word));
 }
 
-/** The NPC seen between `from` and `to` whose name shares the most words with `text`; the latest on ties. */
-function talkPartner(session: SessionRecord, text: string, from: number, to: number): { id: number; name: string } | null {
-  const textWords = new Set(nameWords(text));
-  let best: { id: number; name: string; score: number; t: number } | null = null;
+interface NpcSighting {
+  id: number;
+  name: string;
+  t: number;
+}
+
+/** Every NPC recorded on the talk tokens in the session, with when it was recorded. */
+function npcSightings(session: SessionRecord): NpcSighting[] {
+  const sightings: NpcSighting[] = [];
   for (const token of TALK_TOKENS) {
     for (const entry of getStream(session, "UnitGUID", token) ?? []) {
-      if (entry.t < from || entry.t > to || typeof entry.v !== "string") continue;
+      if (typeof entry.v !== "string") continue;
       const parsed = parseGuid(entry.v);
       if (!parsed?.id || parsed.kind !== "npc") continue;
       const name = unitNameAt(session, token, entry.t);
-      if (!name) continue;
-      const score = nameWords(name).filter((word) => textWords.has(word)).length;
-      if (score === 0) continue;
-      if (!best || score > best.score || (score === best.score && entry.t > best.t)) best = { id: parsed.id, name, score, t: entry.t };
+      if (name) sightings.push({ id: parsed.id, name, t: entry.t });
     }
+  }
+  return sightings;
+}
+
+/**
+ * The NPC with the longest name of two or more words that `text` has in full, among the
+ * sightings up to `until`; of NPCs sharing that name, the one seen last. One-word names
+ * ("Peasant", "Guard") are too generic to be matched without the time window.
+ */
+function npcNamedIn(sightings: NpcSighting[], text: string, until: number): { id: number; name: string } | null {
+  const normalized = ` ${nameWords(text).join(" ")} `;
+  let best: (NpcSighting & { length: number }) | null = null;
+  for (const sighting of sightings) {
+    if (sighting.t > until) continue;
+    const words = nameWords(sighting.name);
+    if (words.length < 2 || !normalized.includes(` ${words.join(" ")} `)) continue;
+    const length = words.join(" ").length;
+    if (!best || length > best.length || (length === best.length && sighting.t > best.t)) best = { ...sighting, length };
+  }
+  return best && { id: best.id, name: best.name };
+}
+
+/** The NPC seen between `from` and `to` whose name shares the most words with `text`; the latest on ties. */
+function talkPartner(sightings: NpcSighting[], text: string, from: number, to: number): { id: number; name: string } | null {
+  const textWords = new Set(nameWords(text));
+  let best: (NpcSighting & { score: number }) | null = null;
+  for (const sighting of sightings) {
+    if (sighting.t < from || sighting.t > to) continue;
+    const score = nameWords(sighting.name).filter((word) => textWords.has(word)).length;
+    if (score === 0) continue;
+    if (!best || score > best.score || (score === best.score && sighting.t > best.t)) best = { ...sighting, score };
   }
   return best && { id: best.id, name: best.name };
 }
 
 /** Talk objectives of one quest's objective stream, by their text without progress, matched at their completion. */
-function talkObjectiveMatches(session: SessionRecord, stream: FunctionStreamEntry[]): Map<string, { id: number; name: string; icon: CreatureIcon }> {
+function talkObjectiveMatches(
+  session: SessionRecord,
+  stream: FunctionStreamEntry[],
+  sessionNpcs: () => NpcSighting[],
+): Map<string, { id: number; name: string; icon: CreatureIcon }> {
   const matches = new Map<string, { id: number; name: string; icon: CreatureIcon }>();
   const previous = new Map<string, { finished: boolean; t: number }>();
   for (const entry of stream) {
@@ -387,7 +427,9 @@ function talkObjectiveMatches(session: SessionRecord, stream: FunctionStreamEntr
       const before = previous.get(name);
       previous.set(name, { finished, t: entry.t });
       if (!finished || before?.finished !== false || matches.has(name)) continue;
-      const partner = talkPartner(session, name, Math.max(before.t, entry.t - TALK_WINDOW_SECONDS), entry.t + 1);
+      const sightings = sessionNpcs();
+      const partner =
+        npcNamedIn(sightings, name, entry.t + 1) ?? talkPartner(sightings, name, Math.max(before.t, entry.t - TALK_WINDOW_SECONDS), entry.t + 1);
       if (partner) matches.set(name, { ...partner, icon });
     }
   }
@@ -398,6 +440,8 @@ export const observeObjectives: FieldObserver<ObjectiveMatch[]> = (session) => {
   const observations: Observation<ObjectiveMatch[]>[] = [];
   const itemEvidence = [...collectItemEvidence(session), ...collectLinkEvidence(session)];
   const unitEvidence = collectUnitEvidence(session);
+  let sightings: NpcSighting[] | undefined;
+  const allSessionNpcs = () => (sightings ??= npcSightings(session));
 
   const objectivesRoot = session.functions["C_QuestLog.GetQuestObjectives"];
   if (!objectivesRoot || Array.isArray(objectivesRoot)) return observations;
@@ -407,7 +451,7 @@ export const observeObjectives: FieldObserver<ObjectiveMatch[]> = (session) => {
     if (!Number.isFinite(questID)) continue;
 
     const stream = getStream(session, "C_QuestLog.GetQuestObjectives", questIdKey) ?? [];
-    const talkMatches = talkObjectiveMatches(session, stream);
+    const talkMatches = talkObjectiveMatches(session, stream, allSessionNpcs);
     for (const entry of stream) {
       const locale = getLocaleAt(session, entry.t);
       // Older traces may not contain GetLocale. Explicit non-enUS sessions are
