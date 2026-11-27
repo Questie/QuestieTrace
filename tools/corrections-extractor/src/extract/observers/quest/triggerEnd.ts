@@ -17,12 +17,14 @@
 // Dust thrown into the sea behind Stromgarde"). Their name matches no NPC the
 // player ever saw, so they are exported here too, at medium confidence. Only a
 // single-credit objective (numRequired 1) that is seen turning finished counts:
-// a first completed sample says nothing about where the player was.
+// a first completed sample says nothing about where the player was. Talk
+// objectives ("Speak with X", "Elder X met") are matched to their NPC in
+// objectives.ts instead.
 
 import { emulate, getParamKeys, getStream } from "../../../core/emulator";
 import { getLocaleAt, playerPosAt, playerZoneAt, toQuestieMapPosition } from "../../probes";
 import { sessionLabel, type Confidence, type FieldObserver, type Observation } from "../../observation";
-import { monsterObjectiveNamesNpc, observedNpcNames, stripObjectiveProgress } from "./objectives";
+import { REDACTED_NAME, monsterObjectiveNamesNpc, observedNpcNames, stripObjectiveProgress, talkObjectiveIcon } from "./objectives";
 
 export type QuestTriggerEndValue = [text: string, locations: Record<number, Array<[number, number]>>];
 
@@ -31,6 +33,11 @@ interface RawObjective {
   text?: unknown;
   finished?: unknown;
   numRequired?: unknown;
+}
+
+/** Texts with a redacted player name are not the objective's real text, and optional objectives are no trigger. */
+function isTriggerText(text: string): boolean {
+  return text.length > 0 && !text.includes(REDACTED_NAME) && !/\(optional\)$/i.test(text);
 }
 
 function readObjectiveList(value: unknown): RawObjective[] {
@@ -83,7 +90,7 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
         if (objective.type === "monster") {
           if (objective.numRequired !== 1 || objective.finished === undefined || typeof objective.text !== "string") continue;
           const name = stripObjectiveProgress(objective.text).trim();
-          if (name.length === 0 || /\sslain$/i.test(name)) continue;
+          if (!isTriggerText(name) || /\sslain$/i.test(name) || talkObjectiveIcon(name)) continue;
 
           const finished = objective.finished === true;
           if (finished && !positioned) continue;
@@ -99,7 +106,7 @@ export const observeTriggerEnd: FieldObserver<QuestTriggerEndValue> = (session) 
         if (objective.type !== "event" || objective.finished === undefined) continue;
         if (typeof objective.text !== "string") continue;
         const text = objective.text.trim();
-        if (text.length === 0) continue;
+        if (!isTriggerText(text)) continue;
 
         const finished = objective.finished === true;
         if (finished && !positioned) continue;
