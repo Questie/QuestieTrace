@@ -84,4 +84,25 @@ describe("mergeQuestTriggerEnds", () => {
       ]),
     ).toEqual(["Light the campfire", { 40: [[56.11, 61.64]] }]);
   });
+
+  describe("credits of monster objectives", () => {
+    const credit = (text: string, t: number): Observation<QuestTriggerEndValue> => ({
+      ...base,
+      confidence: "medium",
+      value: [text, { 616: [[62.96, 82.83]] }],
+      provenance: { session: "test", t },
+    });
+
+    it("should export nothing when several objectives of the quest were credited", () => {
+      const observations = [...Array(5)].flatMap((_, t) => [credit("Ruined Catapult reclaimed", t), credit("Ruined Ballista reclaimed", t + 0.5)]);
+
+      expect(mergeQuestTriggerEnds(observations)).toBeUndefined();
+    });
+
+    it("should ignore rare variants of the credited text", () => {
+      const observations = [...[...Array(10)].map((_, t) => credit("Receive Instructions from Randal Emerson", t)), credit("Recieve Instructions from Randal Emerson", 20)];
+
+      expect(mergeQuestTriggerEnds(observations)).toEqual(["Receive Instructions from Randal Emerson", { 616: [[62.96, 82.83]] }]);
+    });
+  });
 });

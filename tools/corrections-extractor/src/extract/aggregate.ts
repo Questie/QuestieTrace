@@ -157,6 +157,25 @@ export function aggregateScalarSummary<T>(summary: ScalarSummary<T>): Map<number
   return facts;
 }
 
+/** Sessions a value needs before it can win by being the highest. */
+const HIGHEST_MIN_SESSIONS = 2;
+
+/**
+ * Like aggregateScalarSummary, for numbers that grow while an entity is observed (e.g. a quest
+ * revealing its objectives in stages): the highest value seen in at least HIGHEST_MIN_SESSIONS
+ * sessions with a server time wins, so a single odd sample cannot. Without such a value, the
+ * default merge policy decides.
+ */
+export function aggregateHighestScalarSummary(summary: ScalarSummary<number>): Map<number, Fact<number>> {
+  const facts = new Map<number, Fact<number>>();
+  for (const [entityId, groups] of summary) {
+    const all = [...groups.values()];
+    const highest = all.filter((group) => group.timedSessionCount >= HIGHEST_MIN_SESSIONS).sort((a, b) => b.value - a.value)[0];
+    facts.set(entityId, toFact(entityId, highest ?? [...all].sort(defaultOrder)[0], all));
+  }
+  return facts;
+}
+
 /** Sessions a value needs before it can win by being the newest. */
 const NEWEST_MIN_SESSIONS = 2;
 
