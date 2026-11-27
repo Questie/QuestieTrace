@@ -311,5 +311,44 @@ describe("observeTriggerEnd", () => {
 
       expect(observeTriggerEnd(session)).toEqual([]);
     });
+
+    it("should ignore a monster objective whose name matches an NPC the mouse was over", () => {
+      const session = pouchSession({
+        UnitGUID: { mouseover: [{ t: 8, tp: 8, v: "Creature-0-5208-0-7-299-000123" }] },
+        UnitName: { mouseover: [{ t: 8, tp: 8, v: { 1: "Pouch thrown into the sea", n: 1 } }] },
+      });
+
+      expect(observeTriggerEnd(session)).toEqual([]);
+    });
+
+    it("should ignore talk objectives", () => {
+      const session = pouchSession();
+      session.functions["C_QuestLog.GetQuestObjectives"] = {
+        "33": [
+          { t: 5, tp: 5, v: [pouchObjective("0/1 Speak with the worker", false)] },
+          { t: 10, tp: 10, v: [pouchObjective("1/1 Speak with the worker", true)] },
+        ],
+      };
+
+      expect(observeTriggerEnd(session)).toEqual([]);
+    });
+  });
+
+  it.each([
+    ["a redacted player name", "Listen to Rathiril <name>"],
+    ["an optional objective", "Learn more about Aeonas from Katherine (Optional)"],
+  ])("should ignore objectives with %s", (_, text) => {
+    const session = makeSession({
+      "C_QuestLog.GetQuestObjectives": {
+        "33": [
+          { t: 5, tp: 5, v: [{ type: "event", text, finished: false }, { type: "monster", text: `0/1 ${text}`, finished: false, numRequired: 1 }] },
+          { t: 10, tp: 10, v: [{ type: "event", text, finished: true }, { type: "monster", text: `1/1 ${text}`, finished: true, numRequired: 1 }] },
+        ],
+      },
+      "C_Map.GetBestMapForUnit": { player: [{ t: 0, tp: 0, v: 1436 }] },
+      "C_Map.GetPlayerMapPosition": { player: [{ t: 0, tp: 0, v: { x: 0.5, y: 0.5 } }] },
+    });
+
+    expect(observeTriggerEnd(session)).toEqual([]);
   });
 });
