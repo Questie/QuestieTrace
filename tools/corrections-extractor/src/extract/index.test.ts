@@ -425,6 +425,37 @@ describe("extractAll (quest/item/object entities)", () => {
     expect(questFixes).toContain('[questKeys.triggerEnd] = {"Light the campfire",{[40]={{56.11,61.64}}}},');
   });
 
+  const kill = (name: string) => ({ type: "monster", text: `0/5 ${name} slain`, finished: false, numRequired: 5 });
+  let serverTime = 1_700_000_000;
+  const stagedSession = () =>
+    makeForeverSession({
+      GetServerTime: [apiSample(0, 0, serverTime++)],
+      "C_QuestLog.GetQuestObjectives": {
+        "96659": [
+          apiSample(1, 1, [kill("Defias Thug")]),
+          apiSample(2, 2, [kill("Defias Thug"), kill("Kobold Vermin")]),
+          apiSample(3, 3, [kill("Defias Thug")]),
+          apiSample(4, 4, [kill("Defias Thug")]),
+        ],
+      },
+      UnitGUID: { target: [apiSample(1, 1, "Creature-0-5208-0-7-299-000123"), apiSample(2, 2, "Creature-0-5208-0-7-6-000123")] },
+      UnitName: { target: [apiSample(1, 1, { 1: "Defias Thug", n: 1 }), apiSample(2, 2, { 1: "Kobold Vermin", n: 1 })] },
+    });
+  const extractQuests = (sessions: SessionRecord[]) =>
+    extractAll(sessions, { sourceFileNames: ["test.lua"], maxIds: { npc: 0, quest: 0, item: 0, object: 0 } }).questFixes;
+
+  it("should count the objectives a quest reveals in stages", () => {
+    expect(extractQuests([stagedSession(), stagedSession()])).toContain("[questKeys.objectives] = {{{299},{6}}},");
+  });
+
+  it("should only count objectives that at least two sessions saw", () => {
+    const fewer = stagedSession();
+    fewer.functions["C_QuestLog.GetQuestObjectives"] = { "96659": [apiSample(1, 1, [kill("Defias Thug")])] };
+
+    // One session saw two objectives, two saw one: the count stays 1, so the two matched ids don't fit.
+    expect(extractQuests([stagedSession(), fewer, fewer])).not.toContain("questKeys.objectives");
+  });
+
   describe("triggerEnd of monster objectives credited without an NPC", () => {
     const objective = (text: string, finished: boolean) => ({ type: "monster", text, finished, numRequired: 1, numFulfilled: finished ? 1 : 0 });
 
@@ -462,16 +493,29 @@ describe("extractAll (quest/item/object entities)", () => {
       expect(fixes).not.toContain("questKeys.triggerEnd");
     });
 
-    it("should export it when another objective of the quest stays unmatched", () => {
-      const session = creditSession("Pouch thrown into the sea", { guid: "Creature-0-5208-0-7-299-000123", name: "Defias Thug" });
+    const withKillObjective = (session: SessionRecord, killed: number) => {
+      const kill = { type: "monster", text: `${killed}/5 Defias Thug slain`, finished: killed === 5, numRequired: 5 };
       session.functions["C_QuestLog.GetQuestObjectives"] = {
         "96659": [
-          apiSample(8, 8, [objective("0/1 Pouch thrown into the sea", false), { type: "monster", text: "0/5 Defias Thug slain", finished: false, numRequired: 5 }]),
-          apiSample(12, 12, [objective("1/1 Pouch thrown into the sea", true), { type: "monster", text: "0/5 Defias Thug slain", finished: false, numRequired: 5 }]),
+          apiSample(8, 8, [objective("0/1 Pouch thrown into the sea", false), kill]),
+          apiSample(12, 12, [objective("1/1 Pouch thrown into the sea", true), kill]),
         ],
       };
+      return session;
+    };
 
-      expect(extract([session])).toContain('[questKeys.triggerEnd] = {"Pouch thrown into the sea",{[40]={{56.11,61.64}}}},');
+    it("should not export it when another objective of the quest stays unmatched", () => {
+      const session = withKillObjective(creditSession("Pouch thrown into the sea"), 0);
+
+      expect(extract([session])).not.toContain("questKeys.triggerEnd");
+    });
+
+    it("should export it together with the objectives when they cover every other objective", () => {
+      const session = withKillObjective(creditSession("Pouch thrown into the sea", { guid: "Creature-0-5208-0-7-299-000123", name: "Defias Thug" }), 0);
+      const fixes = extract([session]);
+
+      expect(fixes).toContain("[questKeys.objectives] = {{{299}}},");
+      expect(fixes).toContain('[questKeys.triggerEnd] = {"Pouch thrown into the sea",{[40]={{56.11,61.64}}}},');
     });
   });
 });

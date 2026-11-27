@@ -12,7 +12,7 @@
 // are processed. See PlayerIdentity.lua for how interfaceVersion is captured:
 
 import type { SessionRecord } from "../core/types";
-import { aggregateAgreedScalarSummary, aggregateNewestScalarSummary, highestConfidence, aggregateScalarSummary, addScalarGroup, addToScalarSummary, type Fact, type ScalarGroup, type ScalarSummary } from "./aggregate";
+import { aggregateAgreedScalarSummary, aggregateHighestScalarSummary, aggregateNewestScalarSummary, highestConfidence, aggregateScalarSummary, addScalarGroup, addToScalarSummary, type Fact, type ScalarGroup, type ScalarSummary } from "./aggregate";
 import {
   CREATURE_OBJECTIVE_INDEX,
   ITEM_OBJECTIVE_INDEX,
@@ -162,37 +162,42 @@ function aggregateStoredField<T, R>(
   return facts;
 }
 
-/** Drops objectives of quests whose matched id count differs from the objective count the API reports. */
-function withAllObjectivesMatched(
-  objectives: Map<number, Fact<QuestObjectivesValue>>,
-  objectiveCounts: Map<number, Fact<number>>,
-): Map<number, Fact<QuestObjectivesValue>> {
-  const complete = new Map<number, Fact<QuestObjectivesValue>>();
-  for (const [questId, fact] of objectives) {
-    const matched =
-      (fact.value[CREATURE_OBJECTIVE_INDEX]?.length ?? 0) +
-      (fact.value[OBJECT_OBJECTIVE_INDEX]?.length ?? 0) +
-      (fact.value[ITEM_OBJECTIVE_INDEX]?.length ?? 0) +
-      (fact.value[REPUTATION_OBJECTIVE_INDEX] ? 1 : 0);
-    if (matched === objectiveCounts.get(questId)?.value) complete.set(questId, fact);
-  }
-  return complete;
+function matchedObjectiveCount(objectives: QuestObjectivesValue | undefined): number {
+  if (!objectives) return 0;
+  return (
+    (objectives[CREATURE_OBJECTIVE_INDEX]?.length ?? 0) +
+    (objectives[OBJECT_OBJECTIVE_INDEX]?.length ?? 0) +
+    (objectives[ITEM_OBJECTIVE_INDEX]?.length ?? 0) +
+    (objectives[REPUTATION_OBJECTIVE_INDEX] ? 1 : 0)
+  );
 }
 
 /**
- * Drops triggerEnds taken from monster objectives credited without an NPC (medium confidence) for
- * quests whose every objective was matched to an id: no objective is left that could be such a credit,
- * so the sessions behind the triggerEnd just never targeted the NPC they killed.
+ * Keeps a quest's objectives and triggerEnd only when together they cover every objective the API
+ * reports. Event objectives are not counted by the API, so their triggerEnds (high and low
+ * confidence) are always kept. A triggerEnd of a credited monster objective (medium confidence)
+ * stands for exactly one objective: when the matched ids already cover every objective, its
+ * sessions just never targeted the NPC they killed; when more than one objective is left, the
+ * quest cannot be told completely, so neither is exported.
  */
-function withoutCreditsOfMatchedObjectives(
-  triggerEnds: Map<number, Fact<QuestTriggerEndValue>>,
+function withAllObjectivesCovered(
   objectives: Map<number, Fact<QuestObjectivesValue>>,
-): Map<number, Fact<QuestTriggerEndValue>> {
-  const kept = new Map<number, Fact<QuestTriggerEndValue>>();
-  for (const [questId, fact] of triggerEnds) {
-    if (fact.confidence !== "medium" || !objectives.has(questId)) kept.set(questId, fact);
+  triggerEnds: Map<number, Fact<QuestTriggerEndValue>>,
+  objectiveCounts: Map<number, Fact<number>>,
+): { objectives: Map<number, Fact<QuestObjectivesValue>>; triggerEnds: Map<number, Fact<QuestTriggerEndValue>> } {
+  const isCredit = (questId: number) => triggerEnds.get(questId)?.confidence === "medium";
+  const covers = (questId: number, credit: boolean) =>
+    matchedObjectiveCount(objectives.get(questId)?.value) + (credit ? 1 : 0) === objectiveCounts.get(questId)?.value;
+
+  const coveredObjectives = new Map<number, Fact<QuestObjectivesValue>>();
+  for (const [questId, fact] of objectives) {
+    if (covers(questId, false) || (isCredit(questId) && covers(questId, true))) coveredObjectives.set(questId, fact);
   }
-  return kept;
+  const coveredTriggerEnds = new Map<number, Fact<QuestTriggerEndValue>>();
+  for (const [questId, fact] of triggerEnds) {
+    if (!isCredit(questId) || covers(questId, true)) coveredTriggerEnds.set(questId, fact);
+  }
+  return { objectives: coveredObjectives, triggerEnds: coveredTriggerEnds };
 }
 
 /** Drops facts whose merge decided not to export a value. */
@@ -279,23 +284,23 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
     const mask = mergeRequiredRaces(fact.value, npcStarters, siblingFactions);
     if (mask !== undefined) requiredRacesFacts.set(questId, { ...fact, value: mask });
   }
-  const objectivesFacts = withAllObjectivesMatched(
+  const covered = withAllObjectivesCovered(
     field("objectives", mergeQuestObjectives),
-    aggregateScalarSummary(scalars.objectiveCount),
+    onlyDefinedFacts(
+      field<QuestTriggerEndValue, ReturnType<typeof mergeQuestTriggerEnds>>("triggerEnd", (observations) =>
+        mergeQuestTriggerEnds(observations, zoneOrSortFacts.get(observations[0]?.entityId)?.value),
+      ),
+    ),
+    aggregateHighestScalarSummary(scalars.objectiveCount),
   );
   const questRecords = emitQuestRecords({
     name: aggregateNewestScalarSummary(scalars.questName),
     questLevel: questLevelFacts,
     requiredLevel: field("requiredLevel", mergeRequiredLevel),
     zoneOrSort: zoneOrSortFacts,
-    objectives: objectivesFacts,
+    objectives: covered.objectives,
     objectivesText: aggregateScalarSummary(scalars.objectivesText),
-    triggerEnd: withoutCreditsOfMatchedObjectives(
-      field<QuestTriggerEndValue, ReturnType<typeof mergeQuestTriggerEnds>>("triggerEnd", (observations) =>
-        mergeQuestTriggerEnds(observations, zoneOrSortFacts.get(observations[0]?.entityId)?.value),
-      ),
-      objectivesFacts,
-    ),
+    triggerEnd: covered.triggerEnds,
     startedBy: startedByFacts,
     requiredRaces: requiredRacesFacts,
     finishedBy: finishedByFacts,

@@ -4,6 +4,9 @@ import { highestConfidence } from "../../aggregate";
 import type { Observation } from "../../observation";
 import type { QuestTriggerEndValue } from "../../observers/quest/triggerEnd";
 
+/** A credited text counts as another objective when seen in at least 1 / MIN_OBJECTIVE_SHARE of the winner's samples. */
+const MIN_OBJECTIVE_SHARE = 5;
+
 function coordinateKey(position: [number, number]): string {
   return `${position[0]},${position[1]}`;
 }
@@ -24,7 +27,12 @@ interface ZoneTally {
  * 0. Only samples of the highest confidence are considered: event objectives
  *    seen completing beat credited monster objectives, and both beat event
  *    objectives first seen already completed (usually the login position).
- * 1. Only samples sharing the winning text are considered (same rule as
+ * 1. The text seen most often wins, ties going to the most recent sample.
+ *    Credited monster objectives (medium confidence) are only exported when
+ *    one objective was credited: with several, the single triggerEnd would
+ *    leave the others out, so nothing is exported. Texts seen in fewer than
+ *    a fifth of the winner's samples are typo variants, not other objectives.
+ *    Only samples sharing the winning text are considered (same rule as
  *    before; the merge is still per-entity, so cross-quest text cannot leak).
  * 2. The zone is picked once for the whole merge: the quest's zoneOrSort zone
  *    (`preferredZone`, the AreaTable/QuestSort header Questie displays the
@@ -37,17 +45,27 @@ interface ZoneTally {
 export function mergeQuestTriggerEnds(
   observations: Observation<QuestTriggerEndValue>[],
   preferredZone?: number,
-): QuestTriggerEndValue {
+): QuestTriggerEndValue | undefined {
   const confidence = highestConfidence(observations);
   observations = observations.filter((observation) => observation.confidence === confidence);
-  const latestText = [...observations]
-    .sort((a, b) => b.provenance.t - a.provenance.t)
-    .find((observation) => observation.value[0].trim().length > 0)?.value[0];
-  if (latestText === undefined) return ["", {}];
+  const texts = new Map<string, { count: number; latestT: number }>();
+  for (const observation of observations) {
+    const text = observation.value[0];
+    if (text.trim().length === 0) continue;
+    const tally = texts.get(text) ?? { count: 0, latestT: 0 };
+    tally.count++;
+    tally.latestT = Math.max(tally.latestT, observation.provenance.t);
+    texts.set(text, tally);
+  }
+  const ranked = [...texts].sort((a, b) => b[1].count - a[1].count || b[1].latestT - a[1].latestT);
+  if (ranked.length === 0) return ["", {}];
+  const [winningText, winner] = ranked[0];
+  const otherObjectives = ranked.slice(1).filter(([, tally]) => tally.count * MIN_OBJECTIVE_SHARE >= winner.count);
+  if (confidence === "medium" && otherObjectives.length > 0) return undefined;
 
   const zones = new Map<number, ZoneTally>();
   for (const observation of observations) {
-    if (observation.value[0] !== latestText) continue;
+    if (observation.value[0] !== winningText) continue;
 
     for (const [zoneKey, positions] of Object.entries(observation.value[1])) {
       const zoneID = Number(zoneKey);
@@ -72,7 +90,7 @@ export function mergeQuestTriggerEnds(
       bestZone = { id, tally };
     }
   }
-  if (!bestZone) return [latestText, {}];
+  if (!bestZone) return [winningText, {}];
 
   let bestCoord: { position: [number, number]; count: number; latestT: number } | null = null;
   for (const coord of bestZone.tally.coords.values()) {
@@ -84,9 +102,9 @@ export function mergeQuestTriggerEnds(
       bestCoord = coord;
     }
   }
-  if (!bestCoord) return [latestText, {}];
+  if (!bestCoord) return [winningText, {}];
 
-  return [latestText, { [bestZone.id]: [bestCoord.position] }];
+  return [winningText, { [bestZone.id]: [bestCoord.position] }];
 }
 
 /** Zone selection: preferred zone wins; then more observations, more recent, lower id. */
