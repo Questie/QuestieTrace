@@ -1,7 +1,7 @@
 // questKeys.objectives - Questie field 10. Observed in observers/quest/objectives.ts.
 
 import type { Observation } from "../../observation";
-import type { ObjectiveKind, ObjectiveMatch } from "../../observers/quest/objectives";
+import type { CreatureIcon, ObjectiveKind, ObjectiveMatch } from "../../observers/quest/objectives";
 
 // Questie questKeys.objectives positional indices
 // {creatureObjective, objectObjective, itemObjective, reputationObjective,
@@ -12,10 +12,13 @@ export const OBJECT_OBJECTIVE_INDEX = 2;
 export const ITEM_OBJECTIVE_INDEX = 3;
 export const REPUTATION_OBJECTIVE_INDEX = 4;
 
-/** Positional Questie objectives table: {1: creatures, 2: objects, 3: items, 4: {faction, value}}. */
+/**
+ * Positional Questie objectives table: {1: creatures, 2: objects, 3: items, 4: {faction, value}}, plus
+ * the map icon of the creatures matched by talk objectives.
+ */
 export type QuestObjectivesValue = Partial<
   Record<typeof CREATURE_OBJECTIVE_INDEX | typeof OBJECT_OBJECTIVE_INDEX | typeof ITEM_OBJECTIVE_INDEX, number[]>
-> & { [REPUTATION_OBJECTIVE_INDEX]?: [faction: number, value: number] };
+> & { [REPUTATION_OBJECTIVE_INDEX]?: [faction: number, value: number]; creatureIcons?: Record<number, CreatureIcon> };
 
 /** Merge matched objectives across observations into Questie's positional buckets. */
 export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>[]): QuestObjectivesValue {
@@ -30,8 +33,10 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
     item: new Map(),
   };
   const reputationSessions = new Map<string, { pair: [number, number]; sessions: Set<number | string> }>();
+  const icons = new Map<number, CreatureIcon>();
   for (const observation of observations) {
     for (const match of observation.value) {
+      if (match.icon) icons.set(match.id, match.icon);
       if (match.kind === "reputation") {
         const key = `${match.id}:${match.value}`;
         const entry = reputationSessions.get(key) ?? { pair: [match.id, match.value ?? 0], sessions: new Set() };
@@ -68,5 +73,7 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
     (a, b) => b.sessions.size - a.sessions.size || a.pair[0] - b.pair[0] || a.pair[1] - b.pair[1],
   )[0];
   if (reputation) value[REPUTATION_OBJECTIVE_INDEX] = reputation.pair;
+  const creatureIcons = Object.fromEntries(creatures.filter((id) => icons.has(id)).map((id) => [id, icons.get(id)!]));
+  if (Object.keys(creatureIcons).length > 0) value.creatureIcons = creatureIcons;
   return value;
 }

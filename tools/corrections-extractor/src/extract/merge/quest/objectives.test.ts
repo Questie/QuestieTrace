@@ -124,4 +124,14 @@ describe("mergeQuestObjectives", () => {
       expect(result[REPUTATION_OBJECTIVE_INDEX]).toEqual([93, 3000]);
     });
   });
+
+  it("should keep the icon of creatures matched by talk objectives", () => {
+    const talk: ObjectiveMatch = { kind: "monster", name: "Illaya Amberwind", text: "0/1 Listen to Illaya", id: 251902, index: 0, icon: "event" };
+    const kill: ObjectiveMatch = { kind: "monster", name: "Kobold Vermin", text: "0/10 Kobold Vermin slain", id: 299, index: 1 };
+
+    expect(mergeQuestObjectives([obs([talk, kill])])).toEqual({
+      [CREATURE_OBJECTIVE_INDEX]: [251902, 299],
+      creatureIcons: { 251902: "event" },
+    });
+  });
 });
