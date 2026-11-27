@@ -441,4 +441,95 @@ describe("observeObjectives", () => {
       expect(observeObjectives(sessionWith("Neutral / Neutral Magram Clan Centaur"))).toEqual([]);
     });
   });
+
+  describe("talk objectives", () => {
+    const talk = (text: string, finished: boolean) => ({ type: "monster", text: `${finished ? 1 : 0}/1 ${text}`, finished, numRequired: 1 });
+
+    /** The objective completes at t=20; `units` are the NPCs the mouse was over before. */
+    function talkSession(text: string, units: Array<[t: number, id: number, name: string]>): SessionRecord {
+      return makeSession({
+        "C_QuestLog.GetQuestObjectives": {
+          "33": [
+            { t: 5, tp: 5, v: [talk(text, false)] },
+            { t: 20, tp: 20, v: [talk(text, true)] },
+          ],
+        },
+        UnitGUID: { mouseover: units.map(([t, id]) => ({ t, tp: t, v: `Creature-0-5208-0-7-${id}-000123` })) },
+        UnitName: { mouseover: units.map(([t, , name]) => ({ t, tp: t, v: { 1: name, n: 1 } })) },
+      });
+    }
+
+    const matchesOf = (session: SessionRecord) => observeObjectives(session).map((observation) => observation.value);
+
+    it("should match a talk objective to the NPC hovered right before it completed, with the talk icon", () => {
+      const session = talkSession("Report to Shari Stilwell in Brill", [
+        [10, 1521, "Gretchen Dedmar"],
+        [18.7, 246152, "Shari Stilwell"],
+      ]);
+
+      expect(matchesOf(session)).toEqual([
+        [{ kind: "monster", name: "Shari Stilwell", text: "0/1 Report to Shari Stilwell in Brill", id: 246152, index: 0, icon: "talk" }],
+        [{ kind: "monster", name: "Shari Stilwell", text: "1/1 Report to Shari Stilwell in Brill", id: 246152, index: 0, icon: "talk" }],
+      ]);
+    });
+
+    it("should use the event icon for listen objectives", () => {
+      const session = talkSession("Listen to Illaya", [[12.5, 251902, "Illaya Amberwind"]]);
+
+      expect(matchesOf(session)[0]).toEqual([
+        { kind: "monster", name: "Illaya Amberwind", text: "0/1 Listen to Illaya", id: 251902, index: 0, icon: "event" },
+      ]);
+    });
+
+    it("should match 'met' objectives and prefer the NPC whose name shares the most words with the text", () => {
+      const session = talkSession("Elder Mistpaw met", [
+        [17, 256650, "Elder Pinespeaker"],
+        [19, 256627, "Elder Mistpaw"],
+        [19.8, 249219, "Barkskin Den Watcher"],
+      ]);
+
+      expect(matchesOf(session)[0]?.[0]?.id).toEqual(256627);
+    });
+
+    it("should not match a talk objective whose text shares no name word with the hovered NPCs", () => {
+      expect(matchesOf(talkSession("Speak with the worker", [[19, 251320, "Peasant"]]))).toEqual([]);
+    });
+
+    it("should not match NPCs hovered more than 30 seconds before the objective completed", () => {
+      const session = talkSession("Speak with Elrick and learn more", [[25, 221575, "Elrick"]]);
+      session.functions["C_QuestLog.GetQuestObjectives"] = {
+        "33": [
+          { t: 5, tp: 5, v: [talk("Speak with Elrick and learn more", false)] },
+          { t: 60, tp: 60, v: [talk("Speak with Elrick and learn more", true)] },
+        ],
+      };
+
+      expect(matchesOf(session)).toEqual([]);
+    });
+
+    it("should not match NPCs hovered before the previous objective sample", () => {
+      const session = talkSession("Speak with Elrick and learn more", [[14, 221575, "Elrick"]]);
+      session.functions["C_QuestLog.GetQuestObjectives"] = {
+        "33": [
+          { t: 15, tp: 15, v: [talk("Speak with Elrick and learn more", false)] },
+          { t: 20, tp: 20, v: [talk("Speak with Elrick and learn more", true)] },
+        ],
+      };
+
+      expect(matchesOf(session)).toEqual([]);
+    });
+
+    it("should prefer the NPC seen last when several share as many words with the text", () => {
+      const session = talkSession("Speak with Talaanis Shadowsong", [
+        [15, 1, "Talaanis Shadowsong"],
+        [18, 2, "Talaanis Shadowsong"],
+      ]);
+
+      expect(matchesOf(session)[0]?.[0]?.id).toEqual(2);
+    });
+
+    it("should not treat objectives with other verbs as talk objectives", () => {
+      expect(matchesOf(talkSession("Obtain Instructions from Nazgrel", [[19, 3230, "Nazgrel"]]))).toEqual([]);
+    });
+  });
 });

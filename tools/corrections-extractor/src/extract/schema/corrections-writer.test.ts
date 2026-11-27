@@ -211,6 +211,14 @@ describe("writeQuestieCorrectionsLua", () => {
     expect(lua).toContain("[questKeys.objectives] = {{{504},{95}},{{589}}},");
   });
 
+  it("should render the icon of creature objectives that have one", () => {
+    const records = new Map([[91697, { objectives: { 1: [256627, 299], creatureIcons: { 256627: "talk" } } }]]);
+
+    const lua = writeQuestieCorrectionsLua("ForeverQuestTraces", "questKeys", records, header);
+
+    expect(lua).toContain("[questKeys.objectives] = {{{256627,nil,Questie.ICON_TYPE_TALK},{299}}},");
+  });
+
   it("should render a reputation objective as a single {faction, value} pair", () => {
     const records = new Map([[92743, { objectives: { 3: [254392], 4: [93, 3000] } }]]);
 
