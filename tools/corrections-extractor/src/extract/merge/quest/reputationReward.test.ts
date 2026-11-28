@@ -32,6 +32,61 @@ describe("mergeReputationReward", () => {
     expect(mergeReputationReward(observations)).toEqual([[68, 100]]);
   });
 
+  it("should ignore bonus amounts up to 10% above the most common amount however many there are", () => {
+    const observations = [1, 2, 3].map((key) => vote(key, "A", { 2779: 50 }));
+    observations.push(
+      vote(4, "A", { 2779: 55 }),
+      vote(5, "A", { 2779: 55 }),
+      vote(6, "A", { 2779: 51 }),
+      vote(7, "A", { 2779: 54 }),
+    );
+    expect(mergeReputationReward(observations)).toEqual([[2779, 50]]);
+  });
+
+  it("should return the base amount when its bonus amount is seen more often", () => {
+    const observations = [1, 2, 3, 4, 5].map((key) => vote(key, "H", { 68: 110 }));
+    observations.push(vote(6, "H", { 68: 100 }), vote(7, "H", { 68: 100 }));
+    expect(mergeReputationReward(observations)).toEqual([[68, 100]]);
+  });
+
+  it("should count lower amounts against the base amount next to bonus amounts", () => {
+    const observations = [1, 2, 3].map((key) => vote(key, "H", { 68: 50 }));
+    observations.push(...[4, 5, 6, 7].map((key) => vote(key, "H", { 68: 55 })), vote(8, "H", { 68: 40 }));
+    expect(mergeReputationReward(observations)).toBeUndefined();
+  });
+
+  it("should ignore bonus amounts of a reputation loss", () => {
+    const observations = [1, 2, 3].map((key) => vote(key, "H", { 87: -100 }));
+    observations.push(vote(4, "H", { 87: -110 }), vote(5, "H", { 87: -105 }));
+    expect(mergeReputationReward(observations)).toEqual([[87, -100]]);
+  });
+
+  it("should not count losses more than 10% above the most common loss as bonus", () => {
+    expect(
+      mergeReputationReward([vote(1, "H", { 87: -100 }), vote(2, "H", { 87: -100 }), vote(3, "H", { 87: -111 })]),
+    ).toBeUndefined();
+  });
+
+  it("should not count amounts more than 10% above the most common amount as bonus", () => {
+    expect(
+      mergeReputationReward([vote(1, "H", { 68: 100 }), vote(2, "H", { 68: 100 }), vote(3, "H", { 68: 111 })]),
+    ).toBeUndefined();
+  });
+
+  it("should keep a reputation gain and loss of the same quest together", () => {
+    expect(
+      mergeReputationReward([
+        vote(1, "H", { 92: -5000, 93: 1000 }),
+        vote(2, "H", { 92: -5000, 93: 1000 }),
+        vote(3, "A", { 92: -5000, 93: 1000 }),
+        vote(4, "A", { 92: -5000, 93: 1000 }),
+      ]),
+    ).toEqual([
+      [92, -5000],
+      [93, 1000],
+    ]);
+  });
+
   it("should return undefined when amounts disagree too often", () => {
     expect(
       mergeReputationReward([vote(1, "H", { 68: 100 }), vote(2, "H", { 68: 100 }), vote(3, "H", { 68: 50 })]),
@@ -39,8 +94,14 @@ describe("mergeReputationReward", () => {
   });
 
   it("should drop a faction when two amounts both reach the session thresholds", () => {
-    const observations = [1, 2, 3].flatMap((key) => [vote(key, "H", { 68: 100 }), vote(key, "H", { 68: 110 })]);
+    const observations = [1, 2, 3].flatMap((key) => [vote(key, "H", { 68: 100 }), vote(key, "H", { 68: 150 })]);
     expect(mergeReputationReward(observations)).toBeUndefined();
+  });
+
+  it("should drop a faction when two amounts are seen equally often", () => {
+    expect(
+      mergeReputationReward([vote(1, "H", { 68: 100 }), vote(2, "H", { 68: 100 }), vote(3, "H", { 68: 50 }), vote(4, "H", { 68: 50 })]),
+    ).toBeUndefined();
   });
 
   it("should drop a faction that shows up in less than half of the turn-ins", () => {
