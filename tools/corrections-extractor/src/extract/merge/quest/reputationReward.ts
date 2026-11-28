@@ -9,8 +9,11 @@
 //   that reward / 4, unrounded. A quest that really rewards about a quarter of
 //   another reward is treated as spillover too, so its amount may be off by under 1.
 // - A faction is kept when it shows up in at least half of the quest's turn-ins with
-//   reputation, in at least MIN_SESSIONS sessions, and one amount covers at least
-//   MIN_AMOUNT_SHARE of those sessions (rested/event bonuses change some of them).
+//   reputation and one amount, seen in at least MIN_SESSIONS sessions, covers at least
+//   MIN_AMOUNT_SHARE of the sessions not counted as bonuses. Amounts of the same sign
+//   and up to MAX_BONUS_FACTOR times its size are rested/event bonuses, so a gain or
+//   loss of that size is never counted against it. Lower amounts (e.g. cut off at a
+//   reputation cap) still count against it.
 // - Some quests reward different factions per player faction, which the static
 //   corrections cannot express, so a quest is dropped when both Alliance and Horde
 //   turned it in and their results differ, including when one side has too little
@@ -24,6 +27,13 @@ export type QuestReputationRewardValue = Array<[number, number]>;
 const MIN_SESSIONS = 2;
 const MIN_AMOUNT_SHARE = 0.8;
 const MIN_PRESENCE_SHARE = 0.5;
+const MAX_BONUS_FACTOR = 1.1;
+
+/** Whether an amount is the base amount raised by a bonus, which never lowers a gain or a loss. */
+function isBonus(amount: number, base: number): boolean {
+  if (Math.sign(amount) !== Math.sign(base)) return false;
+  return Math.abs(amount) > Math.abs(base) && Math.abs(amount) <= Math.abs(base) * MAX_BONUS_FACTOR;
+}
 
 function spilloverAmount(amount: number): number {
   return amount / SPILLOVER_RATIO;
@@ -49,13 +59,18 @@ function mergeForPlayerFaction(observations: Observation<ReputationTurnInValue>[
   const rewards: QuestReputationRewardValue = [];
   for (const [factionID, amounts] of sessionsByFaction) {
     if ((turnInsByFaction.get(factionID) ?? 0) < observations.length * MIN_PRESENCE_SHARE) continue;
-    const allSessions = new Set([...amounts.values()].flatMap((sessions) => [...sessions]));
-    if (allSessions.size < MIN_SESSIONS) continue;
-    const qualifying = [...amounts.entries()].filter(
-      ([, sessions]) => sessions.size >= MIN_SESSIONS && sessions.size >= allSessions.size * MIN_AMOUNT_SHARE,
-    );
-    if (qualifying.length !== 1) continue;
-    rewards.push([factionID, qualifying[0][0]]);
+    const supported = [...amounts.entries()].filter(([, sessions]) => sessions.size >= MIN_SESSIONS);
+    if (supported.length === 0) continue;
+    const [mostCommon] = supported.sort((a, b) => b[1].size - a[1].size)[0];
+    // When bonuses were more common than the base, the most common amount is a bonus of a smaller one.
+    const base = supported
+      .map(([amount]) => amount)
+      .filter((amount) => amount === mostCommon || isBonus(mostCommon, amount))
+      .sort((a, b) => Math.abs(a) - Math.abs(b))[0];
+    const counted = [...amounts.entries()].filter(([amount]) => !isBonus(amount, base));
+    const countedSessions = counted.reduce((total, [, sessions]) => total + sessions.size, 0);
+    if ((amounts.get(base)?.size ?? 0) < countedSessions * MIN_AMOUNT_SHARE) continue;
+    rewards.push([factionID, base]);
   }
 
   const decided = new Map(rewards);
