@@ -8,10 +8,11 @@ function vote(
   playerFaction: "A" | "H",
   gains: Record<number, number>,
   spillover: Record<number, number> = {},
+  capped?: number[],
 ): Observation<ReputationTurnInValue> {
   return {
     entityId: 1,
-    value: { playerFaction, gains, spillover },
+    value: { playerFaction, gains, spillover, capped },
     confidence: "high",
     provenance: { session: `s${sessionKey}`, sessionKey: `k${sessionKey}`, t: 0 },
   };
@@ -85,6 +86,49 @@ describe("mergeReputationReward", () => {
       [92, -5000],
       [93, 1000],
     ]);
+  });
+
+  it("should not count turn-ins with a capped faction against its presence", () => {
+    expect(
+      mergeReputationReward([
+        vote(1, "A", { 92: -5000, 93: 1000 }),
+        vote(2, "A", { 92: -5000, 93: 1000 }),
+        vote(3, "A", { 93: 1000 }, {}, [92]),
+        vote(4, "A", { 93: 1000 }, {}, [92]),
+        vote(5, "A", { 93: 1000 }, {}, [92]),
+      ]),
+    ).toEqual([
+      [92, -5000],
+      [93, 1000],
+    ]);
+  });
+
+  it("should not count turn-ins with a capped faction against its spillover presence", () => {
+    expect(
+      mergeReputationReward([
+        vote(1, "A", { 69: 100 }, { 47: 69 }),
+        vote(2, "A", { 69: 100 }, { 47: 69 }),
+        vote(3, "A", { 69: 100 }, {}, [47]),
+        vote(4, "A", { 69: 100 }, {}, [47]),
+        vote(5, "A", { 69: 100 }, {}, [47]),
+      ]),
+    ).toEqual([
+      [47, 25],
+      [69, 100],
+    ]);
+  });
+
+  it("should still drop a faction missing from most turn-ins without being capped", () => {
+    expect(
+      mergeReputationReward([
+        vote(1, "A", { 92: -5000, 93: 1000 }),
+        vote(2, "A", { 92: -5000, 93: 1000 }),
+        vote(3, "A", { 93: 1000 }, {}, [92]),
+        vote(4, "A", { 93: 1000 }),
+        vote(5, "A", { 93: 1000 }),
+        vote(6, "A", { 93: 1000 }),
+      ]),
+    ).toEqual([[93, 1000]]);
   });
 
   it("should return undefined when amounts disagree too often", () => {

@@ -6,7 +6,10 @@ const ORC = { n: 3, 1: "Orc", 2: "Orc", 3: 2 };
 const HUMAN = { n: 3, 1: "Human", 2: "Human", 3: 1 };
 const HORDE = { n: 2, 1: "Horde", 2: "Horde" };
 
-type Standing = [t: number, value: number];
+type Standing = [t: number, value: number, fields?: Record<string, number>];
+
+const HATED = { reaction: 1, currentReactionThreshold: -42000, nextReactionThreshold: -6000 };
+const EXALTED = { reaction: 8, currentReactionThreshold: 42000, nextReactionThreshold: 43000 };
 
 const FACTION_NAMES: Record<number, string> = { 68: "Undercity", 76: "Orgrimmar", 87: "Bloodsail Buccaneers", 529: "Argent Dawn" };
 
@@ -19,7 +22,9 @@ function session(
   const raceSamples = race === null ? [] : [apiSample(0, 0, race)];
   const factions: Record<number, ReturnType<typeof apiSample>[]> = {};
   for (const [factionID, samples] of Object.entries(standings)) {
-    factions[Number(factionID)] = samples.map(([t, value]) => apiSample(t, t, { name: FACTION_NAMES[Number(factionID)], factionID: Number(factionID), currentStanding: value }));
+    factions[Number(factionID)] = samples.map(([t, value, fields]) =>
+      apiSample(t, t, { name: FACTION_NAMES[Number(factionID)], factionID: Number(factionID), currentStanding: value, ...fields }),
+    );
   }
   return makeSession(
     {
@@ -242,6 +247,105 @@ describe("observeReputationReward", () => {
     );
 
     expect(observations.map((obs) => obs.value)).toEqual([{ playerFaction: "H", gains: { 68: 100 }, spillover: {} }]);
+  });
+
+  it("should record a loss cut off at the bottom of hated as capped", () => {
+    const observations = observeReputationReward(
+      session([turnIn(10, 99001)], {
+        68: [[0, 3000], [10, 4000]],
+        87: [[0, -40000, HATED], [10, -42000, HATED]],
+      }),
+    );
+
+    expect(observations.map((obs) => obs.value)).toEqual([{ playerFaction: "H", gains: { 68: 1000 }, spillover: {}, capped: [87] }]);
+  });
+
+  it("should record a faction already at the bottom of hated as capped", () => {
+    const observations = observeReputationReward(
+      session([turnIn(10, 99001)], {
+        68: [[0, 3000], [10, 4000]],
+        87: [[0, -42000, HATED]],
+      }),
+    );
+
+    expect(observations.map((obs) => obs.value)).toEqual([{ playerFaction: "H", gains: { 68: 1000 }, spillover: {}, capped: [87] }]);
+  });
+
+  it("should record a gain cut off at the top of exalted as capped", () => {
+    const observations = observeReputationReward(
+      session([turnIn(10, 99001)], {
+        68: [[0, 42900, EXALTED], [10, 42999, EXALTED]],
+        87: [[0, 400], [10, 375]],
+      }),
+    );
+
+    expect(observations.map((obs) => obs.value)).toEqual([{ playerFaction: "H", gains: { 87: -25 }, spillover: {}, capped: [68] }]);
+  });
+
+  it("should keep a gain that leaves the bottom of hated", () => {
+    const observations = observeReputationReward(
+      session([turnIn(10, 99001)], { 87: [[0, -42000, HATED], [10, -41750, HATED]] }),
+    );
+
+    expect(observations.map((obs) => obs.value)).toEqual([{ playerFaction: "H", gains: { 87: 250 }, spillover: {} }]);
+  });
+
+  it("should read the limits of the legacy faction api", () => {
+    const legacy = (t: number, barValue: number) =>
+      apiSample(t, t, { n: 14, 1: "Bloodsail Buccaneers", 3: 1, 4: -42000, 5: -6000, 6: barValue, 14: 87 });
+    const observations = observeReputationReward(
+      makeSession(
+        {
+          UnitRace: { player: [apiSample(0, 0, ORC)] },
+          UnitFactionGroup: { player: [apiSample(0, 0, HORDE)] },
+          "C_Reputation.GetFactionDataByID": { 68: [apiSample(0, 0, { factionID: 68, currentStanding: 3000 }), apiSample(10, 10, { factionID: 68, currentStanding: 3100 })] },
+          GetFactionInfoByID: { 87: [legacy(0, -42000)] },
+        },
+        [turnIn(10, 99001)],
+      ),
+    );
+
+    expect(observations.map((obs) => obs.value)).toEqual([{ playerFaction: "H", gains: { 68: 100 }, spillover: {}, capped: [87] }]);
+  });
+
+  it("should drop the spillover of a capped faction", () => {
+    const observations = observeReputationReward(
+      session([turnIn(10, 99001)], {
+        68: [[0, 42900, EXALTED], [10, 42999, EXALTED]],
+        76: [[0, 5000], [10, 5025]],
+        87: [[0, 400], [10, 375]],
+      }),
+    );
+
+    expect(observations.map((obs) => obs.value)).toEqual([{ playerFaction: "H", gains: { 87: -25 }, spillover: {}, capped: [68] }]);
+  });
+
+  it("should take the limit from the stream the change is read from", () => {
+    const legacy = (t: number, barValue: number) =>
+      apiSample(t, t, { n: 14, 1: "Bloodsail Buccaneers", 3: 1, 4: -42000, 5: -6000, 6: barValue, 14: 87 });
+    const observations = observeReputationReward(
+      makeSession(
+        {
+          UnitRace: { player: [apiSample(0, 0, ORC)] },
+          UnitFactionGroup: { player: [apiSample(0, 0, HORDE)] },
+          "C_Reputation.GetFactionDataByID": {
+            87: [apiSample(0, 0, { factionID: 87, currentStanding: 400 }), apiSample(10, 10, { factionID: 87, currentStanding: 375 })],
+          },
+          GetFactionInfoByID: { 87: [legacy(0, -42000)] },
+        },
+        [turnIn(10, 99001)],
+      ),
+    );
+
+    expect(observations.map((obs) => obs.value)).toEqual([{ playerFaction: "H", gains: { 87: -25 }, spillover: {} }]);
+  });
+
+  it("should skip a turn-in when every changed faction is capped", () => {
+    const observations = observeReputationReward(
+      session([turnIn(10, 99001)], { 87: [[0, -42000, HATED]] }),
+    );
+
+    expect(observations).toEqual([]);
   });
 });
 
