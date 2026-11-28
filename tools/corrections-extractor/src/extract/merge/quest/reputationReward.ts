@@ -9,11 +9,11 @@
 //   that reward / 4, unrounded. A quest that really rewards about a quarter of
 //   another reward is treated as spillover too, so its amount may be off by under 1.
 // - A faction is kept when it shows up in at least half of the quest's turn-ins with
-//   reputation and one amount, seen in at least MIN_SESSIONS sessions, covers at least
+//   reputation where it was not capped (at a reputation limit, see the observer), and
+//   one amount, seen in at least MIN_SESSIONS sessions, covers at least
 //   MIN_AMOUNT_SHARE of the sessions not counted as bonuses. Amounts of the same sign
 //   and up to MAX_BONUS_FACTOR times its size are rested/event bonuses, so a gain or
-//   loss of that size is never counted against it. Lower amounts (e.g. cut off at a
-//   reputation cap) still count against it.
+//   loss of that size is never counted against it. Lower amounts still count against it.
 // - Some quests reward different factions per player faction, which the static
 //   corrections cannot express, so a quest is dropped when both Alliance and Horde
 //   turned it in and their results differ, including when one side has too little
@@ -39,6 +39,11 @@ function spilloverAmount(amount: number): number {
   return amount / SPILLOVER_RATIO;
 }
 
+/** Turn-ins that could show a faction's change: those where it was not at a reputation limit. */
+function uncappedTurnIns(observations: Observation<ReputationTurnInValue>[], factionID: number): number {
+  return observations.filter((obs) => !obs.value.capped?.includes(factionID)).length;
+}
+
 function mergeForPlayerFaction(observations: Observation<ReputationTurnInValue>[]): QuestReputationRewardValue | undefined {
   if (observations.length === 0) return undefined;
   const sessionsByFaction = new Map<number, Map<number, Set<number | string>>>();
@@ -58,7 +63,7 @@ function mergeForPlayerFaction(observations: Observation<ReputationTurnInValue>[
 
   const rewards: QuestReputationRewardValue = [];
   for (const [factionID, amounts] of sessionsByFaction) {
-    if ((turnInsByFaction.get(factionID) ?? 0) < observations.length * MIN_PRESENCE_SHARE) continue;
+    if ((turnInsByFaction.get(factionID) ?? 0) < uncappedTurnIns(observations, factionID) * MIN_PRESENCE_SHARE) continue;
     const supported = [...amounts.entries()].filter(([, sessions]) => sessions.size >= MIN_SESSIONS);
     if (supported.length === 0) continue;
     const [mostCommon] = supported.sort((a, b) => b[1].size - a[1].size)[0];
@@ -91,7 +96,7 @@ function mergeForPlayerFaction(observations: Observation<ReputationTurnInValue>[
   for (const [factionID, sources] of spilloverSources) {
     if (decided.has(factionID)) continue;
     const turnIns = [...sources.values()].reduce((sum, count) => sum + count, 0);
-    if (turnIns < observations.length * MIN_PRESENCE_SHARE) continue;
+    if (turnIns < uncappedTurnIns(observations, factionID) * MIN_PRESENCE_SHARE) continue;
     if ((spilloverSessions.get(factionID)?.size ?? 0) < MIN_SESSIONS) continue;
     const [source, count] = [...sources.entries()].sort((a, b) => b[1] - a[1])[0];
     const sourceAmount = decided.get(source);

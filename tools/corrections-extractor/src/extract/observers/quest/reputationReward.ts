@@ -24,7 +24,11 @@
 // Gains are changed by things the trace cannot see in full, so observations are
 // filtered and merged strictly:
 // - Human sessions, and sessions without a known race, are skipped (Diplomacy adds 10%).
-// - Turn-ins without any change are ignored: they happen when every faction is capped.
+// - A faction at the bottom of hated or the top of exalted right after the turn-in is
+//   recorded as capped instead of with its change, which the limit may have cut off,
+//   together with its spillover. Every faction at a limit is listed, not only the
+//   quest's, and a change that just reaches a limit is dropped too.
+// - Turn-ins without any other change are ignored.
 // The merge rules are in merge/quest/reputationReward.ts.
 
 import { getParamKeys, getStream } from "../../../core/emulator";
@@ -38,6 +42,8 @@ export interface ReputationTurnInValue {
   gains: Record<number, number>;
   /** factionID -> factionID of the gain it spilled over from. */
   spillover: Record<number, number>;
+  /** Factions at the bottom of hated or the top of exalted after the turn-in, whose change may be cut off. */
+  capped?: number[];
 }
 
 const CHANGE_WINDOW = 0.5;
@@ -46,9 +52,11 @@ export const SPILLOVER_RATIO = 4;
 const SPILLOVER_TOLERANCE = 1;
 const REPUTATION_MESSAGE = /^Reputation with (.+) (increased|decreased) by (\d+)\.$/;
 const FACTION_APIS = ["C_Reputation.GetFactionDataByID", "GetFactionInfoByID"] as const;
+const HATED = 1;
+const EXALTED = 8;
 
 type FactionApi = (typeof FACTION_APIS)[number];
-type StandingSample = { t: number; standing: number | null };
+type StandingSample = { t: number; standing: number | null; atLimit: boolean };
 
 /** Reputation value of one faction sample, or null when the sample has none. */
 function standingOf(api: FactionApi, value: unknown): number | null {
@@ -58,6 +66,19 @@ function standingOf(api: FactionApi, value: unknown): number | null {
       ? (value as Record<number, unknown>)[6]
       : (value as Record<string, unknown>).currentStanding;
   return typeof standing === "number" ? standing : null;
+}
+
+/** Whether a faction sample is at the bottom of hated or the top of exalted, where reputation changes are cut off. */
+function isAtLimit(api: FactionApi, value: unknown, standing: number | null): boolean {
+  if (standing === null || !value || typeof value !== "object") return false;
+  const fields = value as Record<string | number, unknown>;
+  const [reaction, min, max] =
+    api === "GetFactionInfoByID"
+      ? [fields[3], fields[4], fields[5]]
+      : [fields.reaction, fields.currentReactionThreshold, fields.nextReactionThreshold];
+  if (reaction === HATED && typeof min === "number") return standing <= min;
+  if (reaction === EXALTED && typeof max === "number") return standing >= max - 1;
+  return false;
 }
 
 /** factionID -> standing streams, C_Reputation before the legacy api. */
@@ -72,7 +93,12 @@ function standingStreams(session: SessionRecord): Map<number, StandingSample[][]
       const entries = getStream(session, api, key) ?? [];
       if (entries.length === 0) continue;
       const factionStreams = streams.get(factionID) ?? [];
-      factionStreams.push(entries.map((entry) => ({ t: entry.t, standing: standingOf(api, entry.v) })));
+      factionStreams.push(
+        entries.map((entry) => {
+          const standing = standingOf(api, entry.v);
+          return { t: entry.t, standing, atLimit: isAtLimit(api, entry.v, standing) };
+        }),
+      );
       streams.set(factionID, factionStreams);
     }
   }
@@ -111,17 +137,20 @@ function chatGains(messages: string[], factionIds: Map<string, number>): Record<
   return gains;
 }
 
+/** The stream a faction's change around `t` is read from: the first with a standing on both sides, else the preferred one. */
+function streamAt(factionStreams: StandingSample[][], t: number): StandingSample[] {
+  const hasBoth = (stream: StandingSample[]) =>
+    typeof standingAt(stream, t - CHANGE_WINDOW, true) === "number" && typeof standingAt(stream, t + CHANGE_WINDOW, false) === "number";
+  return factionStreams.find(hasBoth) ?? factionStreams[0];
+}
+
 /** Gains from the reputation values around `t`, or null when a faction was first seen within CHANGE_WINDOW. */
 function standingGains(streams: Map<number, StandingSample[][]>, t: number): Record<number, number> | null {
   const gains: Record<number, number> = {};
   for (const [factionID, factionStreams] of streams) {
-    const boundaries = factionStreams.map((stream) => ({
-      before: standingAt(stream, t - CHANGE_WINDOW, true),
-      after: standingAt(stream, t + CHANGE_WINDOW, false),
-    }));
-    // The first stream with a standing at both boundaries wins; otherwise the preferred one decides.
-    const { before, after } =
-      boundaries.find((b) => typeof b.before === "number" && typeof b.after === "number") ?? boundaries[0];
+    const stream = streamAt(factionStreams, t);
+    const before = standingAt(stream, t - CHANGE_WINDOW, true);
+    const after = standingAt(stream, t + CHANGE_WINDOW, false);
     if (after === undefined) continue;
     if (before === undefined) return null;
     if (before === null || after === null || before === after) continue;
@@ -130,12 +159,25 @@ function standingGains(streams: Map<number, StandingSample[][]>, t: number): Rec
   return gains;
 }
 
+/** Factions at a reputation limit right after `t`, whose change at `t` may be cut off. */
+function cappedFactions(streams: Map<number, StandingSample[][]>, t: number): number[] {
+  const capped: number[] = [];
+  for (const [factionID, factionStreams] of streams) {
+    if (sampleAt(streamAt(factionStreams, t), t + CHANGE_WINDOW, false)?.atLimit) capped.push(factionID);
+  }
+  return capped;
+}
+
 /** Last standing at or before `t` (strictly before when `strict`), undefined when none was sampled yet. */
 function standingAt(stream: StandingSample[], t: number, strict: boolean): number | null | undefined {
-  let result: number | null | undefined;
+  return sampleAt(stream, t, strict)?.standing;
+}
+
+function sampleAt(stream: StandingSample[], t: number, strict: boolean): StandingSample | undefined {
+  let result: StandingSample | undefined;
   for (const entry of stream) {
     if (strict ? entry.t >= t : entry.t > t) break;
-    result = entry.standing;
+    result = entry;
   }
   return result;
 }
@@ -205,11 +247,19 @@ export const observeReputationReward: FieldObserver<ReputationTurnInValue> = (se
       factionIds ??= factionIdsByName(session);
       gains = chatGains(messages, factionIds);
     }
-    if (gains === null || Object.keys(gains).length === 0) continue;
+    if (gains === null) continue;
+    const capped = cappedFactions(streams, turnIn.t);
+    // Split before dropping capped factions, so the spillover of a capped faction is not taken for a gain.
+    const split = splitSpillover(gains);
+    for (const factionID of capped) delete split.gains[factionID];
+    for (const [factionID, source] of Object.entries(split.spillover)) {
+      if (capped.includes(Number(factionID)) || capped.includes(source)) delete split.spillover[Number(factionID)];
+    }
+    if (Object.keys(split.gains).length === 0 && Object.keys(split.spillover).length === 0) continue;
 
     observations.push({
       entityId: questID,
-      value: { playerFaction, ...splitSpillover(gains) },
+      value: { playerFaction, ...split, ...(capped.length > 0 ? { capped } : {}) },
       confidence: "high",
       provenance: { session: sessionLabel(session), t: turnIn.t },
     });
