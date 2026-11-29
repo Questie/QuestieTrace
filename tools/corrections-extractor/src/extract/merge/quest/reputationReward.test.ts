@@ -83,8 +83,8 @@ describe("mergeReputationReward", () => {
         vote(4, "A", { 92: -5000, 93: 1000 }),
       ]),
     ).toEqual([
-      [92, -5000],
       [93, 1000],
+      [92, -5000],
     ]);
   });
 
@@ -98,8 +98,8 @@ describe("mergeReputationReward", () => {
         vote(5, "A", { 93: 1000 }, {}, [92]),
       ]),
     ).toEqual([
-      [92, -5000],
       [93, 1000],
+      [92, -5000],
     ]);
   });
 
@@ -225,6 +225,16 @@ describe("mergeReputationReward", () => {
     expect(mergeReputationReward([vote(1, "H", { 87: -25, 68: 100 }), vote(2, "H", { 87: -25, 68: 100 })])).toEqual([
       [68, 100],
       [87, -25],
+    ]);
+  });
+
+  it("should list gains before losses, each sorted by faction id", () => {
+    const gains = { 92: -5000, 93: 1000, 94: 500, 95: -500 };
+    expect(mergeReputationReward([vote(1, "A", gains), vote(2, "A", gains)])).toEqual([
+      [93, 1000],
+      [94, 500],
+      [92, -5000],
+      [95, -500],
     ]);
   });
 });
