@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Observation } from "../../observation";
 import type { ReputationTurnInValue } from "../../observers/quest/reputationReward";
-import { mergeReputationReward } from "./reputationReward";
+import { mergeReputationReward, mergeReputationRewardByFaction } from "./reputationReward";
 
 function vote(
   sessionKey: number,
@@ -236,5 +236,18 @@ describe("mergeReputationReward", () => {
       [92, -5000],
       [95, -500],
     ]);
+  });
+});
+
+describe("mergeReputationRewardByFaction", () => {
+  it("should merge the turn-ins of each player faction on their own", () => {
+    expect(
+      mergeReputationRewardByFaction([
+        vote(1, "A", { 2566: 75 }),
+        vote(2, "A", { 2566: 75 }),
+        vote(3, "H", { 2587: 75 }),
+        vote(4, "H", { 2587: 75 }),
+      ]),
+    ).toEqual({ alliance: [[2566, 75]], horde: [[2587, 75]] });
   });
 });

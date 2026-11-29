@@ -35,11 +35,12 @@ import type { TurnInPoiValue } from "./observers/quest/turnInPoi";
 import type { SpawnObservationValue } from "./observers/npc/spawns";
 import { mergeQuestObjectives, mergeQuestTriggerEnds } from "./merge/quest";
 import type { QuestTriggerEndValue } from "./observers/quest";
-import { mergeReputationReward } from './merge/quest';
+import { mergeReputationReward, mergeReputationRewardByFaction } from "./merge/quest/reputationReward";
 import { mergeQuestXp } from "./merge/quest/questXp";
 import type { QuestXpValue } from "./observers/quest/questXp";
 import { itemNameFor } from "./merge/resources/item-names";
-import { writeQuestieCorrectionsLua } from "./schema/corrections-writer";
+import { writeQuestieCorrectionsLua, writeQuestieDynamicCorrectionsLua } from "./schema/corrections-writer";
+import { isFactionSplit, mergeByFaction, type FactionValues } from "./merge/quest/factionSplit";
 import { writeQuestXpLua } from "./schema/quest-xp-writer";
 import {mergeRequiredLevel} from './merge/quest/requiredLevel';
 import { mergeQuestFactions, mergeRequiredRaces, summarizeReactions, type ReactionSummary } from "./merge/quest/requiredRaces";
@@ -65,6 +66,8 @@ export interface FactBundle {
   itemFixes: string;
   objectFixes: string;
   questXp: string;
+  /** Dynamic Corrections of the quest values that differ between Alliance and Horde. */
+  questDynamicFixes: string;
   /** Exported items without a name in the enUS ItemSparse CSV, so their trace name is used. */
   itemsMissingFromCsv: number[];
 }
@@ -206,6 +209,55 @@ function withAllObjectivesCovered(
 /** Names from the locale's ItemSparse CSV, which have no random suffix ("of the Bear"); trace names only for items it lacks. */
 export function withItemSparseNames(names: Map<number, Fact<string>>, locale: string): Map<number, Fact<string>> {
   return mapFactsWithId(names, (id, name) => itemNameFor(locale, id) ?? name);
+}
+
+type StoredField = <T, R>(key: ObserverKey, merge: (observations: Observation<T>[]) => R, extraKey?: string) => Map<number, Fact<R>>;
+
+/**
+ * Merges a quest's starters or finishers once per player faction. The faction of a session comes
+ * from its questFactions observation of the same quest, read along as `extraKey`.
+ */
+function giversByFaction<T extends object, R>(merge: (observations: Observation<T>[]) => R | undefined) {
+  return (observations: Observation<T | Faction>[]): FactionValues<R> => {
+    const sessionOf = (observation: Observation<unknown>) => observation.provenance.sessionKey ?? observation.provenance.session;
+    // A session that saw the quest as both factions (a faction change) is left out.
+    const factionBySession = new Map<string, Faction | null>();
+    const givers: Observation<T>[] = [];
+    for (const observation of observations) {
+      if (observation.value === "A" || observation.value === "H") {
+        const known = factionBySession.get(sessionOf(observation));
+        factionBySession.set(sessionOf(observation), known === undefined || known === observation.value ? observation.value : null);
+      } else {
+        givers.push(observation as Observation<T>);
+      }
+    }
+    return mergeByFaction(givers, (observation) => factionBySession.get(sessionOf(observation)) ?? undefined, merge);
+  };
+}
+
+/**
+ * The quest fields above `maxQuestId` whose Alliance and Horde values differ, as one record per quest
+ * and faction. Quests known from Classic already have their faction corrections in QuestieDB.
+ */
+function factionSplitQuestValues(
+  field: StoredField,
+  maxQuestId: number,
+): { alliance: Map<number, Record<string, unknown>>; horde: Map<number, Record<string, unknown>> } {
+  const alliance = new Map<number, Record<string, unknown>>();
+  const horde = new Map<number, Record<string, unknown>>();
+  const byField: [string, Map<number, Fact<FactionValues<unknown>>>][] = [
+    ["finishedBy", field("finishedBy", giversByFaction(mergeFinishedBy), "questFactions")],
+    ["startedBy", field("startedBy", giversByFaction(mergeStartedBy), "questFactions")],
+    ["reputationReward", field("reputationReward", mergeReputationRewardByFaction)],
+  ];
+  for (const [name, facts] of byField) {
+    for (const [questId, fact] of facts) {
+      if (questId <= maxQuestId || !isFactionSplit(fact.value)) continue;
+      alliance.set(questId, { ...alliance.get(questId), [name]: fact.value.alliance });
+      horde.set(questId, { ...horde.get(questId), [name]: fact.value.horde });
+    }
+  }
+  return { alliance, horde };
 }
 
 /** Drops facts whose merge decided not to export a value. */
@@ -395,12 +447,23 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
 
   const exportedItemRecords = filterBelowMax(itemRecords, "item");
 
+  // Values that differ between Alliance and Horde go into Dynamic Corrections of each faction. The
+  // static quest corrections leave them out, but the NPCs and objects keep both factions' relations.
+  const factionSplits = factionSplitQuestValues(field, effectiveMaxIds.quest);
+  const staticQuestRecords = new Map<number, Record<string, unknown>>();
+  for (const [id, record] of exportedQuestRecords) {
+    const split = factionSplits.alliance.get(id);
+    const kept = split ? Object.fromEntries(Object.entries(record).filter(([name]) => !(name in split))) : record;
+    if (Object.keys(kept).length > 0) staticQuestRecords.set(id, kept);
+  }
+
   return {
     npcFixes: writeQuestieCorrectionsLua("ForeverNpcTraces", "npcKeys", withQuestRelations(npcRecords, questRelations.npcs, "npc"), header),
-    questFixes: writeQuestieCorrectionsLua("ForeverQuestTraces", "questKeys", exportedQuestRecords, header),
+    questFixes: writeQuestieCorrectionsLua("ForeverQuestTraces", "questKeys", staticQuestRecords, header),
     itemFixes: writeQuestieCorrectionsLua("ForeverItemTraces", "itemKeys", exportedItemRecords, header),
     objectFixes: writeQuestieCorrectionsLua("ForeverObjectTraces", "objectKeys", withQuestRelations(objectRecords, questRelations.objects, "object"), header),
     questXp: writeQuestXpLua(questXpRows, header),
+    questDynamicFixes: writeQuestieDynamicCorrectionsLua("ForeverQuestDynamicTraces", "questKeys", factionSplits, header),
     itemsMissingFromCsv: [...exportedItemRecords.keys()].filter((id) => itemNameFor("enUS", id) === undefined).sort((a, b) => a - b),
   };
 }
