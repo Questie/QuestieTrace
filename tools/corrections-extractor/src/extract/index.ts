@@ -245,10 +245,15 @@ function factionSplitQuestValues(
 ): { alliance: Map<number, Record<string, unknown>>; horde: Map<number, Record<string, unknown>> } {
   const alliance = new Map<number, Record<string, unknown>>();
   const horde = new Map<number, Record<string, unknown>>();
+  // Quests known from Classic are not merged at all, which saves most of the work.
+  const aboveMax =
+    <T, R>(merge: (observations: Observation<T>[]) => FactionValues<R>) =>
+    (observations: Observation<T>[]): FactionValues<R> =>
+      (observations[0]?.entityId ?? 0) > maxQuestId ? merge(observations) : { alliance: undefined, horde: undefined };
   const byField: [string, Map<number, Fact<FactionValues<unknown>>>][] = [
-    ["finishedBy", field("finishedBy", giversByFaction(mergeFinishedBy), "questFactions")],
-    ["startedBy", field("startedBy", giversByFaction(mergeStartedBy), "questFactions")],
-    ["reputationReward", field("reputationReward", mergeReputationRewardByFaction)],
+    ["finishedBy", field("finishedBy", aboveMax(giversByFaction(mergeFinishedBy)), "questFactions")],
+    ["startedBy", field("startedBy", aboveMax(giversByFaction(mergeStartedBy)), "questFactions")],
+    ["reputationReward", field("reputationReward", aboveMax(mergeReputationRewardByFaction))],
   ];
   for (const [name, facts] of byField) {
     for (const [questId, fact] of facts) {

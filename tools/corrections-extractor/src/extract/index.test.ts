@@ -1122,6 +1122,14 @@ describe("faction-dependent quest values", () => {
     expect(bundle.questDynamicFixes).not.toContain(`[${WRIT}] = {`);
   });
 
+  it("should keep the fields both factions agree on in the static corrections of a split quest", () => {
+    const bundle = run([...sessions("A", 256390, 2566), ...sessions("H", 256390, 2587)]);
+
+    expect(bundle.questFixes).toContain("[questKeys.finishedBy_add] = {{256390}},");
+    expect(bundle.questDynamicFixes).toContain("[questKeys.reputationReward] = {{2587,75}},");
+    expect(bundle.questDynamicFixes).not.toContain("questKeys.finishedBy");
+  });
+
   it("should not export Dynamic Corrections of quests known from Classic", () => {
     const bundle = run([...sessions("A", 256390, 2566, 1393), ...sessions("H", 256386, 2587, 1393)], 90000);
 
