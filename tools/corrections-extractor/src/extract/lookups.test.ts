@@ -29,10 +29,26 @@ const ITEM_LINK_FR = "|cffffffff|Hitem:30000::::::::1:::::::|h[Épée]|h|r";
 function run(sessions: SessionRecord[]) {
   const acc = createLookupAccumulator();
   foldLookupSessions(acc, sessions);
-  return finalizeLookups(acc);
+  return finalizeLookups(acc).lookups;
+}
+
+function missingFromCsv(sessions: SessionRecord[]) {
+  const acc = createLookupAccumulator();
+  foldLookupSessions(acc, sessions);
+  return finalizeLookups(acc).itemsMissingFromCsv;
 }
 
 describe("finalizeLookups", () => {
+  it("should take item names from the ItemSparse CSV of the locale over the trace", () => {
+    const bundle = run([itemSession("deDE", "|cffffffff|Hitem:2589::::::::1:::::::|h[Leinenstoff des Bären]|h|r")]);
+
+    expect(bundle.lookupItems.deDE).toContain('[2589] = "Leinenstoff",');
+  });
+
+  it("should report items the locale's ItemSparse CSV does not have", () => {
+    expect(missingFromCsv([itemSession("deDE", ITEM_LINK_DE)])).toEqual([30000]);
+  });
+
   it("should write the item name of the newest sessions", () => {
     const renamed = "|cffffffff|Hitem:30000::::::::1:::::::|h[Neues Schwert]|h|r";
     const bundle = run([
@@ -80,7 +96,7 @@ describe("finalizeLookups", () => {
   it("should write lookups for IDs known from Classic too", () => {
     const bundle = run([itemSession("deDE", "|cffffffff|Hitem:25::::::::1:::::::|h[Kurzschwert]|h|r")]);
 
-    expect(bundle.lookupItems.deDE).toContain('[25] = "Kurzschwert",');
+    expect(bundle.lookupItems.deDE).toContain('[25] = "Abgenutztes Kurzschwert",');
   });
 
   it("should write quest titles together with their objectives text", () => {

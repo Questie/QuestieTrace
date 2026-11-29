@@ -50,6 +50,8 @@ export interface ExtractMeta {
   partialFiles: { name: string; droppedExports: string[] }[];
   /** Session copies skipped because a newer copy was already folded in. */
   duplicateSessionsSkipped: number;
+  /** Exported items without a name in an ItemSparse CSV (merge/resources): the CSVs may need an update. */
+  itemsMissingFromCsv: number[];
   generatedAt: string;
 }
 
@@ -257,7 +259,8 @@ async function writeOutputs(store: ObservedStore, outputDir: string, log: (messa
     for (const [field, fileName] of Object.entries(OUTPUT_FILES)) {
       writeFileSync(join(outputDir, fileName), bundle[field as keyof typeof OUTPUT_FILES]);
     }
-    writeLookups(finalizeLookups(lookupAcc), outputDir);
+    const lookups = finalizeLookups(lookupAcc);
+    writeLookups(lookups.lookups, outputDir);
 
     const meta: ExtractMeta = {
       sessionCount: acc.sessionCount,
@@ -266,6 +269,7 @@ async function writeOutputs(store: ObservedStore, outputDir: string, log: (messa
       skippedFiles: entries.flatMap(([name, entry]) => (entry.error === undefined ? [] : [{ name, error: entry.error }])),
       partialFiles: loaded.flatMap(([name, entry]) => (entry.droppedExports.length === 0 ? [] : [{ name, droppedExports: entry.droppedExports }])),
       duplicateSessionsSkipped: duplicateCopies + loaded.reduce((sum, [, entry]) => sum + entry.duplicates, 0),
+      itemsMissingFromCsv: [...new Set([...bundle.itemsMissingFromCsv, ...lookups.itemsMissingFromCsv])].sort((a, b) => a - b),
       generatedAt: now.toISOString(),
     };
     writeFileSync(join(outputDir, "meta.json"), JSON.stringify(meta, null, 2));

@@ -8,6 +8,7 @@ import type { SessionRecord } from "../core/types";
 import { addScalarGroup, addToScalarSummary, aggregateAgreedScalarSummary, aggregateNewestNameScalarSummary, aggregateNewestScalarSummary, aggregateScalarSummary, type ScalarGroup, type ScalarSummary } from "./aggregate";
 import type { Localized, Observation } from "./observation";
 import { LOOKUP_OBSERVERS as OBSERVERS, observeLookupSession, SKIPPED_LOCALE, type LookupObserverKey as ObserverKey, type StagedLookupSession } from "./observe-lookups";
+import { itemNameFor } from "./merge/resources/item-names";
 import { writeLookupLua } from "./schema/lookup-writer";
 
 export { observeLookupSession, type StagedLookupSession } from "./observe-lookups";
@@ -35,6 +36,13 @@ export interface LookupAccumulator {
 
 /** Directory name -> locale -> Lua module content. */
 export type LookupBundle = Record<string, Record<string, string>>;
+
+export interface FinalizedLookups {
+  /** Per lookup directory (lookupItems, ...), the module of each locale. */
+  lookups: LookupBundle;
+  /** Items without a name in the ItemSparse CSV of a locale they are exported for, so their trace name is used. */
+  itemsMissingFromCsv: number[];
+}
 
 export function createLookupAccumulator(): LookupAccumulator {
   const summaries = {} as LookupAccumulator["summaries"];
@@ -92,7 +100,7 @@ export function addStagedLookupSessions(acc: LookupAccumulator, staged: StagedLo
   }
 }
 
-export function finalizeLookups(acc: LookupAccumulator): LookupBundle {
+export function finalizeLookups(acc: LookupAccumulator): FinalizedLookups {
   function valuesFor(key: ObserverKey, locale: string): Map<number, unknown> {
     const values = new Map<number, unknown>();
     const summary = acc.summaries[key].get(locale);
@@ -129,8 +137,15 @@ export function finalizeLookups(acc: LookupAccumulator): LookupBundle {
     if (entries.size > 0) bundle.lookupQuests[locale] = writeLookupLua("questLookup", locale, entries);
   }
 
+  const itemsMissingFromCsv = new Set<number>();
   for (const locale of locales("itemName")) {
-    const entries = valuesFor("itemName", locale);
+    // Names from the locale's ItemSparse CSV have no random suffix ("des Bären"); trace names only for items it lacks.
+    const entries = new Map<number, string>();
+    for (const [id, name] of valuesFor("itemName", locale)) {
+      const csvName = itemNameFor(locale, id);
+      if (csvName === undefined) itemsMissingFromCsv.add(id);
+      entries.set(id, csvName ?? (name as string));
+    }
     if (entries.size > 0) bundle.lookupItems[locale] = writeLookupLua("itemLookup", locale, entries);
   }
 
@@ -139,5 +154,5 @@ export function finalizeLookups(acc: LookupAccumulator): LookupBundle {
     if (entries.size > 0) bundle.lookupObjects[locale] = writeLookupLua("objectLookup", locale, entries);
   }
 
-  return bundle;
+  return { lookups: bundle, itemsMissingFromCsv: [...itemsMissingFromCsv].sort((a, b) => a - b) };
 }

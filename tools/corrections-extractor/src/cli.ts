@@ -36,6 +36,13 @@ for (const skipped of meta.skippedFiles) {
 if (meta.partialFiles.length > 0) {
   console.warn(`${meta.partialFiles.length} submission(s) partly decoded (details in ${resolve(outputDir, "meta.json")})`);
 }
+if (meta.itemsMissingFromCsv.length > 0) {
+  const shown = meta.itemsMissingFromCsv.slice(0, 20).join(", ");
+  const more = meta.itemsMissingFromCsv.length > 20 ? ", ..." : "";
+  console.warn(
+    `${meta.itemsMissingFromCsv.length} item(s) have no name in the ItemSparse CSVs and use their trace name, the CSVs may need an update: ${shown}${more} (full list in ${resolve(outputDir, "meta.json")})`,
+  );
+}
 if (meta.duplicateSessionsSkipped > 0) {
   // Exports contain every saved session, so later submissions repeat earlier sessions.
   console.log(`Ignored ${meta.duplicateSessionsSkipped} older copies of sessions that later submissions exported again (the newest copy is used)`);
