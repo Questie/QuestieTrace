@@ -338,6 +338,30 @@ describe("extractAll (quest/item/object entities)", () => {
     expect(itemFixes).toContain('[itemKeys.name] = "Tough Wolf Meat",');
   });
 
+  describe("item names", () => {
+    const looted = (link: string) =>
+      makeForeverSession({
+        GetLootSlotLink: { "1": [apiSample(0, 0, link)] },
+        GetLocale: { player: [apiSample(0, 0, "enUS")] },
+      });
+    const extractItems = (sessions: SessionRecord[]) =>
+      extractAll(sessions, { sourceFileNames: ["test.lua"], maxIds: { npc: 0, quest: 0, item: 0, object: 0 } });
+
+    it("should take the name from the ItemSparse CSV over the trace", () => {
+      // Item links carry random suffixes such as "of the Bear".
+      const { itemFixes } = extractItems([looted("|Hitem:2589::::::::1::::::::::|h[Linen Cloth of the Bear]|h[|r")]);
+
+      expect(itemFixes).toContain('[itemKeys.name] = "Linen Cloth",');
+    });
+
+    it("should fall back to the trace name and report items the CSV does not have", () => {
+      const bundle = extractItems([looted("|Hitem:999999::::::::1::::::::::|h[Brand New Item]|h[|r")]);
+
+      expect(bundle.itemFixes).toContain('[itemKeys.name] = "Brand New Item",');
+      expect(bundle.itemsMissingFromCsv).toEqual([999999]);
+    });
+  });
+
   describe("object names", () => {
     const sighting = (name: string, serverTime: number, objectId = 2843) =>
       makeForeverSession({

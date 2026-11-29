@@ -63,17 +63,19 @@ The results are written to `output/`:
 |---|---|
 | `foreverNpcTraces.lua` | NPC corrections |
 | `foreverQuestTraces.lua` | Quest corrections |
-| `foreverItemTraces.lua` | Item corrections |
+| `foreverItemTraces.lua` | Item corrections. Names come from the enUS `ItemSparse` DB2 export (see below), the trace's only for items it lacks |
 | `foreverObjectTraces.lua` | Object corrections |
 | `xpDB-traces.lua` | Quest XP rows (`QuestXP.db[questId] = {level, xp}`) for every quest seen in Forever, Classic ones included (unlike the other exports, not limited to IDs above the Classic maximum), from `GetRewardXP`. Only samples where the quest is at most five levels below the player are used, as the client scales the reward down beyond that. The shown XP is rounded, so it is matched with the Forever `QuestXP` DBC table (`src/extract/resources/QuestXP.*.csv`) and the table's raw value is written; samples that match no value of the quest level are dropped. Place it in QuestieDB `support/Forever/QuestXP/` |
 | `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` | Translations, see below |
-| `meta.json` | `sessionCount`, `submissionCount`, `exportCount`, `skippedFiles`, `partialFiles` (submissions of which only some exports could be decoded), `duplicateSessionsSkipped` and `generatedAt` of the run |
+| `meta.json` | `sessionCount`, `submissionCount`, `exportCount`, `skippedFiles`, `partialFiles` (submissions of which only some exports could be decoded), `duplicateSessionsSkipped`, `itemsMissingFromCsv` (exported items without a name in an `ItemSparse` CSV, see below) and `generatedAt` of the run |
 
 The trace-analyzer's Extract tab shows these files for copy/download.
 
 ### Translations
 
 The same run writes Questie l10n lookup modules for every non-enUS locale found in the Forever traces, one directory per entity (`output/lookupNpcs/`, `output/lookupQuests/`, `output/lookupItems/`, `output/lookupObjects/`) with one file per locale (e.g. `output/lookupItems/deDE.lua`). Unlike the corrections, every observed ID is exported, Classic ones included. NPC subnames come from the mouseover tooltip (`UnitSubName`); NPCs without an observed subname get `nil`. Traces recorded with schema 21 or later carry the NPC's GUID with each subname (`UnitSubNameGUID`). For older traces the NPC is inferred: it is the one targeted within a second after the subname was shown, outside of combat (see `observers/npc/subName.ts`). Because subnames are sometimes attached to a neighbouring NPC, a subname is only exported when at least two sessions with a server time saw it and it has twice the sessions of any other value for that NPC (`aggregateAgreedScalarSummary`).
+
+Item names, in the corrections and in the lookups, come from the `ItemSparse` DB2 exports in `src/extract/merge/resources/`, one per locale (`ItemSparse.<build>.<locale>.csv`): item links carry random suffixes ("of the Bear"), the CSV names do not. Items a CSV lacks keep their trace name, and the run ends with a warning listing them, as the CSVs may then need an update. These CSVs are only read by the merge, so replacing them never rebuilds the observation store. CSVs the observers need stay in `src/extract/resources/`.
 
 ## How it works
 

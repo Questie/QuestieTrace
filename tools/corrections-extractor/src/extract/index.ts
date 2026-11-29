@@ -38,6 +38,7 @@ import type { QuestTriggerEndValue } from "./observers/quest";
 import { mergeReputationReward } from './merge/quest';
 import { mergeQuestXp } from "./merge/quest/questXp";
 import type { QuestXpValue } from "./observers/quest/questXp";
+import { itemNameFor } from "./merge/resources/item-names";
 import { writeQuestieCorrectionsLua } from "./schema/corrections-writer";
 import { writeQuestXpLua } from "./schema/quest-xp-writer";
 import {mergeRequiredLevel} from './merge/quest/requiredLevel';
@@ -64,6 +65,8 @@ export interface FactBundle {
   itemFixes: string;
   objectFixes: string;
   questXp: string;
+  /** Exported items without a name in the enUS ItemSparse CSV, so their trace name is used. */
+  itemsMissingFromCsv: number[];
 }
 
 /**
@@ -200,12 +203,23 @@ function withAllObjectivesCovered(
   return { objectives: coveredObjectives, triggerEnds: coveredTriggerEnds };
 }
 
+/** Names from the locale's ItemSparse CSV, which have no random suffix ("of the Bear"); trace names only for items it lacks. */
+export function withItemSparseNames(names: Map<number, Fact<string>>, locale: string): Map<number, Fact<string>> {
+  return mapFactsWithId(names, (id, name) => itemNameFor(locale, id) ?? name);
+}
+
 /** Drops facts whose merge decided not to export a value. */
 function onlyDefinedFacts<T>(facts: Map<number, Fact<T | undefined>>): Map<number, Fact<T>> {
   const out = new Map<number, Fact<T>>();
   for (const [id, fact] of facts) {
     if (fact.value !== undefined) out.set(id, fact as Fact<T>);
   }
+  return out;
+}
+
+function mapFactsWithId<T, R>(facts: Map<number, Fact<T>>, map: (id: number, value: T) => R): Map<number, Fact<R>> {
+  const out = new Map<number, Fact<R>>();
+  for (const [id, fact] of facts) out.set(id, { ...fact, value: map(id, fact.value) });
   return out;
 }
 
@@ -331,7 +345,7 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
     rank: onlyDefinedFacts(field("npcRank", mergeNpcRank)),
   });
   const itemRecords = emitItemRecords({
-    name: aggregateNewestScalarSummary(scalars.itemName),
+    name: withItemSparseNames(aggregateNewestScalarSummary(scalars.itemName), "enUS"),
     npcDrops: field("npcDrops", mergeNpcDrops,
     ),
     objectDrops: field("objectDrops", mergeObjectDrops,
@@ -379,11 +393,14 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
     return merged;
   }
 
+  const exportedItemRecords = filterBelowMax(itemRecords, "item");
+
   return {
     npcFixes: writeQuestieCorrectionsLua("ForeverNpcTraces", "npcKeys", withQuestRelations(npcRecords, questRelations.npcs, "npc"), header),
     questFixes: writeQuestieCorrectionsLua("ForeverQuestTraces", "questKeys", exportedQuestRecords, header),
-    itemFixes: writeQuestieCorrectionsLua("ForeverItemTraces", "itemKeys", filterBelowMax(itemRecords, "item"), header),
+    itemFixes: writeQuestieCorrectionsLua("ForeverItemTraces", "itemKeys", exportedItemRecords, header),
     objectFixes: writeQuestieCorrectionsLua("ForeverObjectTraces", "objectKeys", withQuestRelations(objectRecords, questRelations.objects, "object"), header),
     questXp: writeQuestXpLua(questXpRows, header),
+    itemsMissingFromCsv: [...exportedItemRecords.keys()].filter((id) => itemNameFor("enUS", id) === undefined).sort((a, b) => a - b),
   };
 }

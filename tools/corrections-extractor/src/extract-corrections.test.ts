@@ -61,7 +61,15 @@ describe("extractCorrections", () => {
     expect(readFileSync(join(outputDir, "xpDB-traces.lua"), "utf8")).toContain("---@type QuestXP");
     expect(existsSync(join(outputDir, "lookupNpcs"))).toBe(true);
     expect(JSON.parse(readFileSync(join(outputDir, "meta.json"), "utf8"))).toEqual(meta);
-    expect(meta).toMatchObject({ sessionCount: 1, submissionCount: 1, exportCount: 1, skippedFiles: [], partialFiles: [], duplicateSessionsSkipped: 0 });
+    expect(meta).toMatchObject({
+      sessionCount: 1,
+      submissionCount: 1,
+      exportCount: 1,
+      skippedFiles: [],
+      partialFiles: [],
+      duplicateSessionsSkipped: 0,
+      itemsMissingFromCsv: [],
+    });
   });
 
   it("should log how long each section of the run took", async () => {
@@ -97,7 +105,7 @@ describe("extractCorrections", () => {
 
   it("should only write lookups for valid locale names", async () => {
     const { traceDataDir, outputDir } = setupDirs({ "2026-10/2026-10-01_000000Z_a.json": submission("a") });
-    vi.spyOn(lookups, "finalizeLookups").mockReturnValue({ lookupItems: { deDE: "de", "../../evil": "evil" } });
+    vi.spyOn(lookups, "finalizeLookups").mockReturnValue({ lookups: { lookupItems: { deDE: "de", "../../evil": "evil" } }, itemsMissingFromCsv: [] });
 
     await extractCorrections(traceDataDir, outputDir, { log: () => undefined, workers: 0 });
 
