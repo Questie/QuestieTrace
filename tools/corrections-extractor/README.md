@@ -63,6 +63,7 @@ The results are written to `output/`:
 |---|---|
 | `foreverNpcTraces.lua` | NPC corrections |
 | `foreverQuestTraces.lua` | Quest corrections |
+| `foreverQuestDynamicTraces.lua` | Quest values that differ between Alliance and Horde (starters, finishers, reputation rewards, e.g. the Craftsman's Writs), as Dynamic Corrections: `:LoadDynamic()` returns the corrections of the player's faction. Only for quests above the Classic maximum. These fields are left out of `foreverQuestTraces.lua` for such quests; QuestieDB needs a manifest entry for the module |
 | `foreverItemTraces.lua` | Item corrections. Names come from the enUS `ItemSparse` DB2 export (see below), the trace's only for items it lacks |
 | `foreverObjectTraces.lua` | Object corrections |
 | `xpDB-traces.lua` | Quest XP rows (`QuestXP.db[questId] = {level, xp}`) for every quest seen in Forever, Classic ones included (unlike the other exports, not limited to IDs above the Classic maximum), from `GetRewardXP`. Only samples where the quest is at most five levels below the player are used, as the client scales the reward down beyond that. The shown XP is rounded, so it is matched with the Forever `QuestXP` DBC table (`src/extract/resources/QuestXP.*.csv`) and the table's raw value is written; samples that match no value of the quest level are dropped. Place it in QuestieDB `support/Forever/QuestXP/` |

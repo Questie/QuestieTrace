@@ -59,6 +59,7 @@ describe("extractCorrections", () => {
     expect(readFileSync(join(outputDir, "foreverItemTraces.lua"), "utf8")).toContain("function ForeverItemTraces:Load()");
     expect(readFileSync(join(outputDir, "foreverObjectTraces.lua"), "utf8")).toContain("function ForeverObjectTraces:Load()");
     expect(readFileSync(join(outputDir, "xpDB-traces.lua"), "utf8")).toContain("---@type QuestXP");
+    expect(readFileSync(join(outputDir, "foreverQuestDynamicTraces.lua"), "utf8")).toContain("function ForeverQuestDynamicTraces:LoadDynamic()");
     expect(existsSync(join(outputDir, "lookupNpcs"))).toBe(true);
     expect(JSON.parse(readFileSync(join(outputDir, "meta.json"), "utf8"))).toEqual(meta);
     expect(meta).toMatchObject({

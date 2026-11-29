@@ -17,9 +17,11 @@
 // - Some quests reward different factions per player faction, which the static
 //   corrections cannot express, so a quest is dropped when both Alliance and Horde
 //   turned it in and their results differ, including when one side has too little
-//   data to decide.
+//   data to decide. When both sides decided, mergeReputationRewardByFaction gives
+//   their rewards for the Dynamic Corrections (see factionSplit.ts).
 
 import type { Observation } from "../../observation";
+import type { FactionValues } from "./factionSplit";
 import { SPILLOVER_RATIO, type ReputationTurnInValue } from "../../observers/quest/reputationReward";
 
 export type QuestReputationRewardValue = Array<[number, number]>;
@@ -106,6 +108,14 @@ function mergeForPlayerFaction(observations: Observation<ReputationTurnInValue>[
   if (rewards.length === 0) return undefined;
   // Gains come before losses, each sorted by faction id.
   return rewards.sort((a, b) => Number(b[1] > 0) - Number(a[1] > 0) || a[0] - b[0]);
+}
+
+/** The reward of each player faction on its own, for quests that reward different factions per side. */
+export function mergeReputationRewardByFaction(observations: Observation<ReputationTurnInValue>[]): FactionValues<QuestReputationRewardValue> {
+  return {
+    alliance: mergeForPlayerFaction(observations.filter((obs) => obs.value.playerFaction === "A")),
+    horde: mergeForPlayerFaction(observations.filter((obs) => obs.value.playerFaction === "H")),
+  };
 }
 
 /** Returns undefined when no reliable reward could be derived. */

@@ -1063,3 +1063,68 @@ describe("addStagedSessions provenance", () => {
     expect(acc.observations.all("npcLevel").map((obs) => obs.provenance.sessionKey)).toEqual(["#1", "#2"]);
   });
 });
+
+describe("faction-dependent quest values", () => {
+  const WRIT = 94212;
+
+  /** One session of a character of `faction` that turned in the writ at `finisher` and gained `reputation`. */
+  function turnIn(sessionKey: string, faction: "A" | "H", finisher: number, reputation: number, quest = WRIT): StagedSession {
+    const provenance = { session: sessionKey, t: 1 };
+    return {
+      sessionKey,
+      sessionTime: 100,
+      scalars: [],
+      observations: [
+        ["questFactions", [{ entityId: quest, value: faction, confidence: "high", provenance }]],
+        ["finishedBy", [{ entityId: quest, value: { creatureId: finisher }, confidence: "high", provenance }]],
+        [
+          "reputationReward",
+          [{ entityId: quest, value: { playerFaction: faction, gains: { [reputation]: 75 }, spillover: {} }, confidence: "high", provenance }],
+        ],
+      ],
+    };
+  }
+
+  function run(sessions: StagedSession[], maxQuestId = 0) {
+    const acc = createAccumulator({ npc: 0, quest: maxQuestId, item: 0, object: 0 });
+    addStagedSessions(acc, sessions);
+    return finalize(acc, { sourceFileNames: ["test.lua"] });
+  }
+
+  const sessions = (faction: "A" | "H", finisher: number, reputation: number, quest = WRIT) =>
+    Array.from({ length: MIN_GIVER_SESSIONS }, (_, i) => turnIn(`${faction}${quest}-${i}`, faction, finisher, reputation, quest));
+
+  it("should export values that differ between Alliance and Horde as Dynamic Corrections of each faction", () => {
+    const bundle = run([...sessions("A", 256390, 2566), ...sessions("H", 256386, 2587)]);
+
+    expect(bundle.questDynamicFixes).toContain("function ForeverQuestDynamicTraces:LoadDynamic()");
+    expect(bundle.questDynamicFixes).toContain(
+      ["    local questFixesHorde = {", `        [${WRIT}] = {`, "            [questKeys.finishedBy] = {{256386}},", "            [questKeys.reputationReward] = {{2587,75}},"].join("\n"),
+    );
+    expect(bundle.questDynamicFixes).toContain(
+      ["    local questFixesAlliance = {", `        [${WRIT}] = {`, "            [questKeys.finishedBy] = {{256390}},", "            [questKeys.reputationReward] = {{2566,75}},"].join("\n"),
+    );
+    expect(bundle.questFixes).not.toContain(`[${WRIT}] = {`);
+  });
+
+  it("should keep both finishers' quest relations on the NPCs", () => {
+    const { npcFixes } = run([...sessions("A", 256390, 2566), ...sessions("H", 256386, 2587)]);
+
+    expect(npcFixes).toContain(`[256390] = {\n            [npcKeys.questEnds_add] = {${WRIT}},`);
+    expect(npcFixes).toContain(`[256386] = {\n            [npcKeys.questEnds_add] = {${WRIT}},`);
+  });
+
+  it("should keep values both factions agree on in the static corrections", () => {
+    const bundle = run([...sessions("A", 256390, 2566), ...sessions("H", 256390, 2566)]);
+
+    expect(bundle.questFixes).toContain("[questKeys.finishedBy_add] = {{256390}},");
+    expect(bundle.questFixes).toContain("[questKeys.reputationReward] = {{2566,75}},");
+    expect(bundle.questDynamicFixes).not.toContain(`[${WRIT}] = {`);
+  });
+
+  it("should not export Dynamic Corrections of quests known from Classic", () => {
+    const bundle = run([...sessions("A", 256390, 2566, 1393), ...sessions("H", 256386, 2587, 1393)], 90000);
+
+    expect(bundle.questDynamicFixes).not.toContain("[1393] = {");
+  });
+});
