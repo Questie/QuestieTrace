@@ -104,7 +104,8 @@ function mergeForPlayerFaction(observations: Observation<ReputationTurnInValue>[
     rewards.push([factionID, spilloverAmount(sourceAmount)]);
   }
   if (rewards.length === 0) return undefined;
-  return rewards.sort((a, b) => a[0] - b[0]);
+  // Gains come before losses, each sorted by faction id.
+  return rewards.sort((a, b) => Number(b[1] > 0) - Number(a[1] > 0) || a[0] - b[0]);
 }
 
 /** Returns undefined when no reliable reward could be derived. */
