@@ -171,6 +171,34 @@ describe("ObservedStore", () => {
     expect(plain(new Map(Object.entries(summarizedLookups.summaries)))).toEqual(plain(new Map(Object.entries(foldedLookups.summaries))));
   });
 
+  it("should count the distinct contributors of a character value like folding does", async () => {
+    const character = (key: string, contributorId: string | undefined) => ({
+      key,
+      extract: {
+        sessionKey: key,
+        contributorId,
+        sessionTime: 5,
+        scalars: [["questCharacters", [{ entityId: 90902, value: [5, 2], confidence: "high", provenance: { session: "s", t: 1 } }]]],
+        observations: [],
+      },
+    }) as ObservedSubmission["sessions"][number];
+    const store = await ObservedStore.open(tempDir(), "v1");
+    await store.add([{ key: "2026-10/a.json", submission: observed([character("k1", "c1"), character("k2", "c1"), character("k3", "c2"), character("k4", undefined)]) }]);
+
+    const folded = createAccumulator();
+    await store.replay((session) => {
+      if (session.extract) addStagedSessions(folded, [session.extract]);
+    });
+    const counts: number[] = [];
+    await store.scalarGroups(({ field, group }) => {
+      if (field === "questCharacters") counts.push(group.contributorCount!);
+    });
+    store.close();
+
+    expect(counts).toEqual([3]);
+    expect(folded.scalars.questCharacters.get(90902)?.get("[5,2]")?.contributorCount).toBe(3);
+  });
+
   it("should replay every copy of sessions without a key", async () => {
     const store = await ObservedStore.open(tempDir(), "v1");
     const keyless = { key: undefined, extract: { sessionTime: null, scalars: [], observations: [] } };

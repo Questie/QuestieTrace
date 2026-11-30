@@ -24,7 +24,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { join } from "path";
 import type { StagedSession } from "../extract";
 import type { StagedLookupSession } from "../extract/lookups";
-import type { ScalarGroup } from "../extract/aggregate";
+import { CONTRIBUTOR_FIELDS, type ScalarGroup } from "../extract/aggregate";
 import type { Confidence, Observation } from "../extract/observation";
 import { SKIPPED_LOCALE } from "../extract/observe-lookups";
 import type { ObservedSubmission } from "../observe-submission";
@@ -392,6 +392,7 @@ export class ObservedStore {
       WITH rows AS (
         SELECT o.kind, o.field, o.entity, o.confidence, o.t, w.session_time,
                [w.rank, w.idx] AS session,
+               coalesce(w.contributor, 'session:' || coalesce(w.session_key, w.rank || ':' || w.idx)) AS contributor,
                [w.rank, w.idx, o.seq] AS seen,
                o.locale, o.value
         FROM read_parquet(${this.files("observations")}) o
@@ -405,10 +406,11 @@ export class ObservedStore {
                count(DISTINCT session) FILTER (WHERE session_time IS NOT NULL) AS timed_sessions,
                max(session_time) AS newest_session_time,
                max([session_time, t]) FILTER (WHERE session_time IS NOT NULL)[2] AS newest_session_t,
+               count(DISTINCT contributor) FILTER (WHERE kind = 'scalar' AND field IN (${[...CONTRIBUTOR_FIELDS].map(sqlString).join(", ")})) AS contributors,
                min(seen) AS seen
         FROM rows GROUP BY ALL
       )
-      SELECT kind, field, locale, entity, value, confidence, count, latest_t, timed_sessions, newest_session_time, newest_session_t
+      SELECT kind, field, locale, entity, value, confidence, count, latest_t, timed_sessions, newest_session_time, newest_session_t, contributors
       FROM groups
       ORDER BY kind, field,
                min(seen) OVER (PARTITION BY kind, field, locale),
@@ -429,6 +431,7 @@ export class ObservedStore {
             timedSessionCount: Number(row.timed_sessions),
             newestSessionTime: (row.newest_session_time as number | null) ?? null,
             newestSessionT: (row.newest_session_t as number | null) ?? null,
+            ...(row.kind === "scalar" && CONTRIBUTOR_FIELDS.has(row.field as string) && { contributorCount: Number(row.contributors) }),
           },
         });
       }

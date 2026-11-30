@@ -25,7 +25,10 @@ export interface RequirementThresholds {
   levelBand: number;
 }
 
-export const DEFAULT_THRESHOLDS: RequirementThresholds = { minSightings: 20, expectedMin: 5, levelBand: 5 };
+// Backtested against Questie's Classic masks (npm run backtest:requirements): with these, the only
+// Classic restrictions contradicted are quests Forever moved to the other faction, starting-area
+// quests only one race does, and a profession quest.
+export const DEFAULT_THRESHOLDS: RequirementThresholds = { minSightings: 20, expectedMin: 8, levelBand: 5 };
 
 // QuestieDB raceMaskById (src/corrections/enum/expansions.lua). Added, not OR-ed: JavaScript's
 // bitwise operators truncate to 32 bits, and Skyborne uses bits 32 and 33.
