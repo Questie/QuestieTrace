@@ -19,10 +19,13 @@ const MIN_SIGHTINGS = 20;
 const EXPECTED_MIN = 5;
 const LEVEL_BAND = 5;
 
-// QuestieDB raceMaskById: bit (raceId - 1), and Skyborne's bits 32 and 33. Added, not OR-ed:
-// JavaScript's bitwise operators truncate to 32 bits.
-const RACE_MASKS: Record<number, number> = { 95: 4294967296, 96: 8589934592 };
-const raceMask = (raceId: number) => RACE_MASKS[raceId] ?? 2 ** (raceId - 1);
+// QuestieDB raceMaskById (src/corrections/enum/expansions.lua). Added, not OR-ed: JavaScript's
+// bitwise operators truncate to 32 bits, and Skyborne uses bits 32 and 33.
+const RACE_MASKS: Record<number, number> = {
+  1: 1, 2: 2, 3: 4, 4: 8, 5: 16, 6: 32, 7: 64, 8: 128, 9: 256, 10: 512, 11: 1024,
+  22: 2097152, 24: 8388608, 25: 16777216, 26: 33554432, 95: 4294967296, 96: 8589934592,
+};
+const raceMask = (raceId: number) => RACE_MASKS[raceId];
 const classMask = (classId: number) => 2 ** (classId - 1);
 
 function parseKey(key: string): [raceId: number, classId: number] {
@@ -117,12 +120,15 @@ export function mergeCharacterRequirements(sightings: CharacterCounts, populatio
   const classOf = (key: string) => parseKey(key)[1];
   // A race or class seen with the quest belongs in the mask even if no level sample had it.
   const seenKeys = [...sightings.keys()];
-  const raceUniverse = new Set([...population.races, ...seenKeys.map(raceOf)]);
+  const raceUniverse = new Set([...[...population.races].filter((raceId) => RACE_MASKS[raceId] !== undefined), ...seenKeys.map(raceOf)]);
   const classUniverse = new Set([...population.classes, ...seenKeys.map(classOf)]);
   const races = allowedGroups(sightings, total, around, raceUniverse, raceOf, classOf);
   const classes = allowedGroups(sightings, total, around, classUniverse, classOf, raceOf);
+  // A race without a QuestieDB bit cannot be named in a mask: other characters of it are ignored,
+  // but when one saw the quest, no race mask is decided.
+  const knownRaces = [...raceUniverse].every((raceId) => RACE_MASKS[raceId] !== undefined);
   return {
-    requiredRaces: maskOf(races, raceUniverse, raceMask),
+    requiredRaces: knownRaces ? maskOf(races, raceUniverse, raceMask) : undefined,
     requiredClasses: maskOf(classes, classUniverse, classMask),
   };
 }

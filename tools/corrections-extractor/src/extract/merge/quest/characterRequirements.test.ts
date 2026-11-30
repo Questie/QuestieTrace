@@ -70,4 +70,14 @@ describe("mergeCharacterRequirements", () => {
 
     expect(mergeCharacterRequirements(sightings([HUMAN, GNOME], [MAGE], 10), humansAndOrcs, 10).requiredRaces).toBe(1 + 64);
   });
+
+  it("should decide no race mask when a race seen with the quest has no QuestieDB race bit", () => {
+    expect(mergeCharacterRequirements(sightings([HUMAN, 70], [MAGE], 15), even, 10).requiredRaces).toBeUndefined();
+  });
+
+  it("should ignore races without a QuestieDB race bit that only other characters had", () => {
+    const withUnknownRace = new CharacterPopulation(new Map([[10, new Map([...even.levels.get(10)!, [`70:${MAGE}`, 1000]])]]));
+
+    expect(mergeCharacterRequirements(sightings([...ALLIANCE, ...HORDE], CLASSES, 1), withUnknownRace, 10).requiredRaces).toBe(0);
+  });
 });
