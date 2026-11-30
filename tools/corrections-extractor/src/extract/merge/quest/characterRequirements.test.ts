@@ -80,4 +80,17 @@ describe("mergeCharacterRequirements", () => {
 
     expect(mergeCharacterRequirements(sightings([...ALLIANCE, ...HORDE], CLASSES, 1), withUnknownRace, 10).requiredRaces).toBe(0);
   });
+
+  it("should exclude a faction none of whose races was seen only as a whole", () => {
+    // 30 Alliance sightings: the Horde was expected 15 times, each Horde race only 3 times.
+    expect(mergeCharacterRequirements(sightings(ALLIANCE, [MAGE, PRIEST, WARRIOR], 2), even, 10, { minSightings: 20, expectedMin: 8, levelBand: 5 }).requiredRaces).toBe(
+      1 + 4 + 8 + 64 + 4294967296,
+    );
+  });
+
+  it("should keep a faction none of whose races was seen when it was expected too rarely as a whole", () => {
+    const fewHorde = population((raceId) => (HORDE.includes(raceId) ? 5 : 100));
+
+    expect(mergeCharacterRequirements(sightings(ALLIANCE, [MAGE, PRIEST, WARRIOR], 2), fewHorde, 10, { minSightings: 20, expectedMin: 8, levelBand: 5 }).requiredRaces).toBe(0);
+  });
 });
