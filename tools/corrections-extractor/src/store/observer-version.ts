@@ -4,6 +4,11 @@
 // Hashes the sources the observers run (and the MAX_IDS they filter by, in extract/observe.ts).
 // Merge functions live in extract/merge/ and are not hashed, like index.ts, lookups.ts, emit/
 // and schema/: changing them only re-merges.
+//
+// DB2 CSV exports follow the same split: the tables the observers read (AreaTable, UiMap,
+// QuestSort, Faction) are in extract/resources/ and hashed, so replacing one observes every
+// submission again; tables only the merge reads (QuestXP, ItemSparse) are in
+// extract/merge/resources/ and replacing them only re-merges.
 // How the store writes observations is versioned by hand: FORMAT_VERSION in observed-store.ts.
 
 import { createHash } from "crypto";
