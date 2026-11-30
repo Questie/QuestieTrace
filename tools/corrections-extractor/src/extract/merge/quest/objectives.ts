@@ -1,7 +1,7 @@
 // questKeys.objectives - Questie field 10. Observed in observers/quest/objectives.ts.
 
 import type { Observation } from "../../observation";
-import type { CreatureIcon, ObjectiveKind, ObjectiveMatch } from "../../observers/quest/objectives";
+import { stripObjectiveProgress, talkObjectiveIcon, type CreatureIcon, type ObjectiveKind, type ObjectiveMatch } from "../../observers/quest/objectives";
 
 // Questie questKeys.objectives positional indices
 // {creatureObjective, objectObjective, itemObjective, reputationObjective,
@@ -20,6 +20,18 @@ export type QuestObjectivesValue = Partial<
   Record<typeof CREATURE_OBJECTIVE_INDEX | typeof OBJECT_OBJECTIVE_INDEX | typeof ITEM_OBJECTIVE_INDEX, number[]>
 > & { [REPUTATION_OBJECTIVE_INDEX]?: [faction: number, value: number]; creatureIcons?: Record<number, CreatureIcon> };
 
+/** Kill objectives, which keep Questie's default kill icon. */
+const KILL_OBJECTIVE = /^(kill|slay|destroy|defeat) |\s(slain|killed|destroyed|defeated)$/i;
+
+/**
+ * The map icon of a creature matched by an objective's progress: "talk" or "event" for talk
+ * objectives, none for kills, "interact" for every other action ("Pinto Horse", "Brie found").
+ */
+function progressIcon(text: string): CreatureIcon | undefined {
+  const name = stripObjectiveProgress(text).trim();
+  return talkObjectiveIcon(name) ?? (KILL_OBJECTIVE.test(name) ? undefined : "interact");
+}
+
 /** Merge matched objectives across observations into Questie's positional buckets. */
 export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>[]): QuestObjectivesValue {
   // Order by the objective's index in the C_QuestLog.GetQuestObjectives result,
@@ -36,7 +48,8 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
   const icons = new Map<number, CreatureIcon>();
   for (const observation of observations) {
     for (const match of observation.value) {
-      if (match.icon) icons.set(match.id, match.icon);
+      const icon = match.progress ? progressIcon(match.text) : undefined;
+      if (icon) icons.set(match.id, icon);
       if (match.kind === "reputation") {
         const key = `${match.id}:${match.value}`;
         const entry = reputationSessions.get(key) ?? { pair: [match.id, match.value ?? 0], sessions: new Set() };
