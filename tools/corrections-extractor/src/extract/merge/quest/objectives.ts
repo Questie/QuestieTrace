@@ -32,6 +32,40 @@ function progressIcon(text: string): CreatureIcon | undefined {
   return talkObjectiveIcon(name) ?? (KILL_OBJECTIVE.test(name) ? undefined : "interact");
 }
 
+const STOPWORDS = new Set(["the", "of", "and"]);
+/** Last words of an objective text that are the done action: "Kodos Tamed", "Lost One slain". */
+const PARTICIPLE = /(ed|slain|awoken|found|met|told|fed|taken|given|done|seen|beaten|broken|frozen|stolen|torn|chosen|shown|struck)$/i;
+
+/** Lower-case words of three or more letters, without stopwords, a possessive "'s" and a plural "s". */
+function words(text: string): string[] {
+  return text
+    .toLocaleLowerCase()
+    .split(/[^\p{L}'-]+/u)
+    .map((word) => word.replace(/'s$/, ""))
+    .filter((word) => word.length >= 3 && !STOPWORDS.has(word))
+    .map((word) => (word.length > 3 && word.endsWith("s") && !word.endsWith("ss") ? word.slice(0, -1) : word));
+}
+
+/**
+ * Whether the NPC a progress match names can be what the objective is about. The observer takes the
+ * NPC interacted with that shares most name words with the text, which can be one only standing near
+ * the real target ("Tarantula Egg destroyed" while a Greater Tarantula was targeted). So at least half
+ * of the NPC's name must be in the text, and in a text naming a thing and what was done to it
+ * ("<thing> <done>"), the thing's last word must be in the NPC's name.
+ */
+function plausibleProgressMatch(text: string, npcName: string): boolean {
+  const name = stripObjectiveProgress(text).trim();
+  const textWords = new Set(words(name));
+  const npcWords = new Set(words(npcName));
+  if (npcWords.size === 0) return false;
+  const shared = [...npcWords].filter((word) => textWords.has(word)).length;
+  if (shared * 2 < npcWords.size) return false;
+  const parts = name.split(/\s+/);
+  if (parts.length < 2 || !PARTICIPLE.test(parts[parts.length - 1])) return true;
+  const thing = words(parts.slice(0, -1).join(" ")).at(-1);
+  return thing !== undefined && npcWords.has(thing);
+}
+
 /** Merge matched objectives across observations into Questie's positional buckets. */
 export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>[]): QuestObjectivesValue {
   // Order by the objective's index in the C_QuestLog.GetQuestObjectives result,
@@ -48,6 +82,7 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
   const icons = new Map<number, CreatureIcon>();
   for (const observation of observations) {
     for (const match of observation.value) {
+      if (match.progress && !plausibleProgressMatch(match.text, match.name)) continue;
       const icon = match.progress ? progressIcon(match.text) : undefined;
       if (icon) icons.set(match.id, icon);
       if (match.kind === "reputation") {
