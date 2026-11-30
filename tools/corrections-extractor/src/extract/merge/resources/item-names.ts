@@ -3,19 +3,14 @@
 // observer sources (see store/observer-version.ts): updating them never rebuilds the store.
 // A file is read when its locale is first asked for.
 
-import { readdirSync, readFileSync } from "fs";
-import { dirname, join } from "path";
-import { fileURLToPath } from "url";
-import { columnIndex, parseCsv } from "../../resources/csv";
+import { columnIndex } from "../../resources/csv";
+import { readMergeCsv } from "./csv";
 
-const resourceDir = dirname(fileURLToPath(import.meta.url));
 const namesByLocale = new Map<string, Map<number, string>>();
 
 function loadNames(locale: string): Map<number, string> {
   const names = new Map<number, string>();
-  const file = readdirSync(resourceDir).find((name) => name.startsWith("ItemSparse.") && name.endsWith(`.${locale}.csv`));
-  if (!file) return names;
-  const [header, ...rows] = parseCsv(readFileSync(join(resourceDir, file), "utf8"));
+  const [header, ...rows] = readMergeCsv("ItemSparse", `.${locale}`);
   const idColumn = columnIndex(header, "ID");
   const nameColumn = columnIndex(header, "Display_lang");
   if (idColumn < 0 || nameColumn < 0) return names;
