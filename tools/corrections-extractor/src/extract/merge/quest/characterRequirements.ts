@@ -4,11 +4,11 @@
 // Whitelist: a quest is only offered to, accepted, carried or turned in by characters that may
 // take it, so every race and class seen with it is allowed. A race or class never seen with it
 // is not proof that it may not: few such characters may have come by, e.g. Horde in an Alliance
-// starting area. So it stays allowed unless at least `expectedMin` sightings of it were expected:
-// the quest's sightings times its share of the characters within `levelBand` levels of the quest.
-// Races are weighed among characters of the allowed classes, classes among those of the allowed
-// races, so a rare combination (Undead Paladins) is not taken for a race or class restriction.
-// A faction none of whose races was seen is judged as a whole, never race by race.
+// starting area. So it stays allowed unless at least `expectedMin` sightings of it were expected
+// from the characters within `levelBand` levels of the quest: classes in the shares the races seen
+// play them, races in the shares the classes seen are played by them, so a rare combination
+// (Undead Paladins, Skyborne Shamans) is not taken for a race or class restriction. A faction none
+// of whose races was seen is judged as a whole, never race by race.
 //
 // Below `minSightings` nothing is decided and the base data stays. When everything stays allowed,
 // 0 is exported, which overrides a wrong base mask.
@@ -84,22 +84,32 @@ const FACTIONS = [
   [2, 5, 6, 8, 96],
 ];
 
-/** Per race or class, the number of sightings expected among the characters of the `otherSeen` groups of the other kind. */
+/**
+ * The sightings expected of groups (races, or classes) by the sightings of the other kind: each
+ * race seen with the quest is expected to bring every class in the share that race plays it, and
+ * each class seen every race in the share that class is played by it. So a class the races seen
+ * hardly play (Skyborne Shamans) is not expected, however common it is among other races.
+ */
 function expectedSightings(
-  total: number,
+  sightings: CharacterCounts,
   around: CharacterCounts,
-  otherSeen: Set<number>,
   groupOf: (key: string) => number,
   otherOf: (key: string) => number,
 ): (groups: number[]) => number {
-  const characters = new Map<number, number>();
-  let allCharacters = 0;
-  for (const [key, count] of around) {
-    if (!otherSeen.has(otherOf(key))) continue;
-    characters.set(groupOf(key), (characters.get(groupOf(key)) ?? 0) + count);
-    allCharacters += count;
-  }
-  return (groups) => (allCharacters > 0 ? (total * groups.reduce((sum, group) => sum + (characters.get(group) ?? 0), 0)) / allCharacters : 0);
+  const seenByOther = new Map<number, number>();
+  for (const [key, count] of sightings) seenByOther.set(otherOf(key), (seenByOther.get(otherOf(key)) ?? 0) + count);
+  const charactersByOther = new Map<number, number>();
+  for (const [key, count] of around) charactersByOther.set(otherOf(key), (charactersByOther.get(otherOf(key)) ?? 0) + count);
+  return (groups) => {
+    const wanted = new Set(groups);
+    let expected = 0;
+    for (const [key, count] of around) {
+      const other = otherOf(key);
+      if (!wanted.has(groupOf(key)) || !seenByOther.has(other)) continue;
+      expected += (seenByOther.get(other)! * count) / charactersByOther.get(other)!;
+    }
+    return expected;
+  };
 }
 
 /**
@@ -164,9 +174,8 @@ export function mergeCharacterRequirements(
     seenRaces.add(raceOf(key));
     seenClasses.add(classOf(key));
   }
-  // Races are weighed among characters of the classes seen, classes among those of the races seen.
-  const expectedRaces = expectedSightings(total, around, seenClasses, raceOf, classOf);
-  const expectedClasses = expectedSightings(total, around, seenRaces, classOf, raceOf);
+  const expectedRaces = expectedSightings(sightings, around, raceOf, classOf);
+  const expectedClasses = expectedSightings(sightings, around, classOf, raceOf);
   const races = allowedGroups(seenRaces, raceUniverse, expectedRaces, thresholds.expectedMin, FACTIONS);
   const classes = allowedGroups(seenClasses, classUniverse, expectedClasses, thresholds.expectedMin);
   // A race without a QuestieDB bit cannot be named in a mask: other characters of it are ignored,
