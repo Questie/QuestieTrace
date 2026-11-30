@@ -125,13 +125,24 @@ describe("mergeQuestObjectives", () => {
     });
   });
 
-  it("should keep the icon of creatures matched by talk objectives", () => {
-    const talk: ObjectiveMatch = { kind: "monster", name: "Illaya Amberwind", text: "0/1 Listen to Illaya", id: 251902, index: 0, icon: "event" };
-    const kill: ObjectiveMatch = { kind: "monster", name: "Kobold Vermin", text: "0/10 Kobold Vermin slain", id: 299, index: 1 };
+  it.each([
+    ["0/1 Report to Shari Stilwell in Brill", "talk"],
+    ["0/1 Listen to Illaya", "event"],
+    ["1/1 Veteran of the Third War met in Mount Hyjal", "talk"],
+    ["0/1 Pinto Horse", "interact"],
+    ["Poultice Delivered to Maruke: 0/1", "interact"],
+    ["0/8 Scourge Invaders slain", undefined],
+    ["0/3 Destroy the Gnoll Tents", undefined],
+  ])("should give creatures matched by the progress of '%s' the icon %s", (text, icon) => {
+    const match: ObjectiveMatch = { kind: "monster", name: "Npc", text, id: 7, index: 0, progress: true };
 
-    expect(mergeQuestObjectives([obs([talk, kill])])).toEqual({
-      [CREATURE_OBJECTIVE_INDEX]: [251902, 299],
-      creatureIcons: { 251902: "event" },
-    });
+    expect(mergeQuestObjectives([obs([match])]).creatureIcons).toEqual(icon ? { 7: icon } : undefined);
   });
+
+  it("should give creatures matched by name no icon", () => {
+    const kill: ObjectiveMatch = { kind: "monster", name: "Kobold Vermin", text: "0/1 Pinto Horse", id: 299, index: 1 };
+
+    expect(mergeQuestObjectives([obs([kill])])).toEqual({ [CREATURE_OBJECTIVE_INDEX]: [299] });
+  });
+
 });

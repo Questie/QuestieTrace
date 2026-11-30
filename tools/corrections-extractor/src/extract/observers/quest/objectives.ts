@@ -44,8 +44,8 @@ export interface ObjectiveMatch {
   value?: number;
   /** Position in the C_QuestLog.GetQuestObjectives result (0-based). */
   index: number;
-  /** Monster objectives matched by their progress (see progressMatches): the map icon, none for kills. */
-  icon?: CreatureIcon;
+  /** Matched by the objective's progress (see progressMatches), not by name; the merge gives these their map icon. */
+  progress?: true;
 }
 
 export type CreatureIcon = "talk" | "event" | "interact";
@@ -331,34 +331,28 @@ function candidateForObjective(objective: { kind: ObjectiveKind; name: string },
 // previous sample - targeted, talked to - whose name shares the most words with the text made it
 // progress. On real traces that NPC is the target within a few seconds before a kill or click,
 // but up to a minute before a talk objective completes, as the conversation comes right after the
-// quest was accepted. The mouse is not an interaction, so NPCs only under it never count. An NPC
-// whose full name (two or more words) the text has counts when seen any time before the progress
-// ("Listen to Rathiril Sunlance": he speaks for a while after giving the quest). Every NPC that
-// made an objective progress is kept; several of them are one objective credited by several NPCs.
-//
-// The map icon says what the player does: "talk" and "event" for talk objectives, "interact" for
-// other actions such as "Pinto Horse" or "Poultice Delivered to Maruke", none for kills.
+// quest was accepted; WINDOW_SECONDS bounds it when samples are far apart. The mouse is not an
+// interaction, so NPCs only under it never count. An NPC whose full name (two or more words) the
+// text has counts when seen any time before the progress ("Listen to Rathiril Sunlance": he speaks
+// for a while after giving the quest). Every NPC that made an objective progress is kept; several
+// of them are one objective credited by several NPCs. The merge gives these matches their map icon.
 const TALK_OBJECTIVES: Array<[pattern: RegExp, icon: CreatureIcon]> = [
   [/^listen to /i, "event"],
   [/^(speak|talk) (with|to) |^report (back )?to |^meet |^return to |\smet(\s|$)|^(obtain|receive|recieve) instructions from /i, "talk"],
 ];
-const KILL_OBJECTIVE = /^(kill|slay|destroy|defeat) |\s(slain|killed|destroyed|defeated)$/i;
 /** Unit tokens of an interaction: the mouse over an NPC is none. */
 const INTERACTION_TOKENS = ["target", "npc", "questnpc"];
 /** How long (seconds) before the previous objective sample an interaction still counts: both are recorded in the same moment. */
 const PREVIOUS_SAMPLE_SLACK_SECONDS = 1;
 /** How long (seconds) after the progress an interaction still counts: the dialog token is sampled in the same moment. */
 const PROGRESS_SLACK_SECONDS = 1;
+/** Longest time (seconds) between an interaction and the progress it made. */
+const WINDOW_SECONDS = 120;
 const NAME_STOPWORDS = new Set(["the", "of", "and"]);
 
 /** The map icon of a talk objective, or null when the objective text is no talk objective. */
 export function talkObjectiveIcon(name: string): CreatureIcon | null {
   return TALK_OBJECTIVES.find(([pattern]) => pattern.test(name))?.[1] ?? null;
-}
-
-/** The map icon of an objective matched by its progress: none for kills. */
-function progressIcon(name: string): CreatureIcon | undefined {
-  return talkObjectiveIcon(name) ?? (KILL_OBJECTIVE.test(name) ? undefined : "interact");
 }
 
 /** Lower-case words of three or more letters, without stopwords and a plural "s" ("Kodos" is "kodo"). */
@@ -376,9 +370,12 @@ interface NpcSighting {
   t: number;
   /** Whether it was the target, which wins over the dialog tokens on a tie. */
   targeted: boolean;
+  words: string[];
+  /** The name's words joined by spaces, padded with one: what a text containing the full name contains. */
+  phrase: string;
 }
 
-/** Every NPC the player interacted with in the session, with when it was recorded. */
+/** Every NPC the player interacted with in the session, by time. */
 function npcSightings(session: SessionRecord): NpcSighting[] {
   const sightings: NpcSighting[] = [];
   for (const token of INTERACTION_TOKENS) {
@@ -387,43 +384,58 @@ function npcSightings(session: SessionRecord): NpcSighting[] {
       const parsed = parseGuid(entry.v);
       if (!parsed?.id || parsed.kind !== "npc") continue;
       const name = unitNameAt(session, token, entry.t);
-      if (name) sightings.push({ id: parsed.id, name, t: entry.t, targeted: token === "target" });
+      if (!name) continue;
+      const words = nameWords(name);
+      sightings.push({ id: parsed.id, name, t: entry.t, targeted: token === "target", words, phrase: ` ${words.join(" ")} ` });
     }
   }
-  return sightings;
+  return sightings.sort((a, b) => a.t - b.t);
+}
+
+/** Index of the first sighting at or after `t`. */
+function firstAtOrAfter(sightings: NpcSighting[], t: number): number {
+  let low = 0;
+  let high = sightings.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (sightings[middle].t < t) low = middle + 1;
+    else high = middle;
+  }
+  return low;
 }
 
 /**
- * The NPC with the longest name of two or more words that `text` has in full, among the
+ * The NPC with the longest name of two or more words that the text has in full, among the
  * sightings up to `until`; of NPCs sharing that name, the one seen last. One-word names
  * ("Peasant", "Guard") are too generic to be matched outside the progress window.
  */
-function npcNamedIn(sightings: NpcSighting[], text: string, until: number): NpcSighting | null {
-  const normalized = ` ${nameWords(text).join(" ")} `;
-  let best: (NpcSighting & { length: number }) | null = null;
-  for (const sighting of sightings) {
-    if (sighting.t > until) continue;
-    const words = nameWords(sighting.name);
-    if (words.length < 2 || !normalized.includes(` ${words.join(" ")} `)) continue;
-    const length = words.join(" ").length;
-    if (!best || length > best.length || (length === best.length && sighting.t > best.t)) best = { ...sighting, length };
+function npcNamedIn(sightings: NpcSighting[], textPhrase: string, until: number): NpcSighting | null {
+  let best: NpcSighting | null = null;
+  const end = firstAtOrAfter(sightings, until + Number.EPSILON);
+  for (let i = 0; i < end; i++) {
+    const sighting = sightings[i];
+    if (sighting.words.length < 2 || !textPhrase.includes(sighting.phrase)) continue;
+    if (!best || sighting.phrase.length >= best.phrase.length) best = sighting;
   }
   return best;
 }
 
-/** The NPC seen between `from` and `to` whose name shares the most words with `text`; the target, then the latest on ties. */
-function progressPartner(sightings: NpcSighting[], text: string, from: number, to: number): NpcSighting | null {
-  const textWords = new Set(nameWords(text));
-  let best: (NpcSighting & { score: number }) | null = null;
-  for (const sighting of sightings) {
-    if (sighting.t < from || sighting.t > to) continue;
-    const score = new Set(nameWords(sighting.name).filter((word) => textWords.has(word))).size;
+/** The NPC seen between `from` and `to` whose name shares the most words with the text; on ties the target, then the latest. */
+function progressPartner(sightings: NpcSighting[], textWords: Set<string>, from: number, to: number): NpcSighting | null {
+  let best: NpcSighting | null = null;
+  let bestScore = 0;
+  for (let i = firstAtOrAfter(sightings, from); i < sightings.length && sightings[i].t <= to; i++) {
+    const sighting = sightings[i];
+    const score = new Set(sighting.words.filter((word) => textWords.has(word))).size;
     if (score === 0) continue;
-    const better =
-      !best ||
-      score > best.score ||
-      (score === best.score && sighting.targeted !== best.targeted ? sighting.targeted : score === best.score && sighting.t > best.t);
-    if (better) best = { ...sighting, score };
+    let better: boolean;
+    if (!best || score !== bestScore) better = score > bestScore;
+    else if (sighting.targeted !== best.targeted) better = sighting.targeted;
+    else better = sighting.t >= best.t;
+    if (better) {
+      best = sighting;
+      bestScore = score;
+    }
   }
   return best;
 }
@@ -431,36 +443,62 @@ function progressPartner(sightings: NpcSighting[], text: string, from: number, t
 interface ProgressMatch {
   id: number;
   name: string;
-  icon: CreatureIcon | undefined;
 }
 
-/** Per monster objective of one quest's objective stream (by its text without progress), the NPCs that made it progress. */
-function progressMatches(session: SessionRecord, stream: FunctionStreamEntry[], sessionNpcs: () => NpcSighting[]): Map<string, ProgressMatch[]> {
+/**
+ * Per monster objective of one quest's objective stream (by its text without progress), the NPCs
+ * that made it progress. Objectives `matchedByName` names exactly are skipped: their NPC is known.
+ */
+function progressMatches(
+  session: SessionRecord,
+  stream: FunctionStreamEntry[],
+  sessionNpcs: () => NpcSighting[],
+  matchedByName: (text: string) => boolean,
+): Map<string, ProgressMatch[]> {
   const matches = new Map<string, ProgressMatch[]>();
   const previous = new Map<string, { fulfilled: number; t: number }>();
+  const skipped = new Map<string, boolean>();
   for (const entry of stream) {
     const locale = getLocaleAt(session, entry.t);
     if (locale !== null && locale !== "enUS") continue;
     for (const objective of readObjectiveList(entry.v)) {
       if (!isRawObjective(objective) || objective.type !== "monster") continue;
       if (typeof objective.text !== "string" || objective.text.includes(REDACTED_NAME)) continue;
-      const fulfilled = typeof objective.numFulfilled === "number" ? objective.numFulfilled : objective.finished === true ? 1 : 0;
       const name = stripObjectiveProgress(objective.text).trim();
+      if (!name) continue;
+      let skip = skipped.get(name);
+      if (skip === undefined) {
+        skip = matchedByName(objective.text);
+        skipped.set(name, skip);
+      }
+      if (skip) continue;
+
+      const fulfilled = typeof objective.numFulfilled === "number" ? objective.numFulfilled : objective.finished === true ? 1 : 0;
       const before = previous.get(name);
       previous.set(name, { fulfilled, t: entry.t });
-      if (!name || !before || fulfilled <= before.fulfilled) continue;
+      if (!before || fulfilled <= before.fulfilled) continue;
 
       const sightings = sessionNpcs();
-      const partner =
-        npcNamedIn(sightings, name, entry.t + PROGRESS_SLACK_SECONDS) ??
-        progressPartner(sightings, name, before.t - PREVIOUS_SAMPLE_SLACK_SECONDS, entry.t + PROGRESS_SLACK_SECONDS);
+      const words = nameWords(name);
+      const until = entry.t + PROGRESS_SLACK_SECONDS;
+      const from = Math.max(before.t - PREVIOUS_SAMPLE_SLACK_SECONDS, entry.t - WINDOW_SECONDS);
+      const partner = npcNamedIn(sightings, ` ${words.join(" ")} `, until) ?? progressPartner(sightings, new Set(words), from, until);
       if (!partner) continue;
       const found = matches.get(name) ?? [];
-      if (!found.some((match) => match.id === partner.id)) found.push({ id: partner.id, name: partner.name, icon: progressIcon(name) });
+      if (!found.some((match) => match.id === partner.id)) found.push({ id: partner.id, name: partner.name });
       matches.set(name, found);
     }
   }
   return matches;
+}
+
+/** Whether a monster objective's text names an NPC of `evidence`, also without a trailing past-tense verb. */
+function monsterMatchedByName(text: string, evidence: Evidence[], questId: number): boolean {
+  const name = objectiveName(text, "monster");
+  if (name === null) return false;
+  if (candidateForObjective({ kind: "monster", name }, evidence, questId) !== null) return true;
+  const shortName = nameWithoutTrailingVerb(name, "monster");
+  return shortName !== null && candidateForObjective({ kind: "monster", name: shortName }, evidence, questId) !== null;
 }
 
 export const observeObjectives: FieldObserver<ObjectiveMatch[]> = (session) => {
@@ -478,7 +516,7 @@ export const observeObjectives: FieldObserver<ObjectiveMatch[]> = (session) => {
     if (!Number.isFinite(questID)) continue;
 
     const stream = getStream(session, "C_QuestLog.GetQuestObjectives", questIdKey) ?? [];
-    const npcProgress = progressMatches(session, stream, allSessionNpcs);
+    const npcProgress = progressMatches(session, stream, allSessionNpcs, (text) => monsterMatchedByName(text, unitEvidence, questID));
     for (const entry of stream) {
       const locale = getLocaleAt(session, entry.t);
       // Older traces may not contain GetLocale. Explicit non-enUS sessions are
@@ -514,7 +552,7 @@ export const observeObjectives: FieldObserver<ObjectiveMatch[]> = (session) => {
         }
         if (kind !== "monster") continue;
         for (const match of npcProgress.get(stripObjectiveProgress(text).trim()) ?? []) {
-          matches.push({ kind, name: match.name, text, id: match.id, index, ...(match.icon && { icon: match.icon }) });
+          matches.push({ kind, name: match.name, text, id: match.id, index, progress: true });
         }
       }
 
