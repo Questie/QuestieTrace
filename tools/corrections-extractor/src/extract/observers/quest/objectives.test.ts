@@ -442,29 +442,39 @@ describe("observeObjectives", () => {
     });
   });
 
-  describe("talk objectives", () => {
-    const talk = (text: string, finished: boolean) => ({ type: "monster", text: `${finished ? 1 : 0}/1 ${text}`, finished, numRequired: 1 });
+  describe("progress matches", () => {
+    const step = (text: string, done: number, required = 1) => ({
+      type: "monster",
+      text: `${done}/${required} ${text}`,
+      finished: done === required,
+      numFulfilled: done,
+      numRequired: required,
+    });
 
-    /** The objective completes at t=20; `units` are the NPCs the mouse was over before. */
-    function talkSession(text: string, units: Array<[t: number, id: number, name: string]>): SessionRecord {
+    type Unit = [t: number, id: number, name: string, token?: string];
+
+    /** The objective goes from 0 to 1 at t=20 (previous sample at t=5); `units` are the NPCs interacted with. */
+    function progressSession(text: string, units: Unit[], samples = [step(text, 0), step(text, 1)]): SessionRecord {
+      const byToken = (token: string) => units.filter(([, , , unitToken]) => (unitToken ?? "target") === token);
+      const tokens = [...new Set(units.map(([, , , token]) => token ?? "target"))];
       return makeSession({
         "C_QuestLog.GetQuestObjectives": {
-          "33": [
-            { t: 5, tp: 5, v: [talk(text, false)] },
-            { t: 20, tp: 20, v: [talk(text, true)] },
-          ],
+          "33": samples.map((sample, i) => ({ t: i === 0 ? 5 : 5 + 15 * i, tp: i === 0 ? 5 : 5 + 15 * i, v: [sample] })),
         },
-        UnitGUID: { mouseover: units.map(([t, id]) => ({ t, tp: t, v: `Creature-0-5208-0-7-${id}-000123` })) },
-        UnitName: { mouseover: units.map(([t, , name]) => ({ t, tp: t, v: { 1: name, n: 1 } })) },
+        UnitGUID: Object.fromEntries(
+          tokens.map((token) => [token, byToken(token).map(([t, id]) => ({ t, tp: t, v: `Creature-0-5208-0-7-${id}-000123` }))]),
+        ),
+        UnitName: Object.fromEntries(tokens.map((token) => [token, byToken(token).map(([t, , name]) => ({ t, tp: t, v: { 1: name, n: 1 } }))])),
       });
     }
 
     const matchesOf = (session: SessionRecord) => observeObjectives(session).map((observation) => observation.value);
+    const firstMatch = (session: SessionRecord) => matchesOf(session)[0]?.[0];
 
-    it("should match a talk objective to the NPC hovered right before it completed, with the talk icon", () => {
-      const session = talkSession("Report to Shari Stilwell in Brill", [
+    it("should match a talk objective to the NPC targeted right before it completed, with the talk icon", () => {
+      const session = progressSession("Report to Shari Stilwell in Brill", [
         [10, 1521, "Gretchen Dedmar"],
-        [18.7, 246152, "Shari Stilwell"],
+        [19.6, 246152, "Shari Stilwell"],
       ]);
 
       expect(matchesOf(session)).toEqual([
@@ -473,93 +483,109 @@ describe("observeObjectives", () => {
       ]);
     });
 
-    it("should use the event icon for listen objectives", () => {
-      const session = talkSession("Listen to Illaya", [[12.5, 251902, "Illaya Amberwind"]]);
-
-      expect(matchesOf(session)[0]).toEqual([
-        { kind: "monster", name: "Illaya Amberwind", text: "0/1 Listen to Illaya", id: 251902, index: 0, icon: "event" },
-      ]);
+    it("should match an objective named differently from its NPC, with the interact icon", () => {
+      // Quest 97045: the "Pinto Horse" objective progresses when the player interacts with "Pinto".
+      expect(firstMatch(progressSession("Pinto Horse", [[19.6, 267678, "Pinto"], [19.9, 267678, "Pinto", "npc"]]))).toEqual({
+        kind: "monster",
+        name: "Pinto",
+        text: "0/1 Pinto Horse",
+        id: 267678,
+        index: 0,
+        icon: "interact",
+      });
     });
 
-    it("should match 'met' objectives and prefer the NPC whose name shares the most words with the text", () => {
-      const session = talkSession("Elder Mistpaw met", [
-        [17, 256650, "Elder Pinespeaker"],
-        [19, 256627, "Elder Mistpaw"],
-        [19.8, 249219, "Barkskin Den Watcher"],
-      ]);
-
-      expect(matchesOf(session)[0]?.[0]?.id).toEqual(256627);
+    it.each([
+      ["Listen to Illaya", "Illaya Amberwind", "event"],
+      ["Elder Mistpaw met", "Elder Mistpaw", "talk"],
+      ["Veteran of the Third War met in Mount Hyjal", "Veteran of the Third War", "talk"],
+      ["Obtain Instructions from Nazgrel", "Nazgrel", "talk"],
+      ["Recieve Instructions from Randal Emerson", "Randal Emerson", "talk"],
+      ["Poultice Delivered to Maruke", "Maruke", "interact"],
+      ["Brie found", "Brie", "interact"],
+    ])("should give '%s' the icon of its kind", (text, npc, icon) => {
+      expect(firstMatch(progressSession(text, [[19.6, 1, npc]]))).toMatchObject({ id: 1, icon });
     });
 
-    it("should not match a talk objective whose text shares no name word with the hovered NPCs", () => {
-      expect(matchesOf(talkSession("Speak with the worker", [[19, 251320, "Peasant"]]))).toEqual([]);
+    it("should give kill objectives no icon and match the plural of the NPC's name", () => {
+      expect(firstMatch(progressSession("Kodos Tamed", [[19.6, 4701, "Tamed Kodo", "npc"]]))).toMatchObject({ id: 4701, icon: "interact" });
+      expect(firstMatch(progressSession("Scourge Invaders slain", [[19.6, 2, "Scourge Invader"]]))).toEqual({
+        kind: "monster",
+        name: "Scourge Invader",
+        text: "0/1 Scourge Invaders slain",
+        id: 2,
+        index: 0,
+      });
     });
 
-    it("should not match NPCs hovered more than 30 seconds before the objective completed", () => {
-      const session = talkSession("Speak with Elrick and learn more", [[25, 221575, "Elrick Stormhand"]]);
+    it("should match every NPC that made the objective progress", () => {
+      const session = progressSession(
+        "Kodos Tamed",
+        [
+          [19.6, 4701, "Tamed Kodo", "npc"],
+          [34.6, 4702, "Tamed Kodo", "npc"],
+        ],
+        [step("Kodos Tamed", 0, 5), step("Kodos Tamed", 1, 5), step("Kodos Tamed", 2, 5)],
+      );
+
+      expect(matchesOf(session)[0]?.map((match) => match.id)).toEqual([4701, 4702]);
+    });
+
+    it("should ignore NPCs only under the mouse", () => {
+      expect(matchesOf(progressSession("Pinto Horse", [[19.6, 267678, "Pinto", "mouseover"]]))).toEqual([]);
+    });
+
+    it("should prefer the NPC whose name shares the most words with the text, then the target", () => {
+      expect(
+        firstMatch(progressSession("Elder Mistpaw met", [[17, 256650, "Elder Pinespeaker"], [19.8, 256627, "Elder Mistpaw", "npc"], [19.9, 249219, "Barkskin Den Watcher"]]))?.id,
+      ).toEqual(256627);
+      expect(firstMatch(progressSession("Pinto Horse", [[19.5, 1, "Pinto"], [19.8, 2, "Pinto", "npc"]]))?.id).toEqual(1);
+    });
+
+    it("should not match an objective whose text shares no word with the NPCs interacted with", () => {
+      expect(matchesOf(progressSession("Speak with the worker", [[19.9, 251320, "Peasant", "npc"]]))).toEqual([]);
+    });
+
+    it("should match NPCs seen since the previous objective sample, however long before the progress", () => {
+      // Quest 81765: Elrick is talked to right after accepting; the objective completes about 50 seconds later.
+      const text = "Speak with Elrick and learn more";
+      const session = progressSession(text, [[4.9, 221575, "Elrick", "npc"], [60.5, 221656, "Stern-faced Bar Patron"]], [step(text, 0), step(text, 1)]);
       session.functions["C_QuestLog.GetQuestObjectives"] = {
         "33": [
-          { t: 5, tp: 5, v: [talk("Speak with Elrick and learn more", false)] },
-          { t: 60, tp: 60, v: [talk("Speak with Elrick and learn more", true)] },
+          { t: 5, tp: 5, v: [step(text, 0)] },
+          { t: 60, tp: 60, v: [step(text, 1)] },
         ],
       };
 
-      expect(matchesOf(session)).toEqual([]);
+      expect(firstMatch(session)?.id).toEqual(221575);
     });
 
-    it("should not match NPCs hovered before the previous objective sample", () => {
-      const session = talkSession("Speak with Elrick and learn more", [[14, 221575, "Elrick Stormhand"]]);
-      session.functions["C_QuestLog.GetQuestObjectives"] = {
-        "33": [
-          { t: 15, tp: 15, v: [talk("Speak with Elrick and learn more", false)] },
-          { t: 20, tp: 20, v: [talk("Speak with Elrick and learn more", true)] },
-        ],
-      };
-
-      expect(matchesOf(session)).toEqual([]);
-    });
-
-    it("should prefer the NPC seen last when several share as many words with the text", () => {
-      const session = talkSession("Speak with Talaanis", [
-        [15, 1, "Talaanis Brightleaf"],
-        [18, 2, "Talaanis Shadowsong"],
-      ]);
-
-      expect(matchesOf(session)[0]?.[0]?.id).toEqual(2);
-    });
-
-    it("should not treat objectives with other verbs as talk objectives", () => {
-      expect(matchesOf(talkSession("Obtain Instructions from Nazgrel", [[19, 3230, "Nazgrel"]]))).toEqual([]);
+    it("should not match NPCs seen more than a second before the previous objective sample", () => {
+      const text = "Speak with Elrick and learn more";
+      expect(matchesOf(progressSession(text, [[3.5, 221575, "Elrick Stormhand"]]))).toEqual([]);
     });
 
     it("should match the NPC whose full name the text has, seen anywhere in the session", () => {
       // Rathiril gives the quest and speaks for about 40 seconds before the objective completes.
-      const session = talkSession("Listen to Rathiril Sunlance", [[1, 251903, "Rathiril Sunlance"]]);
-
-      expect(matchesOf(session)[0]?.[0]).toMatchObject({ id: 251903, icon: "event" });
+      expect(firstMatch(progressSession("Listen to Rathiril Sunlance", [[1, 251903, "Rathiril Sunlance", "npc"]]))).toMatchObject({ id: 251903, icon: "event" });
     });
 
-    it("should prefer the NPC whose full name the text has over one seen closer to the completion", () => {
-      const session = talkSession("Report to Shari Stilwell in Brill", [
-        [1, 246152, "Shari Stilwell"],
-        [19, 2, "Brill Innkeeper"],
-      ]);
-
-      expect(matchesOf(session)[0]?.[0]?.id).toEqual(246152);
+    it("should prefer the NPC whose full name the text has over one seen closer to the progress", () => {
+      expect(firstMatch(progressSession("Report to Shari Stilwell in Brill", [[1, 246152, "Shari Stilwell"], [19, 2, "Brill Innkeeper"]]))?.id).toEqual(246152);
     });
 
-    it("should take the sighting closest before the completion among NPCs of the same name", () => {
-      const session = talkSession("Speak with Lady Sylvanas Windrunner", [
+    it("should take the latest sighting before the progress among NPCs of the same full name", () => {
+      const session = progressSession("Speak with Lady Sylvanas Windrunner", [
         [1, 10181, "Lady Sylvanas Windrunner"],
         [3, 999, "Lady Sylvanas Windrunner"],
         [25, 1, "Lady Sylvanas Windrunner"],
       ]);
 
-      expect(matchesOf(session)[0]?.[0]?.id).toEqual(999);
+      expect(firstMatch(session)?.id).toEqual(999);
     });
 
-    it("should only match one-word names seen right before the completion", () => {
-      expect(matchesOf(talkSession("Speak with the Peasant", [[1, 251320, "Peasant"]]))).toEqual([]);
+    it("should only match one-word names between the previous sample and the progress", () => {
+      expect(matchesOf(progressSession("Speak with the Peasant", [[1, 251320, "Peasant"]]))).toEqual([]);
     });
   });
 });
