@@ -93,4 +93,12 @@ describe("mergeCharacterRequirements", () => {
 
     expect(mergeCharacterRequirements(sightings(ALLIANCE, [MAGE, PRIEST, WARRIOR], 2), fewHorde, 10, { minSightings: 20, expectedMin: 8, levelBand: 5 }).requiredRaces).toBe(0);
   });
+
+  it("should weigh each class by the races seen, so a class the races seen hardly play is not expected", () => {
+    // A Skyborne Alliance quest with a few Human visitors: Skyborne play no Priests, Humans do.
+    const noSkyborneShamans = population((raceId, classId) => (raceId === SKYBORNE_ALLIANCE && classId === PRIEST ? 0 : 100));
+    const seen = new Map([...sightings([SKYBORNE_ALLIANCE], [MAGE, WARRIOR, PALADIN], 30), ...sightings([HUMAN], [MAGE], 2)]);
+
+    expect(mergeCharacterRequirements(seen, noSkyborneShamans, 10).requiredClasses).toBe(0);
+  });
 });
