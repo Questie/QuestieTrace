@@ -4,20 +4,28 @@
 // Whitelist: a quest is only offered to, accepted, carried or turned in by characters that may
 // take it, so every race and class seen with it is allowed. A race or class never seen with it
 // is not proof that it may not: few such characters may have come by, e.g. Horde in an Alliance
-// starting area. So it stays allowed unless at least EXPECTED_MIN sightings of it were expected:
-// the quest's sightings times its share of the characters within LEVEL_BAND levels of the quest.
+// starting area. So it stays allowed unless at least `expectedMin` sightings of it were expected:
+// the quest's sightings times its share of the characters within `levelBand` levels of the quest.
 // Races are weighed among characters of the allowed classes, classes among those of the allowed
 // races, so a rare combination (Undead Paladins) is not taken for a race or class restriction.
+// A faction none of whose races was seen is judged as a whole, never race by race.
 //
-// Below MIN_SIGHTINGS nothing is decided and the base data stays. When everything stays allowed,
+// Below `minSightings` nothing is decided and the base data stays. When everything stays allowed,
 // 0 is exported, which overrides a wrong base mask.
 
 /** Sightings per "<raceId>:<classId>". */
 export type CharacterCounts = Map<string, number>;
 
-const MIN_SIGHTINGS = 20;
-const EXPECTED_MIN = 5;
-const LEVEL_BAND = 5;
+export interface RequirementThresholds {
+  /** Sightings a quest needs before anything is decided. */
+  minSightings: number;
+  /** Expected sightings from which a race or class never seen counts as excluded. */
+  expectedMin: number;
+  /** Levels around the quest's level whose characters the shares come from. */
+  levelBand: number;
+}
+
+export const DEFAULT_THRESHOLDS: RequirementThresholds = { minSightings: 20, expectedMin: 5, levelBand: 5 };
 
 // QuestieDB raceMaskById (src/corrections/enum/expansions.lua). Added, not OR-ed: JavaScript's
 // bitwise operators truncate to 32 bits, and Skyborne uses bits 32 and 33.
@@ -49,11 +57,11 @@ export class CharacterPopulation {
     }
   }
 
-  /** Characters per race and class within LEVEL_BAND levels of `level`, or at every level when it is unknown. */
-  around(level: number | undefined): CharacterCounts {
+  /** Characters per race and class within `band` levels of `level`, or at every level when it is unknown. */
+  around(level: number | undefined, band = DEFAULT_THRESHOLDS.levelBand): CharacterCounts {
     const counts: CharacterCounts = new Map();
     for (const [characterLevel, levelCounts] of this.levels) {
-      if (level !== undefined && Math.abs(characterLevel - level) > LEVEL_BAND) continue;
+      if (level !== undefined && Math.abs(characterLevel - level) > band) continue;
       for (const [key, count] of levelCounts) counts.set(key, (counts.get(key) ?? 0) + count);
     }
     return counts;
@@ -67,25 +75,20 @@ export interface CharacterRequirements {
   requiredClasses: number | undefined;
 }
 
-/**
- * The groups (races or classes) of `universe` that stay allowed: those seen, and those expected
- * fewer than EXPECTED_MIN times among the characters of the `otherSeen` groups of the other kind.
- */
-function allowedGroups(
-  sightings: CharacterCounts,
+/** The races of each faction (QuestieDB ALL_ALLIANCE / ALL_HORDE for Forever). */
+const FACTIONS = [
+  [1, 3, 4, 7, 95],
+  [2, 5, 6, 8, 96],
+];
+
+/** Per race or class, the number of sightings expected among the characters of the `otherSeen` groups of the other kind. */
+function expectedSightings(
   total: number,
   around: CharacterCounts,
-  universe: Set<number>,
+  otherSeen: Set<number>,
   groupOf: (key: string) => number,
   otherOf: (key: string) => number,
-): Set<number> {
-  const seen = new Set<number>();
-  const otherSeen = new Set<number>();
-  for (const [key, count] of sightings) {
-    if (count <= 0) continue;
-    seen.add(groupOf(key));
-    otherSeen.add(otherOf(key));
-  }
+): (groups: number[]) => number {
   const characters = new Map<number, number>();
   let allCharacters = 0;
   for (const [key, count] of around) {
@@ -93,10 +96,34 @@ function allowedGroups(
     characters.set(groupOf(key), (characters.get(groupOf(key)) ?? 0) + count);
     allCharacters += count;
   }
+  return (groups) => (allCharacters > 0 ? (total * groups.reduce((sum, group) => sum + (characters.get(group) ?? 0), 0)) / allCharacters : 0);
+}
+
+/**
+ * The groups of `universe` that stay allowed: those seen, and those expected fewer than
+ * `expectedMin` times. With `blocks` (the races of each faction), a block none of whose groups was
+ * seen is judged as a whole: characters of one faction either go somewhere or not, and judging its
+ * races one by one would cut a few of them out of a quest the faction can take.
+ */
+function allowedGroups(
+  seen: Set<number>,
+  universe: Set<number>,
+  expected: (groups: number[]) => number,
+  expectedMin: number,
+  blocks: number[][] = [],
+): Set<number> {
   const allowed = new Set<number>();
+  const inBlock = new Set(blocks.flat());
+  for (const block of blocks) {
+    const members = block.filter((group) => universe.has(group));
+    if (members.some((group) => seen.has(group))) {
+      for (const group of members) if (seen.has(group) || expected([group]) < expectedMin) allowed.add(group);
+    } else if (expected(members) < expectedMin) {
+      members.forEach((group) => allowed.add(group));
+    }
+  }
   for (const group of universe) {
-    const expected = allCharacters > 0 ? (total * (characters.get(group) ?? 0)) / allCharacters : 0;
-    if (seen.has(group) || expected < EXPECTED_MIN) allowed.add(group);
+    if (!inBlock.has(group) && (seen.has(group) || expected([group]) < expectedMin)) allowed.add(group);
   }
   return allowed;
 }
@@ -111,19 +138,34 @@ function maskOf(allowed: Set<number>, universe: Set<number>, maskFor: (id: numbe
  * @param population the characters played at each level, from every session
  * @param questLevel the quest's level, whose surroundings the shares come from
  */
-export function mergeCharacterRequirements(sightings: CharacterCounts, population: CharacterPopulation, questLevel: number | undefined): CharacterRequirements {
+export function mergeCharacterRequirements(
+  sightings: CharacterCounts,
+  population: CharacterPopulation,
+  questLevel: number | undefined,
+  thresholds: RequirementThresholds = DEFAULT_THRESHOLDS,
+): CharacterRequirements {
   const total = [...sightings.values()].reduce((sum, count) => sum + count, 0);
-  if (total < MIN_SIGHTINGS) return { requiredRaces: undefined, requiredClasses: undefined };
+  if (total < thresholds.minSightings) return { requiredRaces: undefined, requiredClasses: undefined };
 
-  const around = population.around(questLevel);
+  const around = population.around(questLevel, thresholds.levelBand);
   const raceOf = (key: string) => parseKey(key)[0];
   const classOf = (key: string) => parseKey(key)[1];
   // A race or class seen with the quest belongs in the mask even if no level sample had it.
   const seenKeys = [...sightings.keys()];
   const raceUniverse = new Set([...[...population.races].filter((raceId) => RACE_MASKS[raceId] !== undefined), ...seenKeys.map(raceOf)]);
   const classUniverse = new Set([...population.classes, ...seenKeys.map(classOf)]);
-  const races = allowedGroups(sightings, total, around, raceUniverse, raceOf, classOf);
-  const classes = allowedGroups(sightings, total, around, classUniverse, classOf, raceOf);
+  const seenRaces = new Set<number>();
+  const seenClasses = new Set<number>();
+  for (const [key, count] of sightings) {
+    if (count <= 0) continue;
+    seenRaces.add(raceOf(key));
+    seenClasses.add(classOf(key));
+  }
+  // Races are weighed among characters of the classes seen, classes among those of the races seen.
+  const expectedRaces = expectedSightings(total, around, seenClasses, raceOf, classOf);
+  const expectedClasses = expectedSightings(total, around, seenRaces, classOf, raceOf);
+  const races = allowedGroups(seenRaces, raceUniverse, expectedRaces, thresholds.expectedMin, FACTIONS);
+  const classes = allowedGroups(seenClasses, classUniverse, expectedClasses, thresholds.expectedMin);
   // A race without a QuestieDB bit cannot be named in a mask: other characters of it are ignored,
   // but when one saw the quest, no race mask is decided.
   const knownRaces = [...raceUniverse].every((raceId) => RACE_MASKS[raceId] !== undefined);
