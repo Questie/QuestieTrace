@@ -1,25 +1,25 @@
 // Shared helpers for the version-suffixed DB2 CSV resources in this directory
 // (a build suffix in the filename is ignored on purpose: swapping in a newer
-// build requires no code change). Files are loaded eagerly as raw strings.
+// build requires no code change). A file is read when its table is first asked for.
+// These are the tables the observers need, so they are part of the observer version
+// (store/observer-version.ts); tables only the merge reads are in merge/resources/.
 
 import { readdirSync, readFileSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 
 const resourceDir = dirname(fileURLToPath(import.meta.url));
-const csvResources: Record<string, string> = Object.fromEntries(
-  readdirSync(resourceDir)
-    .filter((name) => name.endsWith(".csv"))
-    .map((name) => [`./${name}`, readFileSync(join(resourceDir, name), "utf8")]),
-);
+const csvByTable = new Map<string, string>();
 
 /** Resolve the raw CSV for a table by filename prefix. Exactly one CSV per table is expected. */
 export function csvFor(table: string): string {
-  const prefix = `./${table}.`;
-  for (const key of Object.keys(csvResources)) {
-    if (key.startsWith(prefix)) return csvResources[key];
+  let csv = csvByTable.get(table);
+  if (csv === undefined) {
+    const file = readdirSync(resourceDir).find((name) => name.startsWith(`${table}.`) && name.endsWith(".csv"));
+    csv = file ? readFileSync(join(resourceDir, file), "utf8") : "";
+    csvByTable.set(table, csv);
   }
-  return "";
+  return csv;
 }
 
 /**
