@@ -312,13 +312,13 @@ describe("observeTriggerEnd", () => {
       expect(observeTriggerEnd(session)).toEqual([]);
     });
 
-    it("should ignore a monster objective whose name matches an NPC the mouse was over", () => {
+    it("should not count NPCs only under the mouse as seen", () => {
       const session = pouchSession({
         UnitGUID: { mouseover: [{ t: 8, tp: 8, v: "Creature-0-5208-0-7-299-000123" }] },
         UnitName: { mouseover: [{ t: 8, tp: 8, v: { 1: "Pouch thrown into the sea", n: 1 } }] },
       });
 
-      expect(observeTriggerEnd(session)).toEqual([]);
+      expect(observeTriggerEnd(session).map((observation) => observation.value[0])).toEqual(["Pouch thrown into the sea"]);
     });
 
     it("should ignore talk objectives", () => {
