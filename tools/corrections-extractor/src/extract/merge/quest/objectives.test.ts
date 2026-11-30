@@ -126,15 +126,15 @@ describe("mergeQuestObjectives", () => {
   });
 
   it.each([
-    ["0/1 Report to Shari Stilwell in Brill", "talk"],
-    ["0/1 Listen to Illaya", "event"],
-    ["1/1 Veteran of the Third War met in Mount Hyjal", "talk"],
-    ["0/1 Pinto Horse", "interact"],
-    ["Poultice Delivered to Maruke: 0/1", "interact"],
-    ["0/8 Scourge Invaders slain", undefined],
-    ["0/3 Destroy the Gnoll Tents", undefined],
-  ])("should give creatures matched by the progress of '%s' the icon %s", (text, icon) => {
-    const match: ObjectiveMatch = { kind: "monster", name: "Npc", text, id: 7, index: 0, progress: true };
+    ["0/1 Report to Shari Stilwell in Brill", "Shari Stilwell", "talk"],
+    ["0/1 Listen to Illaya", "Illaya Amberwind", "event"],
+    ["1/1 Veteran of the Third War met in Mount Hyjal", "Veteran of the Third War", "talk"],
+    ["0/1 Pinto Horse", "Pinto", "interact"],
+    ["Poultice Delivered to Maruke: 0/1", "Maruke", "interact"],
+    ["0/8 Scourge Invaders slain", "Scourge Invader", undefined],
+    ["0/3 Destroy the Gnoll Tents", "Gnoll Tent", undefined],
+  ])("should give creatures matched by the progress of '%s' (%s) the icon %s", (text, npc, icon) => {
+    const match: ObjectiveMatch = { kind: "monster", name: npc, text, id: 7, index: 0, progress: true };
 
     expect(mergeQuestObjectives([obs([match])]).creatureIcons).toEqual(icon ? { 7: icon } : undefined);
   });
@@ -145,4 +145,35 @@ describe("mergeQuestObjectives", () => {
     expect(mergeQuestObjectives([obs([kill])])).toEqual({ [CREATURE_OBJECTIVE_INDEX]: [299] });
   });
 
+
+  describe("progress matches", () => {
+    const progress = (text: string, npc: string): ObjectiveMatch => ({ kind: "monster", name: npc, text, id: 7, index: 0, progress: true });
+    const kept = (text: string, npc: string) => mergeQuestObjectives([obs([progress(text, npc)])])[CREATURE_OBJECTIVE_INDEX] !== undefined;
+
+    it.each([
+      ["0/1 Pinto Horse", "Pinto"],
+      ["0/5 Kodos Tamed", "Tamed Kodo"],
+      ["0/8 Deathguards motivated", "Deathguard Cyrus"],
+      ["0/10 Kobold Workers slain", "Kobold Worker"],
+      ["0/5 Rats captured", "Deeprun Rat"],
+      ["0/5 Peons Awoken", "Lazy Peon"],
+      ["0/1 Listen to Illaya", "Illaya Amberwind"],
+      ["0/1 Gauge Neeru Fireblade's reaction", "Neeru Fireblade"],
+      ["0/1 Report to Shari Stilwell in Brill", "Shari Stilwell"],
+      ["0/6 Lost One slain", "Lost One Muckdweller"],
+    ])("should keep '%s' matched to %s", (text, npc) => {
+      expect(kept(text, npc)).toBe(true);
+    });
+
+    it.each([
+      ["0/8 Tarantula Egg destroyed", "Greater Tarantula"],
+      ["0/3 Twilight Ritual Circle destroyed", "Twilight Ritualist"],
+      ["0/1 Eastern pylon repaired", "Decrepit Pylon Protector"],
+      ["0/4 Portals Banished", "Demon Portal Guardian"],
+      ["0/7 Deviate Ravager slain", "Deviate Slayer"],
+      ["0/1 Twilight miner convinced", "Twilight Shadowmancer"],
+    ])("should drop '%s' matched to %s, which shares too little of its name", (text, npc) => {
+      expect(kept(text, npc)).toBe(false);
+    });
+  });
 });
