@@ -234,70 +234,65 @@ describe("extractAll (quest/item/object entities)", () => {
     expect(questFixes).toContain("[questKeys.objectives] = {nil,nil,{{750}}},");
     expect(questFixes).toContain('[questKeys.triggerEnd] = {"Light the campfire",{[40]={{30.01,86.02}}}},');  });
 
-  describe("requiredRaces", () => {
-    const factionGroup = (faction: string) => ({ player: [apiSample(0, 0, { 1: faction, 2: faction, n: 2 })] });
-    const allianceAccept = (questStart: SessionRecord["functions"] = {}) =>
-      makeSession(
-        {
-          GetBuildInfo: { player: [apiSample(0, 0, 16001)] },
-          UnitFactionGroup: factionGroup("Alliance"),
-          UnitGUID: { questnpc: [apiSample(3, 3, creatureGuid(823))], target: [apiSample(3, 3, creatureGuid(823))] },
-          UnitReaction: { player: { target: [apiSample(3, 3, 5)] } },
-          ...questStart,
-        },
-        [traceEvent("QUEST_ACCEPTED", 3, 3, 96659)],
-      );
-    const hordeSighting = (serverTime: number) =>
-      makeForeverSession({
-        GetServerTime: [apiSample(0, 0, serverTime)],
-        UnitFactionGroup: factionGroup("Horde"),
-        UnitGUID: { target: [apiSample(3, 3, creatureGuid(823))] },
-        UnitReaction: { player: { target: [apiSample(3, 3, 2)] } },
-      });
-    const hordeSightings = Array.from({ length: 20 }, (_, index) => hordeSighting(index));
-    const options = { sourceFileNames: ["test.lua"], maxIds: { npc: 18199, quest: 0, item: 0, object: 0 } };
+  describe("requiredRaces and requiredClasses", () => {
+    const QUEST = 96659;
+    const [HUMAN, ORC, DWARF, UNDEAD] = [1, 2, 3, 5];
+    const [WARRIOR, PALADIN, MAGE] = [1, 2, 8];
 
-    it("should export Alliance races for a quest whose Classic quest giver is hostile to the Horde", () => {
-      const { questFixes, npcFixes } = extractAll([...inMinGiverSessions(allianceAccept()), ...hordeSightings], options);
+    /** A session of a level 10 character of `raceId` and `classId`, which saw the quest when `sawQuest`. */
+    function character(key: string, raceId: number, classId: number, sawQuest: boolean, quest = QUEST): StagedSession {
+      const provenance = { session: key, t: 1 };
+      const value = [raceId, classId];
+      return {
+        sessionKey: key,
+        sessionTime: 100,
+        scalars: [
+          ["characterLevels", [{ entityId: 10, value, confidence: "high", provenance }]],
+          ...(sawQuest
+            ? ([
+                ["questCharacters", [{ entityId: quest, value, confidence: "high", provenance }]],
+                ["questLevel", [{ entityId: quest, value: 10, confidence: "high", provenance }]],
+              ] as StagedSession["scalars"])
+            : []),
+        ],
+        observations: [],
+      };
+    }
 
-      expect(questFixes).toContain("[questKeys.requiredRaces] = 4294967373,");
-      expect(npcFixes).not.toContain("friendlyToFaction");
+    /** 10 sessions of every race and class that never saw the quest, so each is common. */
+    const everyone = [HUMAN, ORC, DWARF, UNDEAD].flatMap((raceId) =>
+      [WARRIOR, PALADIN, MAGE].flatMap((classId) => Array.from({ length: 10 }, (_, i) => character(`pop-${raceId}-${classId}-${i}`, raceId, classId, false))),
+    );
+
+    function run(sessions: StagedSession[], maxQuestId = 0) {
+      const acc = createAccumulator({ npc: 0, quest: maxQuestId, item: 0, object: 0 });
+      addStagedSessions(acc, [...everyone, ...sessions]);
+      return finalize(acc, { sourceFileNames: ["test.lua"] }).questFixes;
+    }
+
+    const sawQuest = (count: number, races: number[], classes: number[], quest = QUEST) =>
+      Array.from({ length: count }, (_, i) => character(`saw-${quest}-${i}`, races[i % races.length], classes[i % classes.length], true, quest));
+
+    it("should export the classes seen when the others were expected often but never seen", () => {
+      const questFixes = run(sawQuest(40, [HUMAN, ORC, DWARF, UNDEAD], [MAGE]));
+
+      expect(questFixes).toContain("[questKeys.requiredClasses] = 128,");
+      expect(questFixes).toContain("[questKeys.requiredRaces] = 0,");
     });
 
-    it("should not export requiredRaces when the quest giver was hostile to the Horde in fewer than 3 sessions", () => {
-      expect(extractAll([allianceAccept(), ...hordeSightings.slice(-2)], options).questFixes).not.toContain("requiredRaces");
+    it("should export the races of an Undead Paladin quest", () => {
+      const questFixes = run(sawQuest(40, [UNDEAD], [PALADIN]));
+
+      expect(questFixes).toContain("[questKeys.requiredRaces] = 16,");
+      expect(questFixes).toContain("[questKeys.requiredClasses] = 2,");
     });
 
-    it("should not export requiredRaces when the Horde saw another quest of the same quest giver", () => {
-      const hordeSibling = makeSession(
-        {
-          GetBuildInfo: { player: [apiSample(0, 0, 16001)] },
-          UnitFactionGroup: factionGroup("Horde"),
-          UnitGUID: { questnpc: [apiSample(3, 3, creatureGuid(823))] },
-        },
-        [traceEvent("QUEST_ACCEPTED", 3, 3, 96660)],
-      );
-
-      expect(extractAll([allianceAccept(), hordeSibling, ...hordeSightings], options).questFixes).not.toContain("requiredRaces");
+    it("should export nothing for a quest seen fewer than 20 times", () => {
+      expect(run(sawQuest(19, [UNDEAD], [PALADIN]))).not.toMatch(/requiredRaces|requiredClasses/);
     });
 
-    it("should not export requiredRaces when a Horde character only has the quest in its quest log", () => {
-      const hordeLogOnly = makeForeverSession({
-        UnitFactionGroup: factionGroup("Horde"),
-        QuestLog: [apiSample(0, 0, [96659])],
-      });
-
-      expect(extractAll([allianceAccept(), hordeLogOnly, ...hordeSightings], options).questFixes).not.toContain("requiredRaces");
-    });
-
-    it("should not export requiredRaces when the quest is also started by an item", () => {
-      const itemStart = { GetQuestID: [apiSample(2, 2, 96659)] };
-      const itemDetail = makeSession(
-        { GetBuildInfo: { player: [apiSample(0, 0, 16001)] }, UnitFactionGroup: factionGroup("Alliance"), ...itemStart },
-        [traceEvent("QUEST_DETAIL", 2, 2, 5000)],
-      );
-
-      expect(extractAll([allianceAccept(), itemDetail, ...hordeSightings], options).questFixes).not.toContain("requiredRaces");
+    it("should export nothing for quests known from Classic", () => {
+      expect(run(sawQuest(40, [UNDEAD], [PALADIN], 1393), 90000)).not.toMatch(/requiredRaces|requiredClasses/);
     });
   });
 

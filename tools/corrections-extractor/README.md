@@ -97,7 +97,7 @@ As with GUID replay, missing samples retain the last observed state. The format 
 
 ### Required races
 
-`requiredRaces` hides quests from players, so it is only exported with proof that a whole faction cannot get the quest. Every starter must be an NPC that at least 3 sessions of that faction saw hostile and none saw friendly, while the other faction saw it friendly and never hostile. No session of the excluded faction may have seen the quest, nor another quest of the same starters (class quests have a counterpart quest giver in the other faction). The exported mask is Questie's Forever `ALL_ALLIANCE` / `ALL_HORDE`. Race-level restrictions are not inferred. NPC reactions are therefore collected for Classic NPCs too, but only exported for Forever NPCs.
+`requiredRaces` and `requiredClasses` are whitelists. A quest is only offered to, accepted, carried or turned in by characters that may take it, so every race and class seen with it is allowed. A race or class never seen with it stays allowed too, unless at least 5 sightings of it were expected: the quest's sightings times that race's (or class's) share of the characters played within 5 levels of the quest, races weighed among the allowed classes and classes among the allowed races. Below 20 sightings nothing is exported. When everything stays allowed, `0` is exported, which overrides a wrong mask of the base data. Race masks use QuestieDB's `raceMaskById` (Skyborne: bits 32 and 33), class masks bit `classId - 1`. Only quests above the Classic maximum are exported.
 
 ## Development
 

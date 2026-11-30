@@ -2,7 +2,7 @@
 
 export { mergeQuestObjectives } from "./objectives";
 export { mergeQuestTriggerEnds } from "./triggerEnd";
-export { mergeStartedBy, hasNonNpcStarter } from "./startedBy";
+export { mergeStartedBy } from "./startedBy";
 export { mergeFinishedBy } from "./finishedBy";
 export { turnInPoiSpawns } from "./turnInPoi";
 export { mergeReputationReward } from "./reputationReward";
