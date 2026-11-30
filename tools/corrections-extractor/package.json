@@ -7,7 +7,8 @@
     "extract": "tsx src/cli.ts",
     "extract:offline": "tsx src/cli.ts --offline",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "backtest:requirements": "tsx src/backtest-requirements.ts"
   },
   "devDependencies": {
     "@types/node": "^25.2.3",
