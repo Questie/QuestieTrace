@@ -1,10 +1,9 @@
-// questKeys.requiredRaces - Questie field 6.
-// type: bitmask, default: 0 (every race)
-//
-// Observes the player's faction for every quest a session saw. The race mask is merged in
-// merge/quest/requiredRaces.ts.
+// The player's faction for every quest a session saw. Tells starters, finishers and rewards of
+// Alliance and Horde apart in merge/quest/factionSplit.ts. requiredRaces and requiredClasses
+// come from the race and class of the same sightings (questCharacters.ts).
 
 import { getStream } from "../../../core/emulator";
+import type { SessionRecord } from "../../../core/types";
 import { playerFactionAt } from "../../probes";
 import { sessionLabel, type FieldObserver, type Observation } from "../../observation";
 import type { Faction } from "../npc/friendlyToFaction";
@@ -21,8 +20,8 @@ function acceptedQuestId(args: unknown): number | null {
   return typeof value === "number" && value > 0 ? value : null;
 }
 
-/** The player's faction for every quest the session saw: accepted, in the quest log, in a quest frame or in a gossip list. */
-export const observeQuestFactions: FieldObserver<Faction> = (session) => {
+/** Every time the session saw a quest: accepted, in the quest log, in a quest frame or in a gossip list. */
+export function questSightings(session: SessionRecord): { questID: number; t: number }[] {
   const sightings: { questID: number; t: number }[] = questEncounters(session);
   for (const event of session.events) {
     if (event.e !== "QUEST_ACCEPTED") continue;
@@ -44,6 +43,12 @@ export const observeQuestFactions: FieldObserver<Faction> = (session) => {
     }
   }
 
+  return sightings;
+}
+
+/** The player's faction for every quest the session saw: accepted, in the quest log, in a quest frame or in a gossip list. */
+export const observeQuestFactions: FieldObserver<Faction> = (session) => {
+  const sightings = questSightings(session);
   // A sighting before the first faction sample still belongs to the character's faction.
   // Counting it can only cancel a restriction, never cause one.
   const firstFaction = (getStream(session, "UnitFactionGroup", "player") ?? []).map((entry) => playerFactionAt(session, entry.t)).find((faction) => faction !== null) ?? null;

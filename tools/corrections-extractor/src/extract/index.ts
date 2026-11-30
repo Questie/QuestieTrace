@@ -30,7 +30,7 @@ import { mergeNpcDrops, mergeObjectDrops } from "./merge/item/drops";
 import { mergeLevelRange as mergeNpcLevelRange, mergeSpawns as mergeNpcSpawns, mergeZoneID as mergeNpcZoneID, mergeFriendlyToFaction, mergeRank as mergeNpcRank } from './merge/npc';
 import { invertQuestRelations, type QuestRelations } from "./questRelations";
 import { mergeSpawns as mergeObjectSpawns, mergeZoneID as mergeObjectZoneID } from "./merge/object";
-import { mergeStartedBy, hasNonNpcStarter, mergeFinishedBy, turnInPoiSpawns } from "./merge/quest";
+import { mergeStartedBy, mergeFinishedBy, turnInPoiSpawns } from "./merge/quest";
 import type { TurnInPoiValue } from "./observers/quest/turnInPoi";
 import type { SpawnObservationValue } from "./observers/npc/spawns";
 import { mergeQuestObjectives, mergeQuestTriggerEnds } from "./merge/quest";
@@ -43,7 +43,8 @@ import { writeQuestieCorrectionsLua, writeQuestieDynamicCorrectionsLua } from ".
 import { isFactionSplit, mergeByFaction, type FactionValues } from "./merge/quest/factionSplit";
 import { writeQuestXpLua } from "./schema/quest-xp-writer";
 import {mergeRequiredLevel} from './merge/quest/requiredLevel';
-import { mergeQuestFactions, mergeRequiredRaces, summarizeReactions, type ReactionSummary } from "./merge/quest/requiredRaces";
+import { CharacterPopulation, mergeCharacterRequirements, type CharacterCounts, type CharacterRequirements } from "./merge/quest/characterRequirements";
+import type { CharacterValue } from "./observers/quest/questCharacters";
 import type { Faction } from "./observers/npc/friendlyToFaction";
 import { MAX_IDS, observeSession, SCALAR_OBSERVERS, type ObservedValue, type ObserverKey, type ScalarObserverKey, type StagedSession } from "./observe";
 
@@ -265,6 +266,43 @@ function factionSplitQuestValues(
   return { alliance, horde };
 }
 
+/** Characters per "<raceId>:<classId>" of a scalar summary's value groups. */
+function characterCounts(groups: Map<string, ScalarGroup<CharacterValue>>): CharacterCounts {
+  const counts: CharacterCounts = new Map();
+  for (const group of groups.values()) {
+    const key = `${group.value[0]}:${group.value[1]}`;
+    counts.set(key, (counts.get(key) ?? 0) + group.count);
+  }
+  return counts;
+}
+
+/** requiredRaces and requiredClasses of every quest the characters of the sessions saw. */
+function mergeAllCharacterRequirements(
+  questCharacters: ScalarSummary<CharacterValue>,
+  characterLevels: ScalarSummary<CharacterValue>,
+  questLevels: Map<number, Fact<number>>,
+): Map<number, Fact<CharacterRequirements>> {
+  const population = new CharacterPopulation(new Map([...characterLevels].map(([level, groups]) => [level, characterCounts(groups)])));
+  const facts = new Map<number, Fact<CharacterRequirements>>();
+  for (const [questId, groups] of questCharacters) {
+    const sightings = characterCounts(groups);
+    const value = mergeCharacterRequirements(sightings, population, questLevels.get(questId)?.value);
+    const observationCount = [...sightings.values()].reduce((sum, count) => sum + count, 0);
+    facts.set(questId, { entityId: questId, value, confidence: "high", observationCount, alternativeCount: 0 });
+  }
+  return facts;
+}
+
+/** The facts whose mapped value is defined. */
+function mapDefinedFacts<T, R>(facts: Map<number, Fact<T>>, map: (value: T) => R | undefined): Map<number, Fact<R>> {
+  const out = new Map<number, Fact<R>>();
+  for (const [id, fact] of facts) {
+    const value = map(fact.value);
+    if (value !== undefined) out.set(id, { ...fact, value });
+  }
+  return out;
+}
+
 /** Drops facts whose merge decided not to export a value. */
 function onlyDefinedFacts<T>(facts: Map<number, Fact<T | undefined>>): Map<number, Fact<T>> {
   const out = new Map<number, Fact<T>>();
@@ -328,33 +366,7 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
     if (fact.value !== undefined) questXpRows.set(questId, { level: questLevelFacts.get(questId)!.value, xp: fact.value });
   }
   const startedByFacts = onlyDefinedFacts(field("startedBy", mergeStartedBy));
-  const nonNpcStarterFacts = field("startedBy", hasNonNpcStarter);
-  const npcReactions = field("npcFriendlyToFaction", summarizeReactions);
-  const questFactions = field("questFactions", mergeQuestFactions);
-  const factionsByStarter = new Map<number, Map<number, Set<Faction>>>();
-  for (const [questId, fact] of questFactions) {
-    for (const npcId of startedByFacts.get(questId)?.value.creatures ?? []) {
-      const quests = factionsByStarter.get(npcId) ?? new Map<number, Set<Faction>>();
-      quests.set(questId, fact.value);
-      factionsByStarter.set(npcId, quests);
-    }
-  }
-  const requiredRacesFacts = new Map<number, Fact<number>>();
-  for (const [questId, fact] of questFactions) {
-    const starters = startedByFacts.get(questId)?.value;
-    const npcStarters: ReactionSummary[] =
-      !starters || nonNpcStarterFacts.get(questId)?.value
-        ? []
-        : starters.creatures.map((id) => npcReactions.get(id)?.value ?? summarizeReactions([]));
-    const siblingFactions = new Set<Faction>();
-    for (const npcId of starters?.creatures ?? []) {
-      for (const [siblingId, factions] of factionsByStarter.get(npcId) ?? []) {
-        if (siblingId !== questId) factions.forEach((faction) => siblingFactions.add(faction));
-      }
-    }
-    const mask = mergeRequiredRaces(fact.value, npcStarters, siblingFactions);
-    if (mask !== undefined) requiredRacesFacts.set(questId, { ...fact, value: mask });
-  }
+  const characterRequirements = mergeAllCharacterRequirements(scalars.questCharacters, scalars.characterLevels, questLevelFacts);
   const covered = withAllObjectivesCovered(
     field("objectives", mergeQuestObjectives),
     onlyDefinedFacts(
@@ -373,7 +385,8 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
     objectivesText: aggregateScalarSummary(scalars.objectivesText),
     triggerEnd: covered.triggerEnds,
     startedBy: startedByFacts,
-    requiredRaces: requiredRacesFacts,
+    requiredRaces: mapDefinedFacts(characterRequirements, (value) => value.requiredRaces),
+    requiredClasses: mapDefinedFacts(characterRequirements, (value) => value.requiredClasses),
     finishedBy: finishedByFacts,
     reputationReward: onlyDefinedFacts(field("reputationReward", mergeReputationReward)),
   });

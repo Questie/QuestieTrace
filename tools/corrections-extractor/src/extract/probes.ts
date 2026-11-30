@@ -126,6 +126,21 @@ export function playerRaceAt(session: SessionRecord, t: number): string | null {
   return asNonEmptyString((raw as Record<number, unknown>)[2]);
 }
 
+/**
+ * The character's race and class IDs (`UnitRace("player")` / `UnitClass("player")`, third value)
+ * at or before time `t`, e.g. [5, 2] for an Undead Paladin; null when either is unknown.
+ */
+export function playerCharacterAt(session: SessionRecord, t: number): [raceId: number, classId: number] | null {
+  const idOf = (name: string) => {
+    const raw = valueAt(getStream(session, name, "player") ?? [], t);
+    const id = raw && typeof raw === "object" ? (raw as Record<number, unknown>)[3] : undefined;
+    return typeof id === "number" && id > 0 ? id : null;
+  };
+  const raceId = idOf("UnitRace");
+  const classId = idOf("UnitClass");
+  return raceId === null || classId === null ? null : [raceId, classId];
+}
+
 /** The first `GetServerTime()` sample of the session, i.e. the realm time around its start. */
 export function sessionServerTime(session: SessionRecord): number | null {
   return asNumber(getStream(session, "GetServerTime")?.[0]?.v);
