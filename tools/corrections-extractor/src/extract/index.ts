@@ -12,7 +12,7 @@
 // are processed. See PlayerIdentity.lua for how interfaceVersion is captured:
 
 import type { SessionRecord } from "../core/types";
-import { aggregateAgreedScalarSummary, aggregateHighestScalarSummary, aggregateNewestScalarSummary, highestConfidence, aggregateScalarSummary, addScalarGroup, addToScalarSummary, type Fact, type ScalarGroup, type ScalarSummary } from "./aggregate";
+import { CONTRIBUTOR_FIELDS, aggregateAgreedScalarSummary, aggregateHighestScalarSummary, aggregateNewestScalarSummary, highestConfidence, aggregateScalarSummary, addScalarGroup, addToScalarSummary, type Fact, type ScalarGroup, type ScalarSummary } from "./aggregate";
 import {
   CREATURE_OBJECTIVE_INDEX,
   ITEM_OBJECTIVE_INDEX,
@@ -119,7 +119,7 @@ export function addStagedSessions(acc: ExtractAccumulator, staged: StagedSession
         observation.provenance.sessionTime = session.sessionTime;
         if (contributorId !== undefined) observation.provenance.contributorId = contributorId;
       }
-      addToScalarSummary(acc.scalars[key] as ScalarSummary<unknown>, observations);
+      addToScalarSummary(acc.scalars[key] as ScalarSummary<unknown>, observations, CONTRIBUTOR_FIELDS.has(key));
     }
     for (const [key, observations] of session.observations) {
       for (const observation of observations) {
@@ -266,12 +266,15 @@ function factionSplitQuestValues(
   return { alliance, horde };
 }
 
-/** Characters per "<raceId>:<classId>" of a scalar summary's value groups. */
+/**
+ * Characters per "<raceId>:<classId>" of a scalar summary's value groups: their distinct contributors,
+ * as a character is played in many sessions (high-level ones most of all).
+ */
 function characterCounts(groups: Map<string, ScalarGroup<CharacterValue>>): CharacterCounts {
   const counts: CharacterCounts = new Map();
   for (const group of groups.values()) {
     const key = `${group.value[0]}:${group.value[1]}`;
-    counts.set(key, (counts.get(key) ?? 0) + group.count);
+    counts.set(key, (counts.get(key) ?? 0) + (group.contributorCount ?? group.count));
   }
   return counts;
 }

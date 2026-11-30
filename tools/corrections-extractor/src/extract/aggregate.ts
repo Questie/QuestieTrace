@@ -45,7 +45,20 @@ export interface ScalarGroup<T> {
   newestSessionTime: number | null;
   /** Latest provenance.t among the observations of the sessions at newestSessionTime, null when newestSessionTime is. */
   newestSessionT: number | null;
+  /**
+   * Distinct contributors that observed this value, a session without one counting as its own; only
+   * for the fields in CONTRIBUTOR_FIELDS, as it costs a distinct count per value.
+   */
+  contributorCount?: number;
+  /** The contributors counted while folding; summarized groups (ObservedStore.scalarGroups) carry only the count. */
+  contributors?: Set<string>;
 }
+
+/**
+ * Scalar fields whose values also count distinct contributors. A character is played in many
+ * sessions, high-level ones most of all, so a contributor (a browser) stands in for a character.
+ */
+export const CONTRIBUTOR_FIELDS: ReadonlySet<string> = new Set(["questCharacters", "characterLevels"]);
 
 /**
  * Per entity, the distinct values observed for a scalar field, keyed by their
@@ -70,7 +83,7 @@ export function addScalarGroup<T>(summary: ScalarSummary<T>, entityId: number, g
   groups.set(key, { ...group, lastSessionKey: undefined });
 }
 
-export function addToScalarSummary<T>(summary: ScalarSummary<T>, observations: Observation<T>[]): void {
+export function addToScalarSummary<T>(summary: ScalarSummary<T>, observations: Observation<T>[], countContributors = false): void {
   for (const obs of observations) {
     let groups = summary.get(obs.entityId);
     if (!groups) {
@@ -80,6 +93,7 @@ export function addToScalarSummary<T>(summary: ScalarSummary<T>, observations: O
     const key = JSON.stringify(obs.value);
     const sessionKey = obs.provenance.sessionKey;
     const sessionTime = obs.provenance.sessionTime ?? null;
+    const contributor = obs.provenance.contributorId ?? `session:${sessionKey}`;
     const existing = groups.get(key);
     if (!existing) {
       groups.set(key, {
@@ -91,10 +105,15 @@ export function addToScalarSummary<T>(summary: ScalarSummary<T>, observations: O
         lastSessionKey: sessionKey,
         newestSessionTime: sessionTime,
         newestSessionT: sessionTime === null ? null : obs.provenance.t,
+        ...(countContributors && { contributorCount: 1, contributors: new Set([contributor]) }),
       });
       continue;
     }
     existing.count++;
+    if (existing.contributors && !existing.contributors.has(contributor)) {
+      existing.contributors.add(contributor);
+      existing.contributorCount = existing.contributors.size;
+    }
     if (CONFIDENCE_RANK[obs.confidence] > CONFIDENCE_RANK[existing.confidence]) {
       existing.confidence = obs.confidence;
     }

@@ -31,7 +31,7 @@ describe("mergeCharacterRequirements", () => {
   });
 
   it("should restrict to the class seen when the others were expected often but never seen", () => {
-    expect(mergeCharacterRequirements(sightings([...ALLIANCE, ...HORDE], [MAGE], 3), even, 10)).toEqual({ requiredRaces: 0, requiredClasses: 128 });
+    expect(mergeCharacterRequirements(sightings([...ALLIANCE, ...HORDE], [MAGE], 4), even, 10)).toEqual({ requiredRaces: 0, requiredClasses: 128 });
   });
 
   it("should restrict to a faction whose races were seen, keeping its Skyborne bit", () => {

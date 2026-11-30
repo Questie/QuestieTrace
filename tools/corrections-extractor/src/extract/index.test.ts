@@ -259,9 +259,9 @@ describe("extractAll (quest/item/object entities)", () => {
       };
     }
 
-    /** 10 sessions of every race and class that never saw the quest, so each is common. */
+    /** 20 sessions of every race and class that never saw the quest, so each is common. */
     const everyone = [HUMAN, ORC, DWARF, UNDEAD].flatMap((raceId) =>
-      [WARRIOR, PALADIN, MAGE].flatMap((classId) => Array.from({ length: 10 }, (_, i) => character(`pop-${raceId}-${classId}-${i}`, raceId, classId, false))),
+      [WARRIOR, PALADIN, MAGE].flatMap((classId) => Array.from({ length: 20 }, (_, i) => character(`pop-${raceId}-${classId}-${i}`, raceId, classId, false))),
     );
 
     function run(sessions: StagedSession[], maxQuestId = 0) {
@@ -281,7 +281,7 @@ describe("extractAll (quest/item/object entities)", () => {
     });
 
     it("should export the races of an Undead Paladin quest", () => {
-      const questFixes = run(sawQuest(40, [UNDEAD], [PALADIN]));
+      const questFixes = run(sawQuest(80, [UNDEAD], [PALADIN]));
 
       expect(questFixes).toContain("[questKeys.requiredRaces] = 16,");
       expect(questFixes).toContain("[questKeys.requiredClasses] = 2,");

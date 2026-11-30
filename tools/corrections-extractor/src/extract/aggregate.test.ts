@@ -301,3 +301,26 @@ describe("aggregateScalarSummary tie-break", () => {
     expect(aggregateScalarSummary(summary).get(1)?.value).toBe("Late");
   });
 });
+
+describe("addToScalarSummary contributors", () => {
+  const sighting = (contributorId: string | undefined, sessionKey: string) => ({
+    entityId: 1,
+    value: [5, 2],
+    confidence: "high" as const,
+    provenance: { session: sessionKey, sessionKey, contributorId, t: 1 },
+  });
+
+  it("should count distinct contributors when asked, a session without one counting as its own", () => {
+    const summary = new Map();
+    addToScalarSummary(summary, [sighting("c1", "k1"), sighting("c1", "k2"), sighting("c2", "k3"), sighting(undefined, "k4")], true);
+
+    expect(summary.get(1).get("[5,2]").contributorCount).toBe(3);
+  });
+
+  it("should not count contributors otherwise", () => {
+    const summary = new Map();
+    addToScalarSummary(summary, [sighting("c1", "k1")]);
+
+    expect(summary.get(1).get("[5,2]").contributorCount).toBeUndefined();
+  });
+});
