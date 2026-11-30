@@ -1,4 +1,5 @@
-import { columnIndex, csvFor, parseCsv } from "./csv";
+import { columnIndex } from "../../resources/csv";
+import { readMergeCsv } from "./csv";
 
 /** Highest difficulty column of the QuestXP table that holds XP; Difficulty_0, _8 and _9 are always 0. */
 const FIRST_DIFFICULTY = 1;
@@ -6,7 +7,7 @@ const LAST_DIFFICULTY = 7;
 
 /** level -> difficulty -> raw XP, from the Forever QuestXP DB2 export. */
 const questXpByLevel = new Map<number, number[]>();
-const rows = parseCsv(csvFor("QuestXP"));
+const rows = readMergeCsv("QuestXP");
 const idIndex = columnIndex(rows[0], "ID");
 for (const row of rows.slice(1)) {
   const level = Number(row[idIndex]);

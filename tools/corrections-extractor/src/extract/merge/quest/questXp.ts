@@ -1,6 +1,6 @@
 // QuestXP.db[questId] = {questLevel, xp}. Observed in observers/quest/questXp.ts.
 
-import { questXpDifficulty, questXpFor } from "../../resources/quest-xp";
+import { questXpDifficulty, questXpFor } from "../resources/quest-xp";
 import type { Observation } from "../../observation";
 import type { QuestXpValue } from "../../observers/quest/questXp";
 

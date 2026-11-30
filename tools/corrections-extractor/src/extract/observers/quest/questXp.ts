@@ -7,7 +7,7 @@
 // samples in that range are merged. Each sample is kept with the player's level, which is
 // compared with the quest level at merge time because the quest level is a finalized fact.
 // The client also rounds the XP it shows, so a sample is matched with the Forever QuestXP
-// table (resources/quest-xp.ts) and the table's raw value is exported.
+// table (merge/resources/quest-xp.ts) and the table's raw value is exported.
 
 import { getStream } from "../../../core/emulator";
 import type { FunctionStreamEntry, SessionRecord } from "../../../core/types";
