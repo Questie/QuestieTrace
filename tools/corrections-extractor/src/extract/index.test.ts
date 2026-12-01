@@ -1130,6 +1130,14 @@ describe("faction-dependent quest values", () => {
     expect(npcFixes).toContain(`[256386] = {\n            [npcKeys.questEnds_add] = {${WRIT}},`);
   });
 
+  it("should keep the quest relation of a finisher only its own faction's turn-ins accept", () => {
+    // Too few of all turn-ins for the Horde finisher to pass the giver share of both factions together.
+    const alliance = Array.from({ length: 1100 }, (_, i) => turnIn(`A-${i}`, "A", 256390, 2566));
+    const { npcFixes } = run([...alliance, ...sessions("H", 256386, 2587)]);
+
+    expect(npcFixes).toContain(`[256386] = {\n            [npcKeys.questEnds_add] = {${WRIT}},`);
+  });
+
   it("should keep values both factions agree on in the static corrections", () => {
     const bundle = run([...sessions("A", 256390, 2566), ...sessions("H", 256390, 2566)]);
 
