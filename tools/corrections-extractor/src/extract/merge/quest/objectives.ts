@@ -22,17 +22,20 @@ export type QuestObjectivesValue = Partial<
 
 /** Objectives that have the player watch something happen, which get the event icon like "Listen to". */
 const WATCH_OBJECTIVE = /^(watch|observe|witness) /i;
+/** Objectives won by talking someone round, which get the talk icon: "Recruit 5 Ogre Miners" is "Ogre Miners recruited". */
+const PERSUADE_OBJECTIVE = /^(recruit|convince|persuade) |\s(recruited|convinced|persuaded)$/i;
 /** Kill objectives, which keep Questie's default kill icon. */
 const KILL_OBJECTIVE = /^(kill|slay|destroy|defeat) |\s(slain|killed|destroyed|defeated)$/i;
 
 /**
  * The map icon of a creature matched by an objective's progress: "talk" or "event" for talk
- * objectives, "event" for watching something, none for kills, "interact" for every other action
- * ("Pinto Horse", "Brie found").
+ * objectives and talking someone round, "event" for watching something, none for kills,
+ * "interact" for every other action ("Pinto Horse", "Brie found").
  */
 function progressIcon(text: string): CreatureIcon | undefined {
   const name = stripObjectiveProgress(text).trim();
   if (WATCH_OBJECTIVE.test(name)) return "event";
+  if (PERSUADE_OBJECTIVE.test(name)) return "talk";
   return talkObjectiveIcon(name) ?? (KILL_OBJECTIVE.test(name) ? undefined : "interact");
 }
 
