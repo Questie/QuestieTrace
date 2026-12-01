@@ -356,6 +356,15 @@ describe("mergeQuestObjectives", () => {
       expect(mergeQuestObjectives(progressed(4979, npc, text, 7), completions)[CREATURE_OBJECTIVE_INDEX]).toBeUndefined();
     });
 
+    it("should not let an npc the objective does not name pass along with one it names", () => {
+      // Both share one word with the text, but only the agent is what it is about.
+      const text = "0/1 Find the Agent in Theramore";
+      const completions = new Map([[text.slice(4), 460]]);
+      const quest = [...progressed(1, "Agent Smith", text, 10), ...progressed(4979, "Theramore Guard", text, 7)];
+
+      expect(mergeQuestObjectives(quest, completions)[CREATURE_OBJECTIVE_INDEX]).toEqual([1]);
+    });
+
     it("should keep only the npcs sharing the most words with the objective", () => {
       // 94888: Rog'mar Scouts stand among the Farholde Scouts to rescue.
       const scouts = [

@@ -237,14 +237,21 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
       if (candidate.weak && (completed === undefined || candidate.contributors.size < completed * PARTLY_NAMED_MIN_EXPLAINED)) candidates.delete(id);
     }
     if (candidates.size === 0) continue;
-    const contributors = new Set([...candidates.values()].flatMap((candidate) => [...candidate.contributors])).size;
-    const named = [...candidates.values()].some((candidate) => namesNpc(text, candidate.name));
-    if (completed === undefined ? contributors < PROGRESS_MIN_CONTRIBUTORS : !named && contributors < completed * PROGRESS_MIN_EXPLAINED) continue;
     // NPCs standing among the ones the objective is about share fewer of its words (94888: Rog'mar
     // Scouts among the Farholde Scouts to rescue).
     const mostShared = Math.max(...[...candidates.values()].map((candidate) => sharedWords(text, candidate.name)));
     const lessShared = [...candidates].filter(([, candidate]) => sharedWords(text, candidate.name) < mostShared);
     for (const [id] of lessShared) candidates.delete(id);
+    // An NPC the objective names is trusted however few completions it explains; one it does not
+    // must explain enough of them on its own.
+    if (completed !== undefined && [...candidates.values()].some((candidate) => namesNpc(text, candidate.name))) {
+      for (const [id, candidate] of candidates) {
+        if (!namesNpc(text, candidate.name) && candidate.contributors.size < completed * PROGRESS_MIN_EXPLAINED) candidates.delete(id);
+      }
+    }
+    const contributors = new Set([...candidates.values()].flatMap((candidate) => [...candidate.contributors])).size;
+    const named = [...candidates.values()].some((candidate) => namesNpc(text, candidate.name));
+    if (completed === undefined ? contributors < PROGRESS_MIN_CONTRIBUTORS : !named && contributors < completed * PROGRESS_MIN_EXPLAINED) continue;
     const ranked = [...candidates].sort((a, b) => b[1].contributors.size - a[1].contributors.size || a[0] - b[0]);
     const most = ranked[0][1].contributors.size;
     const kept = ranked.filter(([, candidate]) => candidate.contributors.size >= most * KILL_CREDIT_MIN_SHARE);
