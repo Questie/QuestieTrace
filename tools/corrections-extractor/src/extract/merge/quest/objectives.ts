@@ -20,15 +20,19 @@ export type QuestObjectivesValue = Partial<
   Record<typeof CREATURE_OBJECTIVE_INDEX | typeof OBJECT_OBJECTIVE_INDEX | typeof ITEM_OBJECTIVE_INDEX, number[]>
 > & { [REPUTATION_OBJECTIVE_INDEX]?: [faction: number, value: number]; creatureIcons?: Record<number, CreatureIcon> };
 
+/** Objectives that have the player watch something happen, which get the event icon like "Listen to". */
+const WATCH_OBJECTIVE = /^(watch|observe|witness) /i;
 /** Kill objectives, which keep Questie's default kill icon. */
 const KILL_OBJECTIVE = /^(kill|slay|destroy|defeat) |\s(slain|killed|destroyed|defeated)$/i;
 
 /**
  * The map icon of a creature matched by an objective's progress: "talk" or "event" for talk
- * objectives, none for kills, "interact" for every other action ("Pinto Horse", "Brie found").
+ * objectives, "event" for watching something, none for kills, "interact" for every other action
+ * ("Pinto Horse", "Brie found").
  */
 function progressIcon(text: string): CreatureIcon | undefined {
   const name = stripObjectiveProgress(text).trim();
+  if (WATCH_OBJECTIVE.test(name)) return "event";
   return talkObjectiveIcon(name) ?? (KILL_OBJECTIVE.test(name) ? undefined : "interact");
 }
 

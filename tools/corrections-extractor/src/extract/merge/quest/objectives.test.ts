@@ -130,6 +130,8 @@ describe("mergeQuestObjectives", () => {
     ["0/1 Listen to Illaya", "Illaya Amberwind", "event"],
     ["1/1 Veteran of the Third War met in Mount Hyjal", "Veteran of the Third War", "talk"],
     ["0/1 Pinto Horse", "Pinto", "interact"],
+    ["0/1 Watch Ott craft the blade", "Ott", "event"],
+    ["0/1 Witness the Stormpike Apocalypse", "Stormpike Apocalypse", "event"],
     ["Poultice Delivered to Maruke: 0/1", "Maruke", "interact"],
     ["0/8 Scourge Invaders slain", "Scourge Invader", undefined],
     ["0/3 Destroy the Gnoll Tents", "Gnoll Tent", undefined],
