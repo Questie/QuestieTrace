@@ -226,6 +226,18 @@ describe("writeQuestieCorrectionsLua", () => {
     expect(lua).toContain("[questKeys.objectives] = {{{256627,nil,Questie.ICON_TYPE_TALK},{299}}},");
   });
 
+  it("should render kill credit objectives at position 5 with their icon", () => {
+    const records = new Map([
+      [93429, { objectives: { 1: [3], 5: [{ ids: [759, 760], baseId: 759, icon: "slay" }, { ids: [1, 2], baseId: 2, icon: "interact" }] } }],
+    ]);
+
+    const lua = writeQuestieCorrectionsLua("ForeverQuestTraces", "questKeys", records, header);
+
+    expect(lua).toContain(
+      "[questKeys.objectives] = {{{3}},nil,nil,nil,{{{759,760},759,nil,Questie.ICON_TYPE_SLAY},{{1,2},2,nil,Questie.ICON_TYPE_INTERACT}}},",
+    );
+  });
+
   it("should render a reputation objective as a single {faction, value} pair", () => {
     const records = new Map([[92743, { objectives: { 3: [254392], 4: [93, 3000] } }]]);
 

@@ -165,12 +165,15 @@ function renderRecords(
       if (isFieldExcluded(fieldName)) continue;
       const value = record![fieldName];
       let rendered: string;
-      // Quest objectives use a positional 4-element table: {creatureObj, objectObj, itemObj, reputationObj}.
+      // Quest objectives use a positional table: {creatureObj, objectObj, itemObj, reputationObj, killCreditObj}.
       // Missing positions become nil so indices line up (e.g. only items → {nil,nil,{{id}}}).
       // Each objective ID must be wrapped in its own table: {{id1},{id2},...}
       if (fieldName === "objectives" && typeof value === "object" && value !== null && !Array.isArray(value)) {
-        const obj = value as Record<number, number[]> & { creatureIcons?: Record<number, string> };
-        const positions: (number[] | null)[] = [obj[1] ?? null, obj[2] ?? null, obj[3] ?? null, obj[4] ?? null];
+        const obj = value as Record<number, number[]> & {
+          creatureIcons?: Record<number, string>;
+          5?: Array<{ ids: number[]; baseId: number; icon?: string }>;
+        };
+        const positions: (unknown[] | null)[] = [obj[1] ?? null, obj[2] ?? null, obj[3] ?? null, obj[4] ?? null, obj[5] ?? null];
         // An objectives table without any objective is never written.
         if (positions.every((position) => position === null)) continue;
         // Drop trailing nulls only if at least one position is filled
@@ -178,14 +181,23 @@ function renderRecords(
           positions.pop();
         }
         // Position 4 (reputation) is a single {faction, value} pair, not a list of ids.
-        // Creatures matched by talk objectives carry a map icon: {id,nil,Questie.ICON_TYPE_TALK} (or _EVENT).
+        // Creatures matched by an objective's progress carry a map icon: {id,nil,Questie.ICON_TYPE_TALK} (or _EVENT, _INTERACT).
+        // Position 5 holds kill credits: {{ids},baseId,nil,Questie.ICON_TYPE_SLAY}.
+        const iconOf = (type: string | undefined) => (type ? `Questie.ICON_TYPE_${type.toUpperCase()}` : undefined);
         const renderId = (i: number, id: number) => {
-          const type = i === 0 ? obj.creatureIcons?.[id] : undefined;
-          return type ? `{${id},nil,Questie.ICON_TYPE_${type.toUpperCase()}}` : `{${id}}`;
+          const icon = iconOf(i === 0 ? obj.creatureIcons?.[id] : undefined);
+          return icon ? `{${id},nil,${icon}}` : `{${id}}`;
         };
-        const renderedPositions = positions.map((p, i) =>
-          p === null ? "nil" : i === 3 ? `{${p.join(",")}}` : `{${p.map((id) => renderId(i, id)).join(",")}}`,
-        );
+        const renderKillCredit = (credit: { ids: number[]; baseId: number; icon?: string }) => {
+          const icon = iconOf(credit.icon);
+          return `{{${credit.ids.join(",")}},${credit.baseId}${icon ? `,nil,${icon}` : ""}}`;
+        };
+        const renderedPositions = positions.map((p, i) => {
+          if (p === null) return "nil";
+          if (i === 3) return `{${p.join(",")}}`;
+          if (i === 4) return `{${(p as Array<{ ids: number[]; baseId: number; icon?: string }>).map(renderKillCredit).join(",")}}`;
+          return `{${(p as number[]).map((id) => renderId(i, id)).join(",")}}`;
+        });
         rendered = `{${renderedPositions.join(",")}}`;
       } else {
         rendered = luaValue(value);

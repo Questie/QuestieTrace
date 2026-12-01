@@ -5,20 +5,53 @@ import { stripObjectiveProgress, talkObjectiveIcon, type CreatureIcon, type Obje
 
 // Questie questKeys.objectives positional indices
 // {creatureObjective, objectObjective, itemObjective, reputationObjective,
-// killCreditObjective, spellObjective}. Only these three of the six positions
-// are ever populated.
+// killCreditObjective, spellObjective}. The spell position is never populated.
 export const CREATURE_OBJECTIVE_INDEX = 1;
 export const OBJECT_OBJECTIVE_INDEX = 2;
 export const ITEM_OBJECTIVE_INDEX = 3;
 export const REPUTATION_OBJECTIVE_INDEX = 4;
+export const KILL_CREDIT_OBJECTIVE_INDEX = 5;
+
+/** The map icon of an objective: Questie's ICON_TYPE_<icon>. */
+export type ObjectiveIcon = CreatureIcon | "slay";
+
+/** One objective credited by any of several NPCs: Questie's {{ids}, baseId, nil, icon}. */
+export interface KillCredit {
+  ids: number[];
+  /** The NPC most characters progressed the objective with. */
+  baseId: number;
+  icon?: ObjectiveIcon;
+}
+
+/** The NPCs a kill credit was built from, for review (output/killCredit-review.json). */
+export interface KillCreditReview {
+  /** Position of the objective in the quest log. */
+  index: number;
+  text: string;
+  kept: Array<{ id: number; name: string; contributors: number }>;
+  dropped: Array<{ id: number; name: string; contributors: number }>;
+}
 
 /**
- * Positional Questie objectives table: {1: creatures, 2: objects, 3: items, 4: {faction, value}}, plus
- * the map icon of the creatures matched by talk objectives.
+ * Positional Questie objectives table: {1: creatures, 2: objects, 3: items, 4: {faction, value},
+ * 5: kill credits}, plus the map icon of the creatures matched by an objective's progress, and the
+ * NPCs behind each kill credit for review (not exported).
  */
 export type QuestObjectivesValue = Partial<
   Record<typeof CREATURE_OBJECTIVE_INDEX | typeof OBJECT_OBJECTIVE_INDEX | typeof ITEM_OBJECTIVE_INDEX, number[]>
-> & { [REPUTATION_OBJECTIVE_INDEX]?: [faction: number, value: number]; creatureIcons?: Record<number, CreatureIcon> };
+> & {
+  [REPUTATION_OBJECTIVE_INDEX]?: [faction: number, value: number];
+  [KILL_CREDIT_OBJECTIVE_INDEX]?: KillCredit[];
+  creatureIcons?: Record<number, CreatureIcon>;
+  killCreditReview?: KillCreditReview[];
+};
+
+/**
+ * Share of the most common NPC's contributors an NPC needs to be part of a kill credit. A stopgap:
+ * an NPC targeted right after the one that made the objective progress is sometimes taken for it,
+ * and rare NPCs that do credit the objective are left out with them.
+ */
+const KILL_CREDIT_MIN_SHARE = 0.25;
 
 /** Objectives that have the player watch something happen, which get the event icon like "Listen to". */
 const WATCH_OBJECTIVE = /^(watch|observe|witness) /i;
@@ -75,21 +108,32 @@ function plausibleProgressMatch(text: string, npcName: string): boolean {
   return thing !== undefined && npcWords.has(thing);
 }
 
+interface Candidate {
+  name: string;
+  sessions: Set<number | string>;
+  contributors: Set<number | string>;
+}
+
 /** Merge matched objectives across observations into Questie's positional buckets. */
 export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>[]): QuestObjectivesValue {
   // Order by the objective's index in the C_QuestLog.GetQuestObjectives result,
   // since unmatched objectives leave gaps in each observation's match list.
   // Different observations may resolve the same objective slot to different
-  // ids (e.g. several creatures sharing a name), so each slot is reduced to a
-  // single id: the one matched in the most sessions, lowest id on ties.
-  const sessionsBySlot: Record<Exclude<ObjectiveKind, "reputation">, Map<number, Map<number, Set<number | string>>>> = {
+  // ids (e.g. several creatures sharing a name), so a slot matched by name is
+  // reduced to a single id: the one matched in the most sessions, lowest id on
+  // ties. A slot matched by its progress keeps every NPC that made it progress
+  // often enough: with several, it is one objective credited by any of them.
+  const candidatesBySlot: Record<Exclude<ObjectiveKind, "reputation">, Map<number, Map<number, Candidate>>> = {
     monster: new Map(),
     object: new Map(),
     item: new Map(),
   };
+  const progressSlots = new Map<number, string>();
   const reputationSessions = new Map<string, { pair: [number, number]; sessions: Set<number | string> }>();
   const icons = new Map<number, CreatureIcon>();
   for (const observation of observations) {
+    const session = observation.provenance.sessionKey ?? observation.provenance.session;
+    const contributor = observation.provenance.contributorId ?? `session:${session}`;
     for (const match of observation.value) {
       if (match.progress && !plausibleProgressMatch(match.text, match.name)) continue;
       const icon = match.progress ? progressIcon(match.text) : undefined;
@@ -97,28 +141,57 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
       if (match.kind === "reputation") {
         const key = `${match.id}:${match.value}`;
         const entry = reputationSessions.get(key) ?? { pair: [match.id, match.value ?? 0], sessions: new Set() };
-        entry.sessions.add(observation.provenance.sessionKey ?? observation.provenance.session);
+        entry.sessions.add(session);
         reputationSessions.set(key, entry);
         continue;
       }
-      const slots = sessionsBySlot[match.kind];
-      const candidates = slots.get(match.index) ?? new Map<number, Set<number | string>>();
-      const sessions = candidates.get(match.id) ?? new Set<number | string>();
-      sessions.add(observation.provenance.sessionKey ?? observation.provenance.session);
-      candidates.set(match.id, sessions);
+      if (match.progress) progressSlots.set(match.index, stripObjectiveProgress(match.text).trim());
+      const slots = candidatesBySlot[match.kind];
+      const candidates = slots.get(match.index) ?? new Map<number, Candidate>();
+      const candidate = candidates.get(match.id) ?? { name: match.name, sessions: new Set(), contributors: new Set() };
+      candidate.sessions.add(session);
+      candidate.contributors.add(contributor);
+      candidates.set(match.id, candidate);
       slots.set(match.index, candidates);
     }
   }
 
-  const pick = (candidates: Map<number, Set<number | string>>) =>
-    [...candidates].sort((a, b) => b[1].size - a[1].size || a[0] - b[0])[0][0];
+  const pick = (candidates: Map<number, Candidate>) =>
+    [...candidates].sort((a, b) => b[1].sessions.size - a[1].sessions.size || a[0] - b[0])[0][0];
 
-  const ordered = (kind: Exclude<ObjectiveKind, "reputation">) => {
-    const ids = [...sessionsBySlot[kind]].sort((a, b) => a[0] - b[0]).map(([, candidates]) => pick(candidates));
+  const killCredits: KillCredit[] = [];
+  const killCreditReview: KillCreditReview[] = [];
+  const creatureSlots: Array<[number, number]> = [];
+  for (const [index, candidates] of [...candidatesBySlot.monster].sort((a, b) => a[0] - b[0])) {
+    const text = progressSlots.get(index);
+    if (text === undefined) {
+      creatureSlots.push([index, pick(candidates)]);
+      continue;
+    }
+    const ranked = [...candidates].sort((a, b) => b[1].contributors.size - a[1].contributors.size || a[0] - b[0]);
+    const most = ranked[0][1].contributors.size;
+    const kept = ranked.filter(([, candidate]) => candidate.contributors.size >= most * KILL_CREDIT_MIN_SHARE);
+    if (kept.length === 1) {
+      creatureSlots.push([index, kept[0][0]]);
+      continue;
+    }
+    const entry = (id: number, candidate: Candidate) => ({ id, name: candidate.name, contributors: candidate.contributors.size });
+    const icon = KILL_OBJECTIVE.test(text) ? "slay" : progressIcon(text);
+    killCredits.push({ ids: kept.map(([id]) => id).sort((a, b) => a - b), baseId: kept[0][0], ...(icon && { icon }) });
+    killCreditReview.push({
+      index,
+      text,
+      kept: kept.map(([id, candidate]) => entry(id, candidate)),
+      dropped: ranked.slice(kept.length).map(([id, candidate]) => entry(id, candidate)),
+    });
+  }
+
+  const ordered = (kind: "object" | "item") => {
+    const ids = [...candidatesBySlot[kind]].sort((a, b) => a[0] - b[0]).map(([, candidates]) => pick(candidates));
     return [...new Set(ids)];
   };
 
-  const creatures = ordered("monster");
+  const creatures = [...new Set(creatureSlots.map(([, id]) => id))];
   const objects = ordered("object");
   const items = ordered("item");
 
@@ -130,6 +203,10 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
     (a, b) => b.sessions.size - a.sessions.size || a.pair[0] - b.pair[0] || a.pair[1] - b.pair[1],
   )[0];
   if (reputation) value[REPUTATION_OBJECTIVE_INDEX] = reputation.pair;
+  if (killCredits.length > 0) {
+    value[KILL_CREDIT_OBJECTIVE_INDEX] = killCredits;
+    value.killCreditReview = killCreditReview;
+  }
   const creatureIcons = Object.fromEntries(creatures.filter((id) => icons.has(id)).map((id) => [id, icons.get(id)!]));
   if (Object.keys(creatureIcons).length > 0) value.creatureIcons = creatureIcons;
   return value;
