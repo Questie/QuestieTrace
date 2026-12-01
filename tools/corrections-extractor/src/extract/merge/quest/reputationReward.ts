@@ -11,7 +11,8 @@
 // - A faction is kept when it shows up in at least half of the quest's turn-ins with
 //   reputation where it was not capped (at a reputation limit, see the observer), and
 //   one amount, seen in at least MIN_SESSIONS sessions, covers at least
-//   MIN_AMOUNT_SHARE of the sessions not counted as bonuses. Amounts of the same sign
+//   MIN_AMOUNT_SHARE of the sessions not counted as bonuses (each session once), and no other
+//   such amount is seen in MIN_SESSIONS sessions and more than the rest of them. Amounts of the same sign
 //   and up to MAX_BONUS_FACTOR times its size are rested/event bonuses, so a gain or
 //   loss of that size is never counted against it. Lower amounts still count against it.
 // - Some quests reward different factions per player faction, which the static
@@ -75,8 +76,14 @@ function mergeForPlayerFaction(observations: Observation<ReputationTurnInValue>[
       .filter((amount) => amount === mostCommon || isBonus(mostCommon, amount))
       .sort((a, b) => Math.abs(a) - Math.abs(b))[0];
     const counted = [...amounts.entries()].filter(([amount]) => !isBonus(amount, base));
-    const countedSessions = counted.reduce((total, [, sessions]) => total + sessions.size, 0);
+    const countedSessions = new Set(counted.flatMap(([, sessions]) => [...sessions])).size;
     if ((amounts.get(base)?.size ?? 0) < countedSessions * MIN_AMOUNT_SHARE) continue;
+    // Another amount that is no bonus contradicts the base when seen in enough sessions of its own
+    // (sessions can see both, when they turned the quest in more than once).
+    const contradicted = counted.some(
+      ([amount, sessions]) => amount !== base && sessions.size >= MIN_SESSIONS && sessions.size > countedSessions * (1 - MIN_AMOUNT_SHARE),
+    );
+    if (contradicted) continue;
     rewards.push([factionID, base]);
   }
 
