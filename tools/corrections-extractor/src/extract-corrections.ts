@@ -18,7 +18,15 @@ import { join, relative, resolve } from "path";
 import { availableParallelism } from "os";
 import { Worker } from "worker_threads";
 import { addStagedScalarGroup, addStagedSessions, createAccumulator, finalize, MAX_IDS } from "./extract";
-import { addLookupScalarGroup, addStagedLookupSessions, createLookupAccumulator, finalizeLookups, type LookupBundle } from "./extract/lookups";
+import {
+  addLookupScalarGroup,
+  addStagedLookupSessions,
+  createLookupAccumulator,
+  finalizeLookups,
+  mergeItemsMissingFromCsv,
+  type ItemMissingFromCsv,
+  type LookupBundle,
+} from "./extract/lookups";
 import { observeSubmission, type ObservedSubmission, type ObserveRequest } from "./observe-submission";
 import { observerVersion } from "./store/observer-version";
 import { ObservedStore, type StoredSubmission } from "./store/observed-store";
@@ -52,8 +60,8 @@ export interface ExtractMeta {
   partialFiles: { name: string; droppedExports: string[] }[];
   /** Session copies skipped because a newer copy was already folded in. */
   duplicateSessionsSkipped: number;
-  /** Exported items without a name in an ItemSparse CSV (merge/resources): the CSVs may need an update. */
-  itemsMissingFromCsv: number[];
+  /** Exported items and the locales whose ItemSparse CSV (merge/resources) has no name for them: the CSVs may need an update. */
+  itemsMissingFromCsv: ItemMissingFromCsv[];
   generatedAt: string;
 }
 
@@ -271,7 +279,10 @@ async function writeOutputs(store: ObservedStore, outputDir: string, log: (messa
       skippedFiles: entries.flatMap(([name, entry]) => (entry.error === undefined ? [] : [{ name, error: entry.error }])),
       partialFiles: loaded.flatMap(([name, entry]) => (entry.droppedExports.length === 0 ? [] : [{ name, droppedExports: entry.droppedExports }])),
       duplicateSessionsSkipped: duplicateCopies + loaded.reduce((sum, [, entry]) => sum + entry.duplicates, 0),
-      itemsMissingFromCsv: [...new Set([...bundle.itemsMissingFromCsv, ...lookups.itemsMissingFromCsv])].sort((a, b) => a - b),
+      itemsMissingFromCsv: mergeItemsMissingFromCsv(
+        bundle.itemsMissingFromCsv.map((id) => ({ id, locales: ["enUS"] })),
+        lookups.itemsMissingFromCsv,
+      ),
       generatedAt: now.toISOString(),
     };
     writeFileSync(join(outputDir, "meta.json"), JSON.stringify(meta, null, 2));

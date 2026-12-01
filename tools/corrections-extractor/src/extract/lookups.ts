@@ -41,7 +41,24 @@ export interface FinalizedLookups {
   /** Per lookup directory (lookupItems, ...), the module of each locale. */
   lookups: LookupBundle;
   /** Items without a name in the ItemSparse CSV of a locale they are exported for, so their trace name is used. */
-  itemsMissingFromCsv: number[];
+  itemsMissingFromCsv: ItemMissingFromCsv[];
+}
+
+/** An exported item and the locales whose ItemSparse CSV has no name for it. */
+export interface ItemMissingFromCsv {
+  id: number;
+  locales: string[];
+}
+
+/** Items missing from the CSVs of several locales or lists, as one entry per item with its locales sorted. */
+export function mergeItemsMissingFromCsv(...lists: ItemMissingFromCsv[][]): ItemMissingFromCsv[] {
+  const locales = new Map<number, Set<string>>();
+  for (const { id, locales: missing } of lists.flat()) {
+    const set = locales.get(id) ?? new Set<string>();
+    for (const locale of missing) set.add(locale);
+    locales.set(id, set);
+  }
+  return [...locales].sort((a, b) => a[0] - b[0]).map(([id, set]) => ({ id, locales: [...set].sort() }));
 }
 
 export function createLookupAccumulator(): LookupAccumulator {
@@ -137,13 +154,13 @@ export function finalizeLookups(acc: LookupAccumulator): FinalizedLookups {
     if (entries.size > 0) bundle.lookupQuests[locale] = writeLookupLua("questLookup", locale, entries);
   }
 
-  const itemsMissingFromCsv = new Set<number>();
+  const itemsMissingFromCsv: ItemMissingFromCsv[] = [];
   for (const locale of locales("itemName")) {
     // Names from the locale's ItemSparse CSV have no random suffix ("des Bären"); trace names only for items it lacks.
     const entries = new Map<number, string>();
     for (const [id, name] of valuesFor("itemName", locale)) {
       const csvName = itemNameFor(locale, id);
-      if (csvName === undefined) itemsMissingFromCsv.add(id);
+      if (csvName === undefined) itemsMissingFromCsv.push({ id, locales: [locale] });
       entries.set(id, csvName ?? (name as string));
     }
     if (entries.size > 0) bundle.lookupItems[locale] = writeLookupLua("itemLookup", locale, entries);
@@ -154,5 +171,5 @@ export function finalizeLookups(acc: LookupAccumulator): FinalizedLookups {
     if (entries.size > 0) bundle.lookupObjects[locale] = writeLookupLua("objectLookup", locale, entries);
   }
 
-  return { lookups: bundle, itemsMissingFromCsv: [...itemsMissingFromCsv].sort((a, b) => a - b) };
+  return { lookups: bundle, itemsMissingFromCsv: mergeItemsMissingFromCsv(itemsMissingFromCsv) };
 }
