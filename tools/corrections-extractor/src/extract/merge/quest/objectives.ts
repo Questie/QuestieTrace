@@ -170,8 +170,10 @@ interface Candidate {
   name: string;
   /** Only named partly after what the objective did (see progressMatchStrength). */
   weak: boolean;
-  /** Also matched by its name, not only by the objective's progress. */
+  /** Matched by its name. */
   exact: boolean;
+  /** Matched by the objective's progress. */
+  progressed: boolean;
   sessions: Set<number | string>;
   contributors: Set<number | string>;
 }
@@ -252,8 +254,16 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
       if (match.progress) progressSlots.set(match.index, stripObjectiveProgress(match.text).trim());
       const slots = candidatesBySlot[match.kind];
       const candidates = slots.get(match.index) ?? new Map<number, Candidate>();
-      const candidate = candidates.get(match.id) ?? { name: match.name, weak: strength === "weak", exact: false, sessions: new Set(), contributors: new Set() };
-      if (!match.progress) candidate.exact = true;
+      const candidate = candidates.get(match.id) ?? {
+        name: match.name,
+        weak: strength === "weak",
+        exact: false,
+        progressed: false,
+        sessions: new Set(),
+        contributors: new Set(),
+      };
+      if (match.progress) candidate.progressed = true;
+      else candidate.exact = true;
       candidate.sessions.add(session);
       candidate.contributors.add(contributor);
       candidates.set(match.id, candidate);
@@ -273,17 +283,18 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
       continue;
     }
     // Creatures matched by their name are what the objective is about whatever its progress shows;
-    // only those matched by its progress alone must pass progressCandidates.
+    // those its progress made must pass progressCandidates.
     const exact = new Map([...candidates].filter(([, candidate]) => candidate.exact));
-    const progressed = progressCandidates(new Map([...candidates].filter(([, candidate]) => !candidate.exact)), text, completions.get(text));
+    const progressed = progressCandidates(new Map([...candidates].filter(([, candidate]) => candidate.progressed)), text, completions.get(text));
     const icon = progressIcon(text);
-    if (exact.size > 0) {
-      const id = pick(new Map([...exact, ...(progressed?.kept ?? [])]));
-      creatureSlots.push({ id, ...(icon && !exact.has(id) && { icon }) });
+    if (exact.size > 0 && (progressed?.kept.length ?? 0) < 2) {
+      creatureSlots.push({ id: pick(new Map([...exact, ...(progressed?.kept ?? [])])), ...(icon && { icon }) });
       continue;
     }
     if (!progressed) continue;
-    const { kept, dropped } = progressed;
+    const dropped = progressed.dropped.filter(([id]) => !exact.has(id));
+    // Creatures matched by name are part of a kill credit next to those its progress made.
+    const kept = [...progressed.kept, ...[...exact].filter(([id]) => !progressed.kept.some(([keptId]) => keptId === id))];
     if (kept.length === 1) {
       creatureSlots.push({ id: kept[0][0], ...(icon && { icon }) });
       continue;

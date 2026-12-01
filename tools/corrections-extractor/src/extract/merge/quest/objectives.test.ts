@@ -409,6 +409,26 @@ describe("mergeQuestObjectives", () => {
       expect(mergeQuestObjectives(quest)[CREATURE_OBJECTIVE_INDEX]).toEqual([6]);
     });
 
+    it("should still make a kill credit of a slot that progressed with several npcs when one was also matched by name", () => {
+      const text = "Lost One slain: 0/10";
+      const quest = [
+        ...matched({ kind: "monster", name: "Lost One Hunter", text, id: 759, index: 0 }, 3, "name"),
+        ...matched({ kind: "monster", name: "Lost One Hunter", text, id: 759, index: 0, progress: true }, 20, "hunter"),
+        ...matched({ kind: "monster", name: "Lost One Seer", text, id: 761, index: 0, progress: true }, 15, "seer"),
+      ];
+
+      expect(mergeQuestObjectives(quest)[KILL_CREDIT_OBJECTIVE_INDEX]).toEqual([{ ids: [759, 761], baseId: 759, icon: "slay" }]);
+    });
+
+    it("should give the creature a slot exports its progress icon also when it was matched by name", () => {
+      const quest = [
+        ...matched({ kind: "monster", name: "Sully McCleary", text: "Speak with Sully McCleary: 0/1", id: 7, index: 0 }, 3, "name"),
+        ...matched({ kind: "monster", name: "Sully McCleary", text: "Speak with Sully McCleary: 0/1", id: 7, index: 0, progress: true }, 5, "talk"),
+      ];
+
+      expect(mergeQuestObjectives(quest).creatureIcons).toEqual({ 7: "talk" });
+    });
+
     it("should drop a progress match whose exported npc alone explains too few completions", () => {
       // Together they reach a fifth of the 900 completions, but the Highlands Bear is left out of the export.
       const text = "0/1 Find the secluded house in Shen'dar Highlands";
