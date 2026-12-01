@@ -13,6 +13,10 @@ describe("mergeQuestObjectives", () => {
   function obs(value: ObjectiveMatch[], t = 1, session = "s") {
     return { entityId: 33, value, confidence: "low" as const, provenance: { session, t } };
   }
+  /** A progress match needs 5 contributors when how many completed the objective is not known. */
+  function inFiveSessions(match: ObjectiveMatch) {
+    return Array.from({ length: 5 }, (_, i) => obs([match], 1, `s${i}`));
+  }
   function item(id: number, index: number): ObjectiveMatch {
     return { kind: "item", name: `Item ${id}`, text: `Item ${id}: 0/1`, id, index };
   }
@@ -149,7 +153,7 @@ describe("mergeQuestObjectives", () => {
   ])("should give creatures matched by the progress of '%s' (%s) the icon %s", (text, npc, icon) => {
     const match: ObjectiveMatch = { kind: "monster", name: npc, text, id: 7, index: 0, progress: true };
 
-    expect(mergeQuestObjectives([obs([match])]).creatureIcons).toEqual(icon ? { 7: icon } : undefined);
+    expect(mergeQuestObjectives(inFiveSessions(match)).creatureIcons).toEqual(icon ? { 7: icon } : undefined);
   });
 
   it("should give creatures matched by name no icon", () => {
@@ -161,7 +165,7 @@ describe("mergeQuestObjectives", () => {
 
   describe("progress matches", () => {
     const progress = (text: string, npc: string): ObjectiveMatch => ({ kind: "monster", name: npc, text, id: 7, index: 0, progress: true });
-    const kept = (text: string, npc: string) => mergeQuestObjectives([obs([progress(text, npc)])])[CREATURE_OBJECTIVE_INDEX] !== undefined;
+    const kept = (text: string, npc: string) => mergeQuestObjectives(inFiveSessions(progress(text, npc)))[CREATURE_OBJECTIVE_INDEX] !== undefined;
 
     it.each([
       ["0/1 Pinto Horse", "Pinto"],
@@ -250,6 +254,35 @@ describe("mergeQuestObjectives", () => {
           dropped: [{ id: 757, name: "Lost One Fisherman", contributors: 5 }],
         },
       ]);
+    });
+  });
+
+  describe("progress matches that explain too few completions", () => {
+    const progressed = (id: number, name: string, text: string, contributors: number) =>
+      Array.from({ length: contributors }, (_, i) => ({
+        entityId: 92872,
+        value: [{ kind: "monster", name, text, id, index: 0, progress: true }] as ObjectiveMatch[],
+        confidence: "low" as const,
+        provenance: { session: `${id}-${i}`, sessionKey: `${id}-${i}`, contributorId: `${id}-${i}`, t: 1 },
+      }));
+    const text = "0/1 Pouch of Tomb Dust thrown into the sea behind Stromgarde";
+
+    it("should drop a progress match fewer than a fifth of the contributors who completed the objective made", () => {
+      // 92872: three characters had a Stromgarde Cavalryman targeted when they threw the pouch, 234 completed it.
+      const completions = new Map([["Pouch of Tomb Dust thrown into the sea behind Stromgarde", 234]]);
+
+      expect(mergeQuestObjectives(progressed(2738, "Stromgarde Cavalryman", text, 30), completions)[CREATURE_OBJECTIVE_INDEX]).toBeUndefined();
+    });
+
+    it("should keep a progress match a fifth of the completions were made with", () => {
+      const completions = new Map([["Pinto Horse", 100]]);
+
+      expect(mergeQuestObjectives(progressed(1, "Pinto", "0/1 Pinto Horse", 20), completions)[CREATURE_OBJECTIVE_INDEX]).toEqual([1]);
+    });
+
+    it("should drop a progress match of fewer than 5 contributors when the completions are unknown", () => {
+      expect(mergeQuestObjectives(progressed(1, "Pinto", "0/3 Pinto Horse", 4))[CREATURE_OBJECTIVE_INDEX]).toBeUndefined();
+      expect(mergeQuestObjectives(progressed(1, "Pinto", "0/3 Pinto Horse", 5))[CREATURE_OBJECTIVE_INDEX]).toEqual([1]);
     });
   });
 });

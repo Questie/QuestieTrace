@@ -46,6 +46,7 @@ import { writeQuestXpLua } from "./schema/quest-xp-writer";
 import {mergeRequiredLevel} from './merge/quest/requiredLevel';
 import { CharacterPopulation, mergeCharacterRequirements, type CharacterCounts, type CharacterRequirements } from "./merge/quest/characterRequirements";
 import type { CharacterValue } from "./observers/quest/questCharacters";
+import type { ObjectiveMatch } from "./observers/quest/objectives";
 import type { Faction } from "./observers/npc/friendlyToFaction";
 import { MAX_IDS, observeSession, SCALAR_OBSERVERS, type ObservedValue, type ObserverKey, type ScalarObserverKey, type StagedSession } from "./observe";
 
@@ -310,6 +311,28 @@ function mapDefinedFacts<T, R>(facts: Map<number, Fact<T>>, map: (value: T) => R
   return out;
 }
 
+/**
+ * mergeQuestObjectives over a quest's objectives observations, read along with its triggerEnd
+ * observations: those of credited objectives (medium confidence) tell how many contributors
+ * completed each, which progress matches must explain a share of.
+ */
+function mergeObjectivesWithCompletions(observations: Observation<ObjectiveMatch[] | QuestTriggerEndValue>[]): QuestObjectivesValue {
+  const matches: Observation<ObjectiveMatch[]>[] = [];
+  const completedBy = new Map<string, Set<string>>();
+  for (const observation of observations) {
+    const value = observation.value;
+    if (typeof value[0] === "string") {
+      if (observation.confidence !== "medium") continue;
+      const contributors = completedBy.get(value[0]) ?? new Set<string>();
+      contributors.add(observation.provenance.contributorId ?? `session:${observation.provenance.sessionKey ?? observation.provenance.session}`);
+      completedBy.set(value[0], contributors);
+    } else {
+      matches.push(observation as Observation<ObjectiveMatch[]>);
+    }
+  }
+  return mergeQuestObjectives(matches, new Map([...completedBy].map(([text, contributors]) => [text, contributors.size])));
+}
+
 /** Drops objectives facts left without any objective, e.g. when every match of a quest was rejected. */
 function withObjectives(facts: Map<number, Fact<QuestObjectivesValue>>): Map<number, Fact<QuestObjectivesValue>> {
   return new Map([...facts].filter(([, fact]) => matchedObjectiveCount(fact.value) > 0));
@@ -380,7 +403,7 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
   const startedByFacts = onlyDefinedFacts(field("startedBy", mergeStartedBy));
   const characterRequirements = mergeAllCharacterRequirements(scalars.questCharacters, scalars.characterLevels, questLevelFacts);
   const covered = withAllObjectivesCovered(
-    withObjectives(field("objectives", mergeQuestObjectives)),
+    withObjectives(field("objectives", mergeObjectivesWithCompletions, "triggerEnd")),
     onlyDefinedFacts(
       field<QuestTriggerEndValue, ReturnType<typeof mergeQuestTriggerEnds>>("triggerEnd", (observations) =>
         mergeQuestTriggerEnds(observations, zoneOrSortFacts.get(observations[0]?.entityId)?.value),

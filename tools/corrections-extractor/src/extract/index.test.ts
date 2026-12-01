@@ -495,6 +495,19 @@ describe("extractAll (quest/item/object entities)", () => {
     const extract = (sessions: SessionRecord[]) =>
       extractAll(sessions, { sourceFileNames: ["test.lua"], maxIds: { npc: 0, quest: 0, item: 0, object: 0 } }).questFixes;
 
+    it("should export only the completion position when the NPC the objective progressed with explains too few completions", () => {
+      // One of six characters that completed the objective had a Stromgarde Cavalryman targeted.
+      const text = "Pouch of Tomb Dust thrown into the sea behind Stromgarde";
+      const sessions = [
+        ...Array.from({ length: 5 }, () => creditSession(text)),
+        creditSession(text, { guid: "Creature-0-5208-0-7-2738-000123", name: "Stromgarde Cavalryman" }),
+      ];
+      const fixes = extract(sessions);
+
+      expect(fixes).not.toContain("questKeys.objectives");
+      expect(fixes).toContain(`[questKeys.triggerEnd] = {"${text}",{[40]={{56.11,61.64}}}},`);
+    });
+
     it("should export only the completion position when the merge rejects the NPC the objective progressed with", () => {
       // "Tarantula Egg destroyed" while a Greater Tarantula was targeted: the egg is meant, not the spider.
       const fixes = extract([creditSession("Tarantula Egg destroyed", { guid: "Creature-0-5208-0-7-505-000123", name: "Greater Tarantula" })]);
