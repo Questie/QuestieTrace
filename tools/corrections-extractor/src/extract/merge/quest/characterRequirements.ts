@@ -23,7 +23,16 @@ export interface RequirementThresholds {
   expectedMin: number;
   /** Levels around the quest's level whose characters the shares come from. */
   levelBand: number;
+  /**
+   * How races and classes never seen are judged (default "expected"): "expected" as described above;
+   * "allowedRaces" judges classes by the characters of every race allowed instead of the races seen,
+   * so the masks also hold together (no Undead Mages on a Tauren Druid quest); "seen" allows only
+   * what was seen. The latter two are for the backtest.
+   */
+  rule?: RequirementRule;
 }
+
+export type RequirementRule = "expected" | "allowedRaces" | "seen";
 
 // Backtested against Questie's Classic masks (npm run backtest:requirements): with these, the only
 // Classic restrictions contradicted are quests Forever moved to the other faction, starting-area
@@ -141,6 +150,22 @@ function allowedGroups(
   return allowed;
 }
 
+/**
+ * The sightings expected of classes if the quest were open to every allowed race: `total` sightings
+ * shared out as the allowed races' characters play the classes.
+ */
+function expectedByAllowedRaces(total: number, around: CharacterCounts, allowedRaces: Set<number>): (classes: number[]) => number {
+  let characters = 0;
+  const byClass = new Map<number, number>();
+  for (const [key, count] of around) {
+    const [raceId, classId] = parseKey(key);
+    if (!allowedRaces.has(raceId)) continue;
+    characters += count;
+    byClass.set(classId, (byClass.get(classId) ?? 0) + count);
+  }
+  return (classes) => (characters === 0 ? 0 : classes.reduce((sum, classId) => sum + (total * (byClass.get(classId) ?? 0)) / characters, 0));
+}
+
 function maskOf(allowed: Set<number>, universe: Set<number>, maskFor: (id: number) => number): number {
   if ([...universe].every((id) => allowed.has(id))) return 0;
   return [...allowed].reduce((mask, id) => mask + maskFor(id), 0);
@@ -174,10 +199,11 @@ export function mergeCharacterRequirements(
     seenRaces.add(raceOf(key));
     seenClasses.add(classOf(key));
   }
+  const rule = thresholds.rule ?? "expected";
   const expectedRaces = expectedSightings(sightings, around, raceOf, classOf);
-  const expectedClasses = expectedSightings(sightings, around, classOf, raceOf);
-  const races = allowedGroups(seenRaces, raceUniverse, expectedRaces, thresholds.expectedMin, FACTIONS);
-  const classes = allowedGroups(seenClasses, classUniverse, expectedClasses, thresholds.expectedMin);
+  const races = rule === "seen" ? seenRaces : allowedGroups(seenRaces, raceUniverse, expectedRaces, thresholds.expectedMin, FACTIONS);
+  const expectedClasses = rule === "allowedRaces" ? expectedByAllowedRaces(total, around, races) : expectedSightings(sightings, around, classOf, raceOf);
+  const classes = rule === "seen" ? seenClasses : allowedGroups(seenClasses, classUniverse, expectedClasses, thresholds.expectedMin);
   // A race without a QuestieDB bit cannot be named in a mask: other characters of it are ignored,
   // but when one saw the quest, no race mask is decided.
   const knownRaces = [...raceUniverse].every((raceId) => RACE_MASKS[raceId] !== undefined);
