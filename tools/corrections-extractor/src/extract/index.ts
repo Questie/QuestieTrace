@@ -18,6 +18,7 @@ import {
   ITEM_OBJECTIVE_INDEX,
   OBJECT_OBJECTIVE_INDEX,
   REPUTATION_OBJECTIVE_INDEX,
+  KILL_CREDIT_OBJECTIVE_INDEX,
   type QuestObjectivesValue,
 } from "./merge/quest/objectives";
 import type { Observation } from "./observation";
@@ -69,6 +70,8 @@ export interface FactBundle {
   questXp: string;
   /** Dynamic Corrections of the quest values that differ between Alliance and Horde. */
   questDynamicFixes: string;
+  /** JSON: the NPCs behind each exported kill credit, also those its threshold left out, for review. */
+  killCreditReview: string;
   /** Exported items without a name in the enUS ItemSparse CSV, so their trace name is used. */
   itemsMissingFromCsv: number[];
 }
@@ -175,7 +178,8 @@ function matchedObjectiveCount(objectives: QuestObjectivesValue | undefined): nu
     (objectives[CREATURE_OBJECTIVE_INDEX]?.length ?? 0) +
     (objectives[OBJECT_OBJECTIVE_INDEX]?.length ?? 0) +
     (objectives[ITEM_OBJECTIVE_INDEX]?.length ?? 0) +
-    (objectives[REPUTATION_OBJECTIVE_INDEX] ? 1 : 0)
+    (objectives[REPUTATION_OBJECTIVE_INDEX] ? 1 : 0) +
+    (objectives[KILL_CREDIT_OBJECTIVE_INDEX]?.length ?? 0)
   );
 }
 
@@ -490,6 +494,14 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
     objectFixes: writeQuestieCorrectionsLua("ForeverObjectTraces", "objectKeys", withQuestRelations(objectRecords, questRelations.objects, "object"), header),
     questXp: writeQuestXpLua(questXpRows, header),
     questDynamicFixes: writeQuestieDynamicCorrectionsLua("ForeverQuestDynamicTraces", "questKeys", factionSplits, header),
+    killCreditReview: JSON.stringify(
+      [...staticQuestRecords]
+        .flatMap(([questId, record]) =>
+          ((record.objectives as QuestObjectivesValue | undefined)?.killCreditReview ?? []).map((review) => ({ questId, ...review })),
+        ),
+      null,
+      2,
+    ),
     itemsMissingFromCsv: [...exportedItemRecords.keys()].filter((id) => itemNameFor("enUS", id) === undefined).sort((a, b) => a - b),
   };
 }

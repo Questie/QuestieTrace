@@ -1139,3 +1139,50 @@ describe("faction-dependent quest values", () => {
     expect(bundle.questDynamicFixes).not.toContain("[1393] = {");
   });
 });
+
+describe("kill credit objectives", () => {
+  const QUEST = 93429;
+
+  /** A session whose "Lost One slain" objective progressed with NPC `id`. */
+  function progressed(key: string, id: number, name: string): StagedSession {
+    const provenance = { session: key, t: 1 };
+    const match = { kind: "monster", name, text: "0/10 Lost One slain", id, index: 0, progress: true };
+    return {
+      sessionKey: key,
+      contributorId: key,
+      sessionTime: 100,
+      scalars: [["objectiveCount", [{ entityId: QUEST, value: 1, confidence: "high", provenance }]]],
+      observations: [["objectives", [{ entityId: QUEST, value: [match], confidence: "low", provenance }]]],
+    };
+  }
+
+  function run() {
+    const sessions = [
+      ...Array.from({ length: 8 }, (_, i) => progressed(`h${i}`, 759, "Lost One Hunter")),
+      ...Array.from({ length: 6 }, (_, i) => progressed(`m${i}`, 760, "Lost One Muckdweller")),
+      progressed("f0", 757, "Lost One Fisherman"),
+    ];
+    const acc = createAccumulator({ npc: 0, quest: 0, item: 0, object: 0 });
+    addStagedSessions(acc, sessions);
+    return finalize(acc, { sourceFileNames: ["test.lua"] });
+  }
+
+  it("should export an objective that progressed with several NPCs as a kill credit", () => {
+    expect(run().questFixes).toContain("[questKeys.objectives] = {nil,nil,nil,nil,{{{759,760},759,nil,Questie.ICON_TYPE_SLAY}}},");
+  });
+
+  it("should list each kill credit's NPCs, also those left out, for review", () => {
+    expect(JSON.parse(run().killCreditReview)).toEqual([
+      {
+        questId: QUEST,
+        index: 0,
+        text: "Lost One slain",
+        kept: [
+          { id: 759, name: "Lost One Hunter", contributors: 8 },
+          { id: 760, name: "Lost One Muckdweller", contributors: 6 },
+        ],
+        dropped: [{ id: 757, name: "Lost One Fisherman", contributors: 1 }],
+      },
+    ]);
+  });
+});

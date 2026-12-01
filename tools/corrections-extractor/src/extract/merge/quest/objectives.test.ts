@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { ObjectiveMatch } from "../../observers/quest/objectives";
-import { CREATURE_OBJECTIVE_INDEX, ITEM_OBJECTIVE_INDEX, OBJECT_OBJECTIVE_INDEX, REPUTATION_OBJECTIVE_INDEX, mergeQuestObjectives } from "./objectives";
+import {
+  CREATURE_OBJECTIVE_INDEX,
+  ITEM_OBJECTIVE_INDEX,
+  KILL_CREDIT_OBJECTIVE_INDEX,
+  OBJECT_OBJECTIVE_INDEX,
+  REPUTATION_OBJECTIVE_INDEX,
+  mergeQuestObjectives,
+} from "./objectives";
 
 describe("mergeQuestObjectives", () => {
   function obs(value: ObjectiveMatch[], t = 1, session = "s") {
@@ -183,6 +190,66 @@ describe("mergeQuestObjectives", () => {
       ["0/1 Twilight miner convinced", "Twilight Shadowmancer"],
     ])("should drop '%s' matched to %s, which shares too little of its name", (text, npc) => {
       expect(kept(text, npc)).toBe(false);
+    });
+  });
+
+  describe("kill credits", () => {
+    /** `contributors` sessions of different contributors whose objective at `index` progressed with NPC `id`. */
+    const progressed = (id: number, name: string, text: string, contributors: number, index = 0) =>
+      Array.from({ length: contributors }, (_, i) => ({
+        entityId: 93429,
+        value: [{ kind: "monster", name, text, id, index, progress: true }] as ObjectiveMatch[],
+        confidence: "low" as const,
+        provenance: { session: `${id}-${i}`, sessionKey: `${id}-${i}`, contributorId: `${id}-${i}`, t: 1 },
+      }));
+    const lostOnes = (text = "0/10 Lost One slain") => [
+      ...progressed(759, "Lost One Hunter", text, 40),
+      ...progressed(760, "Lost One Muckdweller", text, 39),
+      ...progressed(762, "Lost One Riftseeker", text, 22),
+      ...progressed(761, "Lost One Seer", text, 19),
+      ...progressed(757, "Lost One Fisherman", text, 5),
+    ];
+
+    it("should credit an objective that progressed with several NPCs to each of them, the most common as base", () => {
+      const value = mergeQuestObjectives(lostOnes());
+
+      expect(value[KILL_CREDIT_OBJECTIVE_INDEX]).toEqual([{ ids: [759, 760, 761, 762], baseId: 759, icon: "slay" }]);
+      expect(value[CREATURE_OBJECTIVE_INDEX]).toBeUndefined();
+    });
+
+    it("should leave out NPCs seen by fewer than a quarter of the most common one's contributors", () => {
+      expect(mergeQuestObjectives(lostOnes())[KILL_CREDIT_OBJECTIVE_INDEX]?.[0].ids).not.toContain(757);
+    });
+
+    it("should give a kill credit of another action its progress icon", () => {
+      const kodos = [...progressed(4700, "Tamed Kodo", "0/5 Kodos Tamed", 10), ...progressed(4701, "Tamed Kodo", "0/5 Kodos Tamed", 9)];
+
+      expect(mergeQuestObjectives(kodos)[KILL_CREDIT_OBJECTIVE_INDEX]).toEqual([{ ids: [4700, 4701], baseId: 4700, icon: "interact" }]);
+    });
+
+    it("should keep an objective with a single NPC a creature objective next to a kill credit", () => {
+      const quest = [...lostOnes(), ...progressed(1, "Pinto", "0/1 Pinto Horse", 30, 1)];
+
+      expect(mergeQuestObjectives(quest)).toMatchObject({
+        [CREATURE_OBJECTIVE_INDEX]: [1],
+        [KILL_CREDIT_OBJECTIVE_INDEX]: [{ ids: [759, 760, 761, 762], baseId: 759 }],
+      });
+    });
+
+    it("should report the NPCs of each kill credit, also those left out", () => {
+      expect(mergeQuestObjectives(lostOnes()).killCreditReview).toEqual([
+        {
+          index: 0,
+          text: "Lost One slain",
+          kept: [
+            { id: 759, name: "Lost One Hunter", contributors: 40 },
+            { id: 760, name: "Lost One Muckdweller", contributors: 39 },
+            { id: 762, name: "Lost One Riftseeker", contributors: 22 },
+            { id: 761, name: "Lost One Seer", contributors: 19 },
+          ],
+          dropped: [{ id: 757, name: "Lost One Fisherman", contributors: 5 }],
+        },
+      ]);
     });
   });
 });

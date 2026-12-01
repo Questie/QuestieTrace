@@ -35,6 +35,7 @@ const OUTPUT_FILES = {
   objectFixes: "foreverObjectTraces.lua",
   questXp: "xpDB-traces.lua",
   questDynamicFixes: "foreverQuestDynamicTraces.lua",
+  killCreditReview: "killCredit-review.json",
 } as const;
 
 const LOCALE_PATTERN = /^[a-z]{2}[A-Z]{2}$/;
