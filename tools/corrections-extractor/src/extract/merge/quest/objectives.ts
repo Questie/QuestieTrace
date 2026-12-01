@@ -82,8 +82,15 @@ function progressIcon(text: string): CreatureIcon | undefined {
 }
 
 const STOPWORDS = new Set(["the", "of", "and"]);
-/** Words of an objective text that are the done action: "Kodos Tamed", "Lost One slain", "Pouch thrown into the sea". */
+/**
+ * Words of an objective text that are the done action, when last or followed by a preposition:
+ * "Kodos Tamed", "Pouch thrown into the sea". Elsewhere such a word is an adjective ("the Striped Frostsaber").
+ */
 const PARTICIPLE = /(ed|slain|awoken|found|met|told|fed|taken|given|done|seen|beaten|broken|frozen|stolen|torn|chosen|shown|struck|thrown)$/i;
+
+const PREPOSITIONS = new Set(["to", "on", "onto", "into", "in", "at", "with", "by", "from", "for", "behind", "under", "near", "over", "inside", "upon"]);
+/** Share of the completions of its objective an NPC named only partly after what was done must explain. */
+const PARTLY_NAMED_MIN_EXPLAINED = 0.5;
 
 /** Lower-case words of three or more letters, without stopwords, a possessive "'s" and a plural "s". */
 function words(text: string): string[] {
@@ -96,16 +103,18 @@ function words(text: string): string[] {
 }
 
 /**
- * Whether the NPC a progress match names can be what the objective is about. The observer takes the
- * NPC interacted with that shares most name words with the text, which can be one only standing near
- * the real target ("Tarantula Egg destroyed" while a Greater Tarantula was targeted). So at least half
- * of the NPC's name must be in the text, or its last word, which is the name after a title ("Confront
+ * Whether the NPC a progress match names can be what the objective is about: "strong" when its
+ * name says so, "weak" when it only might, false when not. The observer takes the NPC interacted
+ * with that shares most name words with the text, which can be one only standing near the real
+ * target ("Tarantula Egg destroyed" while a Greater Tarantula was targeted). So at least half of the
+ * NPC's name must be in the text, or its last word, which is the name after a title ("Confront
  * Lorthuna" for High Priestess Lorthuna). In a text naming a thing and what was done to it ("<thing>
  * <done> [to/on/with ...]"), the NPC must be the thing (its last word is in the NPC's name) or be
- * named in full after what was done ("Poultice Delivered to Maruke"): a place or object after it
- * ("delivered to Dun Garok", "Thrown on Slime Altar") does not make an NPC named after it the one.
+ * named in full after what was done ("Poultice Delivered to Maruke"). An NPC whose name only starts
+ * with the words after it is weak: "to Enho" names Enho Runehoof, but "to Dun Garok" names a place
+ * Dun Garok Mountaineers stand at; only how many completions it explains tells them apart.
  */
-function plausibleProgressMatch(text: string, npcName: string): boolean {
+function progressMatchStrength(text: string, npcName: string): "strong" | "weak" | false {
   const name = stripObjectiveProgress(text).trim();
   const textWords = new Set(words(name));
   const npcNameWords = words(npcName);
@@ -114,15 +123,22 @@ function plausibleProgressMatch(text: string, npcName: string): boolean {
   const shared = [...npcWords].filter((word) => textWords.has(word)).length;
   if (shared * 2 < npcWords.size && !textWords.has(npcNameWords[npcNameWords.length - 1])) return false;
   const parts = name.split(/\s+/);
-  const done = parts.findIndex((part, i) => i > 0 && PARTICIPLE.test(part));
-  if (done < 0) return true;
+  const done = parts.findIndex(
+    (part, i) => i > 0 && PARTICIPLE.test(part) && (i === parts.length - 1 || PREPOSITIONS.has(parts[i + 1].toLocaleLowerCase())),
+  );
+  if (done < 0) return "strong";
   const thing = words(parts.slice(0, done).join(" ")).at(-1);
-  if (thing !== undefined && npcWords.has(thing)) return true;
-  return ` ${words(parts.slice(done + 1).join(" ")).join(" ")} `.includes(` ${npcNameWords.join(" ")} `);
+  if (thing !== undefined && npcWords.has(thing)) return "strong";
+  const after = words(parts.slice(done + 1).join(" "));
+  if (` ${after.join(" ")} `.includes(` ${npcNameWords.join(" ")} `)) return "strong";
+  const startsWithAfter = after.length > 0 && after.length < npcNameWords.length && after.every((word, i) => npcNameWords[i] === word);
+  return startsWithAfter ? "weak" : false;
 }
 
 interface Candidate {
   name: string;
+  /** Only named partly after what the objective did (see progressMatchStrength). */
+  weak: boolean;
   sessions: Set<number | string>;
   contributors: Set<number | string>;
 }
@@ -152,7 +168,8 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
     const session = observation.provenance.sessionKey ?? observation.provenance.session;
     const contributor = observation.provenance.contributorId ?? `session:${session}`;
     for (const match of observation.value) {
-      if (match.progress && !plausibleProgressMatch(match.text, match.name)) continue;
+      const strength = match.progress ? progressMatchStrength(match.text, match.name) : "strong";
+      if (!strength) continue;
       const icon = match.progress ? progressIcon(match.text) : undefined;
       if (icon) icons.set(match.id, icon);
       if (match.kind === "reputation") {
@@ -165,7 +182,7 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
       if (match.progress) progressSlots.set(match.index, stripObjectiveProgress(match.text).trim());
       const slots = candidatesBySlot[match.kind];
       const candidates = slots.get(match.index) ?? new Map<number, Candidate>();
-      const candidate = candidates.get(match.id) ?? { name: match.name, sessions: new Set(), contributors: new Set() };
+      const candidate = candidates.get(match.id) ?? { name: match.name, weak: strength === "weak", sessions: new Set(), contributors: new Set() };
       candidate.sessions.add(session);
       candidate.contributors.add(contributor);
       candidates.set(match.id, candidate);
@@ -185,8 +202,12 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
       creatureSlots.push([index, pick(candidates)]);
       continue;
     }
-    const contributors = new Set([...candidates.values()].flatMap((candidate) => [...candidate.contributors])).size;
     const completed = completions.get(text);
+    for (const [id, candidate] of candidates) {
+      if (candidate.weak && (completed === undefined || candidate.contributors.size < completed * PARTLY_NAMED_MIN_EXPLAINED)) candidates.delete(id);
+    }
+    if (candidates.size === 0) continue;
+    const contributors = new Set([...candidates.values()].flatMap((candidate) => [...candidate.contributors])).size;
     if (contributors < (completed === undefined ? PROGRESS_MIN_CONTRIBUTORS : completed * PROGRESS_MIN_EXPLAINED)) continue;
     const ranked = [...candidates].sort((a, b) => b[1].contributors.size - a[1].contributors.size || a[0] - b[0]);
     const most = ranked[0][1].contributors.size;
