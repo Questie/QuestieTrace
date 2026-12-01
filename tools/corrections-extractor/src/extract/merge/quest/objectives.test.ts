@@ -161,6 +161,9 @@ describe("mergeQuestObjectives", () => {
       ["0/1 Gauge Neeru Fireblade's reaction", "Neeru Fireblade"],
       ["0/1 Report to Shari Stilwell in Brill", "Shari Stilwell"],
       ["0/6 Lost One slain", "Lost One Muckdweller"],
+      ["0/1 Confront Lorthuna", "High Priestess Lorthuna"],
+      ["0/1 Report to Sergeant Ulka", "Sergeant Ulka"],
+      ["0/1 Speak with Sully", "Sully McCleary"],
     ])("should keep '%s' matched to %s", (text, npc) => {
       expect(kept(text, npc)).toBe(true);
     });

@@ -50,16 +50,18 @@ function words(text: string): string[] {
  * Whether the NPC a progress match names can be what the objective is about. The observer takes the
  * NPC interacted with that shares most name words with the text, which can be one only standing near
  * the real target ("Tarantula Egg destroyed" while a Greater Tarantula was targeted). So at least half
- * of the NPC's name must be in the text, and in a text naming a thing and what was done to it
+ * of the NPC's name must be in the text, or its last word, which is the name after a title ("Confront
+ * Lorthuna" for High Priestess Lorthuna); and in a text naming a thing and what was done to it
  * ("<thing> <done>"), the thing's last word must be in the NPC's name.
  */
 function plausibleProgressMatch(text: string, npcName: string): boolean {
   const name = stripObjectiveProgress(text).trim();
   const textWords = new Set(words(name));
-  const npcWords = new Set(words(npcName));
+  const npcNameWords = words(npcName);
+  const npcWords = new Set(npcNameWords);
   if (npcWords.size === 0) return false;
   const shared = [...npcWords].filter((word) => textWords.has(word)).length;
-  if (shared * 2 < npcWords.size) return false;
+  if (shared * 2 < npcWords.size && !textWords.has(npcNameWords[npcNameWords.length - 1])) return false;
   const parts = name.split(/\s+/);
   if (parts.length < 2 || !PARTICIPLE.test(parts[parts.length - 1])) return true;
   const thing = words(parts.slice(0, -1).join(" ")).at(-1);
