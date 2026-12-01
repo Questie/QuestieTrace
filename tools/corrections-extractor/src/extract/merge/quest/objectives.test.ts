@@ -378,4 +378,46 @@ describe("mergeQuestObjectives", () => {
       expect(value[KILL_CREDIT_OBJECTIVE_INDEX]).toBeUndefined();
     });
   });
+
+  describe("objective slots", () => {
+    const matched = (match: ObjectiveMatch, contributors: number, prefix: string) =>
+      Array.from({ length: contributors }, (_, i) => ({
+        entityId: 33,
+        value: [match],
+        confidence: "low" as const,
+        provenance: { session: `${prefix}-${i}`, sessionKey: `${prefix}-${i}`, contributorId: `${prefix}-${i}`, t: 1 },
+      }));
+
+    it("should not give a creature the icon of a progress match of another slot that was dropped", () => {
+      const quest = [
+        ...matched({ kind: "monster", name: "Sully McCleary", text: "0/1 Speak with Sully", id: 7, index: 0, progress: true }, 1, "talk"),
+        ...matched({ kind: "monster", name: "Sully McCleary", text: "Sully McCleary slain: 0/1", id: 7, index: 1 }, 3, "kill"),
+      ];
+
+      const value = mergeQuestObjectives(quest);
+
+      expect(value[CREATURE_OBJECTIVE_INDEX]).toEqual([7]);
+      expect(value.creatureIcons).toBeUndefined();
+    });
+
+    it("should keep a creature matched by name in a slot whose progress matches are too few", () => {
+      const quest = [
+        ...matched({ kind: "monster", name: "Kobold Vermin", text: "Kobold Vermin slain: 0/10", id: 6, index: 0 }, 3, "name"),
+        ...matched({ kind: "monster", name: "Kobold Vermin", text: "Kobold Vermin slain: 1/10", id: 6, index: 0, progress: true }, 1, "progress"),
+      ];
+
+      expect(mergeQuestObjectives(quest)[CREATURE_OBJECTIVE_INDEX]).toEqual([6]);
+    });
+
+    it("should drop a progress match whose exported npc alone explains too few completions", () => {
+      // Together they reach a fifth of the 900 completions, but the Highlands Bear is left out of the export.
+      const text = "0/1 Find the secluded house in Shen'dar Highlands";
+      const quest = [
+        ...matched({ kind: "monster", name: "Highlands Ursera", text, id: 1, index: 0, progress: true }, 150, "ursera"),
+        ...matched({ kind: "monster", name: "Highlands Bear", text, id: 2, index: 0, progress: true }, 30, "bear"),
+      ];
+
+      expect(mergeQuestObjectives(quest, new Map([[text.slice(4), 900]]))[CREATURE_OBJECTIVE_INDEX]).toBeUndefined();
+    });
+  });
 });
