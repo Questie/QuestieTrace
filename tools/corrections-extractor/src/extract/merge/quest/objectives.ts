@@ -53,6 +53,15 @@ export type QuestObjectivesValue = Partial<
  */
 const KILL_CREDIT_MIN_SHARE = 0.25;
 
+/**
+ * Share of the contributors who completed an objective that its progress matches must account for.
+ * Below it, the NPC was only by chance the one targeted (92872: 3 of 234 had a Stromgarde Cavalryman
+ * targeted when they threw the pouch), or the objective is an event few happen to have a target for.
+ */
+const PROGRESS_MIN_EXPLAINED = 0.2;
+/** Contributors a progress-matched objective needs when how many completed it is not known. */
+const PROGRESS_MIN_CONTRIBUTORS = 5;
+
 /** Objectives that have the player watch something happen, which get the event icon like "Listen to". */
 const WATCH_OBJECTIVE = /^(watch|observe|witness) /i;
 /** Objectives won by talking someone round, which get the talk icon: "Recruit 5 Ogre Miners" is "Ogre Miners recruited". */
@@ -114,8 +123,12 @@ interface Candidate {
   contributors: Set<number | string>;
 }
 
-/** Merge matched objectives across observations into Questie's positional buckets. */
-export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>[]): QuestObjectivesValue {
+/**
+ * Merge matched objectives across observations into Questie's positional buckets.
+ * @param completions contributors who completed an objective, by its text without progress: known
+ *   for objectives completed by a single credit, from their triggerEnd observations.
+ */
+export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>[], completions: Map<string, number> = new Map()): QuestObjectivesValue {
   // Order by the objective's index in the C_QuestLog.GetQuestObjectives result,
   // since unmatched objectives leave gaps in each observation's match list.
   // Different observations may resolve the same objective slot to different
@@ -168,6 +181,9 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
       creatureSlots.push([index, pick(candidates)]);
       continue;
     }
+    const contributors = new Set([...candidates.values()].flatMap((candidate) => [...candidate.contributors])).size;
+    const completed = completions.get(text);
+    if (contributors < (completed === undefined ? PROGRESS_MIN_CONTRIBUTORS : completed * PROGRESS_MIN_EXPLAINED)) continue;
     const ranked = [...candidates].sort((a, b) => b[1].contributors.size - a[1].contributors.size || a[0] - b[0]);
     const most = ranked[0][1].contributors.size;
     const kept = ranked.filter(([, candidate]) => candidate.contributors.size >= most * KILL_CREDIT_MIN_SHARE);
