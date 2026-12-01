@@ -495,6 +495,14 @@ describe("extractAll (quest/item/object entities)", () => {
     const extract = (sessions: SessionRecord[]) =>
       extractAll(sessions, { sourceFileNames: ["test.lua"], maxIds: { npc: 0, quest: 0, item: 0, object: 0 } }).questFixes;
 
+    it("should export only the completion position when the merge rejects the NPC the objective progressed with", () => {
+      // "Tarantula Egg destroyed" while a Greater Tarantula was targeted: the egg is meant, not the spider.
+      const fixes = extract([creditSession("Tarantula Egg destroyed", { guid: "Creature-0-5208-0-7-505-000123", name: "Greater Tarantula" })]);
+
+      expect(fixes).not.toContain("questKeys.objectives");
+      expect(fixes).toContain('[questKeys.triggerEnd] = {"Tarantula Egg destroyed",{[40]={{56.11,61.64}}}},');
+    });
+
     it("should export the completion position when no session matched the objective to an NPC", () => {
       expect(extract([creditSession("Pouch thrown into the sea")])).toContain(
         '[questKeys.triggerEnd] = {"Pouch thrown into the sea",{[40]={{56.11,61.64}}}},',
