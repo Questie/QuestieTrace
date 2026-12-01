@@ -125,6 +125,20 @@ describe("traceApiPlugin middleware", () => {
     });
   });
 
+  it("should serve the faction-specific quest corrections", async () => {
+    const root = createExtractorOutput({
+      "foreverQuestDynamicTraces.lua": "function ForeverQuestDynamicTraces:LoadDynamic()\nend",
+      "meta.json": JSON.stringify({ sessionCount: 3, submissionCount: 2, skippedFiles: [], partialFiles: [] }),
+    });
+    const handler = setupHandler(root);
+    const response = makeResponse();
+
+    handler({ url: "/api/extract/questDynamic" }, response, vi.fn());
+
+    await vi.waitFor(() => expect(response.end).toHaveBeenCalledOnce());
+    expect(JSON.parse(response.end.mock.calls[0]?.[0]).fixes).toBe("function ForeverQuestDynamicTraces:LoadDynamic()\nend");
+  });
+
   it("should respond 500 with a JSON error when meta.json is malformed", async () => {
     const root = createExtractorOutput({
       "foreverQuestTraces.lua": "function ForeverQuestTraces:Load()\nend",
