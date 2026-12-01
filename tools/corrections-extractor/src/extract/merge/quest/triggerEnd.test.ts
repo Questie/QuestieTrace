@@ -60,14 +60,29 @@ describe("mergeQuestTriggerEnds", () => {
     expect(mergeQuestTriggerEnds([sameTime, earlier])).toEqual(["Light the campfire", { 12: [[30, 40]] }]);
   });
 
-  it("should pick the most frequently observed coordinate pair within the winning zone", () => {
-    expect(
-      mergeQuestTriggerEnds([
-        { ...base, value: ["Light the campfire", { 40: [[56.11, 61.64]] }], provenance: { session: "test", t: 10 } },
-        { ...base, value: ["Light the campfire", { 40: [[56.11, 61.64]] }], provenance: { session: "test", t: 20 } },
-        { ...base, value: ["Light the campfire", { 40: [[57, 62]] }], provenance: { session: "test", t: 30 } },
-      ]),
-    ).toEqual(["Light the campfire", { 40: [[56.11, 61.64]] }]);
+  it("should pick the position most other completions are close to, not the most repeated pair", () => {
+    // Westfall (zone 40) is 35 yards per map unit: 56.5,61.6 is within 30 yards of both other spread
+    // points, which are 35 yards apart; the repeated pair is far away.
+    const at = (x: number, y: number, t: number): Observation<QuestTriggerEndValue> => ({
+      ...base,
+      value: ["Light the campfire", { 40: [[x, y]] }],
+      provenance: { session: "test", t },
+    });
+
+    expect(mergeQuestTriggerEnds([at(56, 61.6, 1), at(56.5, 61.6, 2), at(57, 61.6, 3), at(70, 20, 4), at(70, 20, 5)])).toEqual([
+      "Light the campfire",
+      { 40: [[56.5, 61.6]] },
+    ]);
+  });
+
+  it("should break ties between equally dense positions by the most recent sample", () => {
+    const at = (x: number, y: number, t: number): Observation<QuestTriggerEndValue> => ({
+      ...base,
+      value: ["Light the campfire", { 40: [[x, y]] }],
+      provenance: { session: "test", t },
+    });
+
+    expect(mergeQuestTriggerEnds([at(10, 10, 1), at(80, 80, 2)])).toEqual(["Light the campfire", { 40: [[80, 80]] }]);
   });
 
   it("should return no location when there are no samples", () => {
