@@ -184,6 +184,8 @@ describe("mergeQuestObjectives", () => {
       ["0/1 Ghansurok baited with Nightsaber meat", "Ghansurok"],
       ["0/1 Poultice Delivered to Maruke", "Maruke"],
       ["0/1 Farholde Scouts rescued", "Farholde Scout"],
+      ["0/1 Inspect the Striped Frostsaber", "Riding Striped Frostsaber"],
+      ["0/1 Offer aid to the Frightened Paladin", "Frightened Paladin"],
     ])("should keep '%s' matched to %s", (text, npc) => {
       expect(kept(text, npc)).toBe(true);
     });
@@ -290,6 +292,37 @@ describe("mergeQuestObjectives", () => {
     it("should drop a progress match of fewer than 5 contributors when the completions are unknown", () => {
       expect(mergeQuestObjectives(progressed(1, "Pinto", "0/3 Pinto Horse", 4))[CREATURE_OBJECTIVE_INDEX]).toBeUndefined();
       expect(mergeQuestObjectives(progressed(1, "Pinto", "0/3 Pinto Horse", 5))[CREATURE_OBJECTIVE_INDEX]).toEqual([1]);
+    });
+  });
+
+  describe("npcs named only partly after what an objective did", () => {
+    const progressed = (id: number, name: string, text: string, contributors: number) =>
+      Array.from({ length: contributors }, (_, i) => ({
+        entityId: 96622,
+        value: [{ kind: "monster", name, text, id, index: 0, progress: true }] as ObjectiveMatch[],
+        confidence: "low" as const,
+        provenance: { session: `${id}-${i}`, sessionKey: `${id}-${i}`, contributorId: `${id}-${i}`, t: 1 },
+      }));
+
+    it("should keep one at least half of the completions were made with", () => {
+      // "to Enho" names Enho Runehoof only by his first name; all 119 completions had him targeted.
+      const completions = new Map([["Poultice Delivered to Enho", 119]]);
+
+      expect(mergeQuestObjectives(progressed(265862, "Enho Runehoof", "0/1 Poultice Delivered to Enho", 119), completions)[CREATURE_OBJECTIVE_INDEX]).toEqual([
+        265862,
+      ]);
+    });
+
+    it("should drop one fewer than half of the completions were made with, as it is only named after the place", () => {
+      const completions = new Map([["Fallrook Varietal delivered to Dun Garok", 513]]);
+
+      expect(
+        mergeQuestObjectives(progressed(2344, "Dun Garok Mountaineer", "0/1 Fallrook Varietal delivered to Dun Garok", 114), completions)[CREATURE_OBJECTIVE_INDEX],
+      ).toBeUndefined();
+    });
+
+    it("should drop one when it is not known how many completed the objective", () => {
+      expect(mergeQuestObjectives(progressed(265862, "Enho Runehoof", "0/3 Poultice Delivered to Enho", 119))[CREATURE_OBJECTIVE_INDEX]).toBeUndefined();
     });
   });
 });
