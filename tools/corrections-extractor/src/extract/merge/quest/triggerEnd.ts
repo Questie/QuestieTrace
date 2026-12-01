@@ -2,6 +2,7 @@
 
 import { highestConfidence } from "../../aggregate";
 import type { Observation } from "../../observation";
+import { ZONE_SIZE_YARDS } from "../npc/zone-sizes";
 import type { QuestTriggerEndValue } from "../../observers/quest/triggerEnd";
 
 /** A credited text counts as another objective when seen in at least 1 / MIN_OBJECTIVE_SHARE of the winner's samples. */
@@ -39,8 +40,8 @@ interface ZoneTally {
  *    quest under) wins when any sample observed it; otherwise the zone with
  *    the most observations, tie-broken by the most recent sample and then the
  *    lowest zone id for determinism.
- * 3. Within that zone, coordinate pairs are de-duplicated and the most
- *    frequently observed pair wins; ties break to the most recent sample.
+ * 3. Within that zone, the position with the most completions within
+ *    CLUSTER_RADIUS_YARDS wins; ties break to the most recent sample.
  */
 export function mergeQuestTriggerEnds(
   observations: Observation<QuestTriggerEndValue>[],
@@ -92,19 +93,61 @@ export function mergeQuestTriggerEnds(
   }
   if (!bestZone) return [winningText, {}];
 
-  let bestCoord: { position: [number, number]; count: number; latestT: number } | null = null;
-  for (const coord of bestZone.tally.coords.values()) {
-    if (
-      !bestCoord ||
-      coord.count > bestCoord.count ||
-      (coord.count === bestCoord.count && coord.latestT > bestCoord.latestT)
-    ) {
-      bestCoord = coord;
-    }
-  }
+  const bestCoord = densestPosition([...bestZone.tally.coords.values()], bestZone.id);
   if (!bestCoord) return [winningText, {}];
 
   return [winningText, { [bestZone.id]: [bestCoord.position] }];
+}
+
+/**
+ * Completions closer than this many yards to a position count towards its density. Positions are
+ * recorded where the player stood when the objective completed, which scatters them around the spot.
+ */
+const CLUSTER_RADIUS_YARDS = 30;
+/** Zones without a known size use this many yards per map unit (as for NPC spawns). */
+const FALLBACK_YARDS_PER_UNIT = 40;
+
+interface Coordinate {
+  position: [number, number];
+  count: number;
+  latestT: number;
+}
+
+/**
+ * The position with the most completions within CLUSTER_RADIUS_YARDS, itself included: the centre of
+ * where most players completed the objective. The most repeated exact position is no such centre:
+ * with many completions, nearly every position is unique. Ties break to the most recent sample.
+ */
+function densestPosition(coords: Coordinate[], zoneID: number): Coordinate | null {
+  const size = ZONE_SIZE_YARDS[zoneID];
+  const yardsPerX = size ? size[0] / 100 : FALLBACK_YARDS_PER_UNIT;
+  const yardsPerY = size ? size[1] / 100 : FALLBACK_YARDS_PER_UNIT;
+  const points = coords.map((coord) => ({ coord, x: coord.position[0] * yardsPerX, y: coord.position[1] * yardsPerY }));
+  // A grid of radius-sized cells: a position's neighbours are in its own and the 8 adjacent cells.
+  const cellOf = (value: number) => Math.floor(value / CLUSTER_RADIUS_YARDS);
+  const grid = new Map<string, typeof points>();
+  for (const point of points) {
+    const key = `${cellOf(point.x)}:${cellOf(point.y)}`;
+    const cell = grid.get(key) ?? [];
+    cell.push(point);
+    grid.set(key, cell);
+  }
+
+  let best: { coord: Coordinate; density: number } | null = null;
+  for (const point of points) {
+    let density = 0;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (const other of grid.get(`${cellOf(point.x) + dx}:${cellOf(point.y) + dy}`) ?? []) {
+          if (Math.hypot(other.x - point.x, other.y - point.y) <= CLUSTER_RADIUS_YARDS) density += other.coord.count;
+        }
+      }
+    }
+    if (!best || density > best.density || (density === best.density && point.coord.latestT > best.coord.latestT)) {
+      best = { coord: point.coord, density };
+    }
+  }
+  return best?.coord ?? null;
 }
 
 /** Zone selection: preferred zone wins; then more observations, more recent, lower id. */
