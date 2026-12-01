@@ -4,7 +4,7 @@
 //
 //   npm run backtest:requirements -- <store dir> [classicQuestDB.lua]
 //
-// Reads the Classic quest data with lua5.1. Prints, per threshold combination, how many quests got a
+// Reads the Classic quest data with lua5.1. Prints, per rule and threshold combination, how many quests got a
 // decision and how many of them excluded a race or class Classic allows (wrong exclusions hide a
 // quest from characters who can take it), next to the restrictions they missed. Characters are
 // counted as distinct contributors, as the merge does. Profession quests (Classic requiredSkill) are
@@ -18,9 +18,11 @@ import { fileURLToPath } from "url";
 import { MAX_IDS } from "./extract";
 import {
   CharacterPopulation,
+  DEFAULT_THRESHOLDS,
   mergeCharacterRequirements,
   type CharacterCounts,
   type CharacterRequirements,
+  type RequirementRule,
   type RequirementThresholds,
 } from "./extract/merge/quest/characterRequirements";
 import { scoreRequirements, type RequirementTruth } from "./backtest/requirements";
@@ -93,21 +95,26 @@ const { sightings, population, questLevels } = await readStore();
 const truth = readClassicTruth();
 const classicQuests = [...sightings].filter(([questId]) => questId <= MAX_IDS.quest && truth.has(questId));
 console.log(`${classicQuests.length} Classic quests with sightings (profession quests left out), ${population.levels.size} character levels`);
-console.log("minSightings expectedMin levelBand | decided | races: ok faction wrong missed | classes: ok wrong missed | wrong exclusions");
+console.log("rule minSightings expectedMin levelBand | decided | races: ok faction wrong missed | classes: ok wrong missed | wrong exclusions");
 
-for (const minSightings of GRID.minSightings) {
-  for (const expectedMin of GRID.expectedMin) {
-    for (const levelBand of GRID.levelBand) {
-      const thresholds: RequirementThresholds = { minSightings, expectedMin, levelBand };
-      const results = new Map<number, CharacterRequirements>(
-        classicQuests.map(([questId, counts]) => [questId, mergeCharacterRequirements(counts, population, questLevels.get(questId), thresholds)]),
-      );
-      const score = scoreRequirements(results, truth);
-      const { races, classes } = score;
-      console.log(
-        `${minSightings} ${expectedMin} ${levelBand} | ${score.decided} | ${races.correct} ${races.factionNarrowed} ${races.wrongExclusion} ${races.missed}` +
-          ` | ${classes.correct} ${classes.wrongExclusion} ${classes.missed} | ${score.wrongExclusionIds.slice(0, 8).join(" ")}`,
-      );
+function report(rule: RequirementRule, thresholds: RequirementThresholds): void {
+  const results = new Map<number, CharacterRequirements>(
+    classicQuests.map(([questId, counts]) => [questId, mergeCharacterRequirements(counts, population, questLevels.get(questId), { ...thresholds, rule })]),
+  );
+  const score = scoreRequirements(results, truth);
+  const { races, classes } = score;
+  console.log(
+    `${rule} ${thresholds.minSightings} ${thresholds.expectedMin} ${thresholds.levelBand} | ${score.decided} | ${races.correct} ${races.factionNarrowed} ${races.wrongExclusion} ${races.missed}` +
+      ` | ${classes.correct} ${classes.wrongExclusion} ${classes.missed} | ${score.wrongExclusionIds.slice(0, 8).join(" ")}`,
+  );
+}
+
+for (const rule of ["expected", "allowedRaces"] as const) {
+  for (const minSightings of GRID.minSightings) {
+    for (const expectedMin of GRID.expectedMin) {
+      for (const levelBand of GRID.levelBand) report(rule, { minSightings, expectedMin, levelBand });
     }
   }
 }
+// Only minSightings matters for what was seen.
+for (const minSightings of [...GRID.minSightings, 200, 500]) report("seen", { ...DEFAULT_THRESHOLDS, minSightings });
