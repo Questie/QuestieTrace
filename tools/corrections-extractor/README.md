@@ -8,6 +8,7 @@ The output is a set of CORRECTIONS modules (only fields we actually observed), m
 
 - Node.js 24
 - npm
+- For `npm run backtest:requirements` only: a Lua 5.1 executable named `lua5.1` on the `PATH` (macOS: `brew install lua@5.1`; Debian/Ubuntu: `apt install lua5.1`)
 
 ## Installation
 
@@ -66,7 +67,7 @@ The results are written to `output/`:
 | `foreverQuestDynamicTraces.lua` | Quest values that differ between Alliance and Horde (starters, finishers, reputation rewards, e.g. the Craftsman's Writs), as Dynamic Corrections: `:LoadDynamic()` returns the corrections of the player's faction. Only for quests above the Classic maximum. These fields are left out of `foreverQuestTraces.lua` for such quests; QuestieDB needs a manifest entry for the module |
 | `foreverItemTraces.lua` | Item corrections. Names come from the enUS `ItemSparse` DB2 export (see below), the trace's only for items it lacks |
 | `foreverObjectTraces.lua` | Object corrections |
-| `killCredit-review.json` | Per exported kill credit objective (an objective that progressed with several NPCs, Questie's `killCreditObjective`), the NPCs it names and those left out because fewer than a quarter as many contributors progressed it with them as with the most common one, with their contributor counts. For review: the threshold is a stopgap, as an NPC targeted right after the one that made the objective progress is sometimes taken for it |
+| `killCredit-review.json` | Per exported kill credit objective (an objective that progressed with several NPCs, Questie's `killCreditObjective`), the NPCs it names and those left out, with their contributor counts. An NPC is left out when its name shares fewer words with the objective than another NPC's (Rog'mar Scouts among the Farholde Scouts to rescue), or when fewer than a quarter as many contributors progressed the objective with it as with the most common one. The word filter runs first, so a left-out NPC can have more contributors than a kept one. For review: the quarter threshold is a stopgap, as an NPC targeted right after the one that made the objective progress is sometimes taken for it |
 | `xpDB-traces.lua` | Quest XP rows (`QuestXP.db[questId] = {level, xp}`) for every quest seen in Forever, Classic ones included (unlike the other exports, not limited to IDs above the Classic maximum), from `GetRewardXP`. Only samples where the quest is at most five levels below the player are used, as the client scales the reward down beyond that. The shown XP is rounded, so it is matched with the Forever `QuestXP` DBC table (`src/extract/merge/resources/QuestXP.*.csv`) and the table's raw value is written; samples that match no value of the quest level are dropped. Place it in QuestieDB `support/Forever/QuestXP/` |
 | `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` | Translations, see below |
 | `meta.json` | `sessionCount`, `submissionCount`, `exportCount`, `skippedFiles`, `partialFiles` (submissions of which only some exports could be decoded), `duplicateSessionsSkipped`, `itemsMissingFromCsv` (exported items without a name in an `ItemSparse` CSV, see below) and `generatedAt` of the run |
