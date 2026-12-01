@@ -211,6 +211,13 @@ describe("writeQuestieCorrectionsLua", () => {
     expect(lua).toContain("[questKeys.objectives] = {{{504},{95}},{{589}}},");
   });
 
+  it("should not render objectives without any objective", () => {
+    const lua = writeQuestieCorrectionsLua("ForeverQuestTraces", "questKeys", new Map([[92646, { objectives: {}, questLevel: 12 }]]), header);
+
+    expect(lua).not.toContain("questKeys.objectives");
+    expect(lua).toContain("[questKeys.questLevel] = 12,");
+  });
+
   it("should render the icon of creature objectives that have one", () => {
     const records = new Map([[91697, { objectives: { 1: [256627, 299], creatureIcons: { 256627: "talk" } } }]]);
 

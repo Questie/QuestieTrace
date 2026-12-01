@@ -306,6 +306,11 @@ function mapDefinedFacts<T, R>(facts: Map<number, Fact<T>>, map: (value: T) => R
   return out;
 }
 
+/** Drops objectives facts left without any objective, e.g. when every match of a quest was rejected. */
+function withObjectives(facts: Map<number, Fact<QuestObjectivesValue>>): Map<number, Fact<QuestObjectivesValue>> {
+  return new Map([...facts].filter(([, fact]) => matchedObjectiveCount(fact.value) > 0));
+}
+
 /** Drops facts whose merge decided not to export a value. */
 function onlyDefinedFacts<T>(facts: Map<number, Fact<T | undefined>>): Map<number, Fact<T>> {
   const out = new Map<number, Fact<T>>();
@@ -371,7 +376,7 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
   const startedByFacts = onlyDefinedFacts(field("startedBy", mergeStartedBy));
   const characterRequirements = mergeAllCharacterRequirements(scalars.questCharacters, scalars.characterLevels, questLevelFacts);
   const covered = withAllObjectivesCovered(
-    field("objectives", mergeQuestObjectives),
+    withObjectives(field("objectives", mergeQuestObjectives)),
     onlyDefinedFacts(
       field<QuestTriggerEndValue, ReturnType<typeof mergeQuestTriggerEnds>>("triggerEnd", (observations) =>
         mergeQuestTriggerEnds(observations, zoneOrSortFacts.get(observations[0]?.entityId)?.value),

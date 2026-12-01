@@ -171,6 +171,8 @@ function renderRecords(
       if (fieldName === "objectives" && typeof value === "object" && value !== null && !Array.isArray(value)) {
         const obj = value as Record<number, number[]> & { creatureIcons?: Record<number, string> };
         const positions: (number[] | null)[] = [obj[1] ?? null, obj[2] ?? null, obj[3] ?? null, obj[4] ?? null];
+        // An objectives table without any objective is never written.
+        if (positions.every((position) => position === null)) continue;
         // Drop trailing nulls only if at least one position is filled
         while (positions.length > 1 && positions[positions.length - 1] === null) {
           positions.pop();
