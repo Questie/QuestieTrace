@@ -37,9 +37,7 @@ export interface KillCreditReview {
  * 5: kill credits}, plus the map icon of the creatures matched by an objective's progress, and the
  * NPCs behind each kill credit for review (not exported).
  */
-export type QuestObjectivesValue = Partial<
-  Record<typeof CREATURE_OBJECTIVE_INDEX | typeof OBJECT_OBJECTIVE_INDEX | typeof ITEM_OBJECTIVE_INDEX, number[]>
-> & {
+export type QuestObjectivesValue = Partial<Record<typeof CREATURE_OBJECTIVE_INDEX | typeof OBJECT_OBJECTIVE_INDEX | typeof ITEM_OBJECTIVE_INDEX, number[]>> & {
   [REPUTATION_OBJECTIVE_INDEX]?: [faction: number, value: number];
   [KILL_CREDIT_OBJECTIVE_INDEX]?: KillCredit[];
   creatureIcons?: Record<number, CreatureIcon>;
@@ -88,6 +86,8 @@ const STOPWORDS = new Set(["the", "of", "and"]);
  */
 const PARTICIPLE = /(ed|slain|awoken|found|met|told|fed|taken|given|done|seen|beaten|broken|frozen|stolen|torn|chosen|shown|struck|thrown)$/i;
 
+/** A word after an article is a noun, not the done action: "Bring the Seed to Tharnariun". */
+const ARTICLES = new Set(["the", "a", "an"]);
 const PREPOSITIONS = new Set(["to", "on", "onto", "into", "in", "at", "with", "by", "from", "for", "behind", "under", "near", "over", "inside", "upon"]);
 /** Share of the completions of its objective an NPC named only partly after what was done must explain. */
 const PARTLY_NAMED_MIN_EXPLAINED = 0.5;
@@ -124,7 +124,11 @@ function progressMatchStrength(text: string, npcName: string): "strong" | "weak"
   if (shared * 2 < npcWords.size && !textWords.has(npcNameWords[npcNameWords.length - 1])) return false;
   const parts = name.split(/\s+/);
   const done = parts.findIndex(
-    (part, i) => i > 0 && PARTICIPLE.test(part) && (i === parts.length - 1 || PREPOSITIONS.has(parts[i + 1].toLocaleLowerCase())),
+    (part, i) =>
+      i > 0 &&
+      !ARTICLES.has(parts[i - 1].toLocaleLowerCase()) &&
+      PARTICIPLE.test(part) &&
+      (i === parts.length - 1 || PREPOSITIONS.has(parts[i + 1].toLocaleLowerCase())),
   );
   if (done < 0) return "strong";
   const thing = words(parts.slice(0, done).join(" ")).at(-1);
@@ -190,8 +194,7 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
     }
   }
 
-  const pick = (candidates: Map<number, Candidate>) =>
-    [...candidates].sort((a, b) => b[1].sessions.size - a[1].sessions.size || a[0] - b[0])[0][0];
+  const pick = (candidates: Map<number, Candidate>) => [...candidates].sort((a, b) => b[1].sessions.size - a[1].sessions.size || a[0] - b[0])[0][0];
 
   const killCredits: KillCredit[] = [];
   const killCreditReview: KillCreditReview[] = [];
@@ -240,9 +243,7 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
   if (creatures.length > 0) value[CREATURE_OBJECTIVE_INDEX] = creatures;
   if (objects.length > 0) value[OBJECT_OBJECTIVE_INDEX] = objects;
   if (items.length > 0) value[ITEM_OBJECTIVE_INDEX] = items;
-  const reputation = [...reputationSessions.values()].sort(
-    (a, b) => b.sessions.size - a.sessions.size || a.pair[0] - b.pair[0] || a.pair[1] - b.pair[1],
-  )[0];
+  const reputation = [...reputationSessions.values()].sort((a, b) => b.sessions.size - a.sessions.size || a.pair[0] - b.pair[0] || a.pair[1] - b.pair[1])[0];
   if (reputation) value[REPUTATION_OBJECTIVE_INDEX] = reputation.pair;
   if (killCredits.length > 0) {
     value[KILL_CREDIT_OBJECTIVE_INDEX] = killCredits;

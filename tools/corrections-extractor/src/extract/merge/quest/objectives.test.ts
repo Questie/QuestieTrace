@@ -186,6 +186,8 @@ describe("mergeQuestObjectives", () => {
       ["0/1 Farholde Scouts rescued", "Farholde Scout"],
       ["0/1 Inspect the Striped Frostsaber", "Riding Striped Frostsaber"],
       ["0/1 Offer aid to the Frightened Paladin", "Frightened Paladin"],
+      ["0/1 Bring the Seed to Tharnariun", "Tharnariun Treetender"],
+      ["0/1 Take the Helmet to Gorn", "Gorn Steelhelm"],
     ])("should keep '%s' matched to %s", (text, npc) => {
       expect(kept(text, npc)).toBe(true);
     });
