@@ -274,6 +274,18 @@ describe("writeQuestieCorrectionsLua", () => {
 });
 
 describe("writeQuestieDynamicCorrectionsLua", () => {
+  it("should name each quest in a comment, as manual corrections do", () => {
+    const lua = writeQuestieDynamicCorrectionsLua(
+      "ForeverQuestDynamicTraces",
+      "questKeys",
+      { alliance: new Map([[94212, { reputationReward: [[2566, 75]] }]]), horde: new Map([[94212, { reputationReward: [[2587, 75]] }]]) },
+      header,
+      new Map([[94212, "Craftsman's Writ - Copper Bars\nnot a line"]]),
+    );
+
+    expect(lua.match(/\[94212\] = \{ -- Craftsman's Writ - Copper Bars not a line\n/g)).toHaveLength(2);
+  });
+
   it("should emit a LoadDynamic() function returning the corrections of the player's faction, with full field values", () => {
     const lua = writeQuestieDynamicCorrectionsLua(
       "ForeverQuestDynamicTraces",

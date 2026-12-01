@@ -1123,6 +1123,19 @@ describe("faction-dependent quest values", () => {
     expect(bundle.questFixes).not.toContain(`[${WRIT}] = {`);
   });
 
+  it("should name the quests of the Dynamic Corrections in a comment", () => {
+    const provenance = { session: "named", t: 1 };
+    const named: StagedSession = {
+      sessionKey: "named",
+      sessionTime: 100,
+      scalars: [["questName", [{ entityId: WRIT, value: "Craftsman's Writ", confidence: "high", provenance }]]],
+      observations: [],
+    };
+    const bundle = run([...sessions("A", 256390, 2566), ...sessions("H", 256386, 2587), named]);
+
+    expect(bundle.questDynamicFixes).toContain(`[${WRIT}] = { -- Craftsman's Writ\n`);
+  });
+
   it("should keep both finishers' quest relations on the NPCs", () => {
     const { npcFixes } = run([...sessions("A", 256390, 2566), ...sessions("H", 256386, 2587)]);
 

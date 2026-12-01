@@ -539,7 +539,13 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
     itemFixes: writeQuestieCorrectionsLua("ForeverItemTraces", "itemKeys", exportedItemRecords, header),
     objectFixes: writeQuestieCorrectionsLua("ForeverObjectTraces", "objectKeys", withQuestRelations(objectRecords, questRelations.objects, "object"), header),
     questXp: writeQuestXpLua(questXpRows, header),
-    questDynamicFixes: writeQuestieDynamicCorrectionsLua("ForeverQuestDynamicTraces", "questKeys", factionSplits, header),
+    questDynamicFixes: writeQuestieDynamicCorrectionsLua(
+      "ForeverQuestDynamicTraces",
+      "questKeys",
+      factionSplits,
+      header,
+      new Map([...factionSplits.alliance.keys()].flatMap((id) => (typeof questRecords.get(id)?.name === "string" ? [[id, questRecords.get(id)!.name as string]] : []))),
+    ),
     killCreditReview: JSON.stringify(
       [...staticQuestRecords]
         .flatMap(([questId, record]) =>

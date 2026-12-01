@@ -152,6 +152,7 @@ function renderRecords(
   keysLocalName: string,
   fieldNameFor: (fieldName: string) => string,
   indent = "        ",
+  names: Map<number, string> = new Map(),
 ): string[] {
   const lines: string[] = [];
   const sortedIds = [...records.keys()].sort((a, b) => a - b);
@@ -160,7 +161,8 @@ function renderRecords(
     const fieldNames = record ? Object.keys(record) : [];
     if (fieldNames.length === 0) continue;
 
-    lines.push(`${indent}[${id}] = {`);
+    const name = names.get(id)?.replace(/\s+/g, " ").trim();
+    lines.push(`${indent}[${id}] = {${name ? ` -- ${name}` : ""}`);
     for (const fieldName of fieldNames) {
       if (isFieldExcluded(fieldName)) continue;
       const value = record![fieldName];
@@ -266,6 +268,8 @@ export function writeQuestieDynamicCorrectionsLua(
   keysLocalName: string,
   records: { alliance: Map<number, Record<string, unknown>>; horde: Map<number, Record<string, unknown>> },
   header: CorrectionsWriterHeader,
+  /** Quest names, written as a comment after each quest's id like in manual corrections. */
+  names: Map<number, string> = new Map(),
 ): string {
   const plainFieldName = (fieldName: string) => fieldName;
   return [
@@ -281,11 +285,11 @@ export function writeQuestieDynamicCorrectionsLua(
     `    local ${keysLocalName} = QuestieDB.${keysLocalName}`,
     "",
     "    local questFixesHorde = {",
-    ...renderRecords(records.horde, keysLocalName, plainFieldName),
+    ...renderRecords(records.horde, keysLocalName, plainFieldName, undefined, names),
     "    }",
     "",
     "    local questFixesAlliance = {",
-    ...renderRecords(records.alliance, keysLocalName, plainFieldName),
+    ...renderRecords(records.alliance, keysLocalName, plainFieldName, undefined, names),
     "    }",
     "",
     '    if UnitFactionGroup("Player") == "Horde" then',
