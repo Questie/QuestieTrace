@@ -314,7 +314,8 @@ function mapDefinedFacts<T, R>(facts: Map<number, Fact<T>>, map: (value: T) => R
 /**
  * mergeQuestObjectives over a quest's objectives observations, read along with its triggerEnd
  * observations: those of credited objectives (medium confidence) tell how many contributors
- * completed each, which progress matches must explain a share of.
+ * completed each, which progress matches must explain a share of. A lower bound: completions not
+ * seen unfinished first, or without a position, have no such observation.
  */
 function mergeObjectivesWithCompletions(observations: Observation<ObjectiveMatch[] | QuestTriggerEndValue>[]): QuestObjectivesValue {
   const matches: Observation<ObjectiveMatch[]>[] = [];
