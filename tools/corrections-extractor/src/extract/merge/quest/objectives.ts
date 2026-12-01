@@ -82,8 +82,8 @@ function progressIcon(text: string): CreatureIcon | undefined {
 }
 
 const STOPWORDS = new Set(["the", "of", "and"]);
-/** Last words of an objective text that are the done action: "Kodos Tamed", "Lost One slain". */
-const PARTICIPLE = /(ed|slain|awoken|found|met|told|fed|taken|given|done|seen|beaten|broken|frozen|stolen|torn|chosen|shown|struck)$/i;
+/** Words of an objective text that are the done action: "Kodos Tamed", "Lost One slain", "Pouch thrown into the sea". */
+const PARTICIPLE = /(ed|slain|awoken|found|met|told|fed|taken|given|done|seen|beaten|broken|frozen|stolen|torn|chosen|shown|struck|thrown)$/i;
 
 /** Lower-case words of three or more letters, without stopwords, a possessive "'s" and a plural "s". */
 function words(text: string): string[] {
@@ -100,8 +100,10 @@ function words(text: string): string[] {
  * NPC interacted with that shares most name words with the text, which can be one only standing near
  * the real target ("Tarantula Egg destroyed" while a Greater Tarantula was targeted). So at least half
  * of the NPC's name must be in the text, or its last word, which is the name after a title ("Confront
- * Lorthuna" for High Priestess Lorthuna); and in a text naming a thing and what was done to it
- * ("<thing> <done>"), the thing's last word must be in the NPC's name.
+ * Lorthuna" for High Priestess Lorthuna). In a text naming a thing and what was done to it ("<thing>
+ * <done> [to/on/with ...]"), the NPC must be the thing (its last word is in the NPC's name) or be
+ * named in full after what was done ("Poultice Delivered to Maruke"): a place or object after it
+ * ("delivered to Dun Garok", "Thrown on Slime Altar") does not make an NPC named after it the one.
  */
 function plausibleProgressMatch(text: string, npcName: string): boolean {
   const name = stripObjectiveProgress(text).trim();
@@ -112,9 +114,11 @@ function plausibleProgressMatch(text: string, npcName: string): boolean {
   const shared = [...npcWords].filter((word) => textWords.has(word)).length;
   if (shared * 2 < npcWords.size && !textWords.has(npcNameWords[npcNameWords.length - 1])) return false;
   const parts = name.split(/\s+/);
-  if (parts.length < 2 || !PARTICIPLE.test(parts[parts.length - 1])) return true;
-  const thing = words(parts.slice(0, -1).join(" ")).at(-1);
-  return thing !== undefined && npcWords.has(thing);
+  const done = parts.findIndex((part, i) => i > 0 && PARTICIPLE.test(part));
+  if (done < 0) return true;
+  const thing = words(parts.slice(0, done).join(" ")).at(-1);
+  if (thing !== undefined && npcWords.has(thing)) return true;
+  return ` ${words(parts.slice(done + 1).join(" ")).join(" ")} `.includes(` ${npcNameWords.join(" ")} `);
 }
 
 interface Candidate {
