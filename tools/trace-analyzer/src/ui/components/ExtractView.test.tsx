@@ -13,6 +13,7 @@ interface MockResult {
 const RESULTS: Record<string, MockResult> = {
   npc: { fixes: "function ForeverNpcTraces:Load()\nend", sessionCount: 3, submissionCount: 2, skippedFiles: [], partialFiles: [] },
   quest: { fixes: "function ForeverQuestTraces:Load()\nend", sessionCount: 3, submissionCount: 2, skippedFiles: [], partialFiles: [] },
+  questDynamic: { fixes: "function ForeverQuestDynamicTraces:LoadDynamic()\nend", sessionCount: 3, submissionCount: 2, skippedFiles: [], partialFiles: [] },
   item: { fixes: "function ForeverItemTraces:Load()\nend", sessionCount: 3, submissionCount: 2, skippedFiles: [], partialFiles: [] },
   object: { fixes: "function ForeverObjectTraces:Load()\nend", sessionCount: 3, submissionCount: 2, skippedFiles: [], partialFiles: [] },
 };
@@ -46,6 +47,7 @@ describe("ExtractView", () => {
 
     expect(screen.getByText("NPC")).toBeInTheDocument();
     expect(screen.getByText("Quest")).toBeInTheDocument();
+    expect(screen.getByText("Quest (faction)")).toBeInTheDocument();
     expect(screen.getByText("Item")).toBeInTheDocument();
     expect(screen.getByText("Object")).toBeInTheDocument();
   });
@@ -78,7 +80,7 @@ describe("ExtractView", () => {
     expect(screen.getByText("Loading all...")).toBeDisabled();
   });
 
-  it("should render tabs for all four entities after 'Load all'", async () => {
+  it("should render tabs for all five corrections modules after 'Load all'", async () => {
     mockSuccessFetch();
 
     render(<ExtractView />);
@@ -200,6 +202,28 @@ describe("ExtractView", () => {
       | undefined;
     expect(anchor?.download).toBe("foreverQuestTraces.lua");
     expect(clickSpy).toHaveBeenCalled();
+  });
+
+  it("should download the faction-specific quest corrections from their own tab", async () => {
+    mockSuccessFetch();
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
+    render(<ExtractView />);
+    fireEvent.click(screen.getByText("Load all"));
+    await waitFor(() => expect(screen.getByText("Quest (faction)")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText("Quest (faction)"));
+    await waitFor(() => expect(screen.getByText(/ForeverQuestDynamicTraces:LoadDynamic/)).toBeInTheDocument());
+
+    vi.stubGlobal("URL", { createObjectURL: vi.fn(() => "blob:mock"), revokeObjectURL: vi.fn() });
+    const createElementSpy = vi.spyOn(document, "createElement");
+
+    fireEvent.click(screen.getByText("Download"));
+
+    const anchor = createElementSpy.mock.results.find((r) => r.value instanceof HTMLAnchorElement)?.value as
+      | HTMLAnchorElement
+      | undefined;
+    expect(anchor?.download).toBe("foreverQuestDynamicTraces.lua");
   });
 
   it("should disable copy/download buttons when tab has no data", async () => {
