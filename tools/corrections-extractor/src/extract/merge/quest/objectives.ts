@@ -170,8 +170,50 @@ interface Candidate {
   name: string;
   /** Only named partly after what the objective did (see progressMatchStrength). */
   weak: boolean;
+  /** Also matched by its name, not only by the objective's progress. */
+  exact: boolean;
   sessions: Set<number | string>;
   contributors: Set<number | string>;
+}
+
+/**
+ * The creatures an objective progressed with that are what it is about, most contributors first
+ * (several make a kill credit), and those left out: weak ones explaining too few completions,
+ * ones sharing fewer of its words than others, and ones below a quarter of the most common one's
+ * contributors. Undefined when those left explain too few completions.
+ * @param completed contributors who completed the objective, when known
+ */
+function progressCandidates(
+  candidates: Map<number, Candidate>,
+  text: string,
+  completed: number | undefined,
+): { kept: Array<[number, Candidate]>; dropped: Array<[number, Candidate]> } | undefined {
+  candidates = new Map(candidates);
+  for (const [id, candidate] of candidates) {
+    if (candidate.weak && (completed === undefined || candidate.contributors.size < completed * PARTLY_NAMED_MIN_EXPLAINED)) candidates.delete(id);
+  }
+  if (candidates.size === 0) return undefined;
+  // NPCs standing among the ones the objective is about share fewer of its words (94888: Rog'mar
+  // Scouts among the Farholde Scouts to rescue).
+  const mostShared = Math.max(...[...candidates.values()].map((candidate) => sharedWords(text, candidate.name)));
+  const lessShared = [...candidates].filter(([, candidate]) => sharedWords(text, candidate.name) < mostShared);
+  for (const [id] of lessShared) candidates.delete(id);
+  // An NPC the objective names is trusted however few completions it explains; one it does not
+  // must explain enough of them on its own.
+  if (completed !== undefined && [...candidates.values()].some((candidate) => namesNpc(text, candidate.name))) {
+    for (const [id, candidate] of candidates) {
+      if (!namesNpc(text, candidate.name) && candidate.contributors.size < completed * PROGRESS_MIN_EXPLAINED) candidates.delete(id);
+    }
+  }
+  const ranked = [...candidates].sort((a, b) => b[1].contributors.size - a[1].contributors.size || a[0] - b[0]);
+  const most = ranked[0][1].contributors.size;
+  const kept = ranked.filter(([, candidate]) => candidate.contributors.size >= most * KILL_CREDIT_MIN_SHARE);
+  // What is exported must explain the completions, not what was left out.
+  const contributors = new Set(kept.flatMap(([, candidate]) => [...candidate.contributors])).size;
+  const named = kept.some(([, candidate]) => namesNpc(text, candidate.name));
+  if (completed === undefined ? contributors < PROGRESS_MIN_CONTRIBUTORS : !named && contributors < completed * PROGRESS_MIN_EXPLAINED) return undefined;
+  const dropped = [...ranked.slice(kept.length), ...lessShared].sort((a, b) => b[1].contributors.size - a[1].contributors.size || a[0] - b[0]);
+  return { kept, dropped };
 }
 
 /**
@@ -194,15 +236,12 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
   };
   const progressSlots = new Map<number, string>();
   const reputationSessions = new Map<string, { pair: [number, number]; sessions: Set<number | string> }>();
-  const icons = new Map<number, CreatureIcon>();
   for (const observation of observations) {
     const session = observation.provenance.sessionKey ?? observation.provenance.session;
     const contributor = observation.provenance.contributorId ?? `session:${session}`;
     for (const match of observation.value) {
       const strength = match.progress ? progressMatchStrength(match.text, match.name) : "strong";
       if (!strength) continue;
-      const icon = match.progress ? progressIcon(match.text) : undefined;
-      if (icon) icons.set(match.id, icon);
       if (match.kind === "reputation") {
         const key = `${match.id}:${match.value}`;
         const entry = reputationSessions.get(key) ?? { pair: [match.id, match.value ?? 0], sessions: new Set() };
@@ -213,7 +252,8 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
       if (match.progress) progressSlots.set(match.index, stripObjectiveProgress(match.text).trim());
       const slots = candidatesBySlot[match.kind];
       const candidates = slots.get(match.index) ?? new Map<number, Candidate>();
-      const candidate = candidates.get(match.id) ?? { name: match.name, weak: strength === "weak", sessions: new Set(), contributors: new Set() };
+      const candidate = candidates.get(match.id) ?? { name: match.name, weak: strength === "weak", exact: false, sessions: new Set(), contributors: new Set() };
+      if (!match.progress) candidate.exact = true;
       candidate.sessions.add(session);
       candidate.contributors.add(contributor);
       candidates.set(match.id, candidate);
@@ -225,51 +265,33 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
 
   const killCredits: KillCredit[] = [];
   const killCreditReview: KillCreditReview[] = [];
-  const creatureSlots: Array<[number, number]> = [];
+  const creatureSlots: Array<{ id: number; icon?: CreatureIcon }> = [];
   for (const [index, candidates] of [...candidatesBySlot.monster].sort((a, b) => a[0] - b[0])) {
     const text = progressSlots.get(index);
     if (text === undefined) {
-      creatureSlots.push([index, pick(candidates)]);
+      creatureSlots.push({ id: pick(candidates) });
       continue;
     }
-    const completed = completions.get(text);
-    for (const [id, candidate] of candidates) {
-      if (candidate.weak && (completed === undefined || candidate.contributors.size < completed * PARTLY_NAMED_MIN_EXPLAINED)) candidates.delete(id);
+    // Creatures matched by their name are what the objective is about whatever its progress shows;
+    // only those matched by its progress alone must pass progressCandidates.
+    const exact = new Map([...candidates].filter(([, candidate]) => candidate.exact));
+    const progressed = progressCandidates(new Map([...candidates].filter(([, candidate]) => !candidate.exact)), text, completions.get(text));
+    const icon = progressIcon(text);
+    if (exact.size > 0) {
+      const id = pick(new Map([...exact, ...(progressed?.kept ?? [])]));
+      creatureSlots.push({ id, ...(icon && !exact.has(id) && { icon }) });
+      continue;
     }
-    if (candidates.size === 0) continue;
-    // NPCs standing among the ones the objective is about share fewer of its words (94888: Rog'mar
-    // Scouts among the Farholde Scouts to rescue).
-    const mostShared = Math.max(...[...candidates.values()].map((candidate) => sharedWords(text, candidate.name)));
-    const lessShared = [...candidates].filter(([, candidate]) => sharedWords(text, candidate.name) < mostShared);
-    for (const [id] of lessShared) candidates.delete(id);
-    // An NPC the objective names is trusted however few completions it explains; one it does not
-    // must explain enough of them on its own.
-    if (completed !== undefined && [...candidates.values()].some((candidate) => namesNpc(text, candidate.name))) {
-      for (const [id, candidate] of candidates) {
-        if (!namesNpc(text, candidate.name) && candidate.contributors.size < completed * PROGRESS_MIN_EXPLAINED) candidates.delete(id);
-      }
-    }
-    const contributors = new Set([...candidates.values()].flatMap((candidate) => [...candidate.contributors])).size;
-    const named = [...candidates.values()].some((candidate) => namesNpc(text, candidate.name));
-    if (completed === undefined ? contributors < PROGRESS_MIN_CONTRIBUTORS : !named && contributors < completed * PROGRESS_MIN_EXPLAINED) continue;
-    const ranked = [...candidates].sort((a, b) => b[1].contributors.size - a[1].contributors.size || a[0] - b[0]);
-    const most = ranked[0][1].contributors.size;
-    const kept = ranked.filter(([, candidate]) => candidate.contributors.size >= most * KILL_CREDIT_MIN_SHARE);
+    if (!progressed) continue;
+    const { kept, dropped } = progressed;
     if (kept.length === 1) {
-      creatureSlots.push([index, kept[0][0]]);
+      creatureSlots.push({ id: kept[0][0], ...(icon && { icon }) });
       continue;
     }
-    const entry = (id: number, candidate: Candidate) => ({ id, name: candidate.name, contributors: candidate.contributors.size });
-    const icon = KILL_OBJECTIVE.test(text) ? "slay" : progressIcon(text);
-    killCredits.push({ ids: kept.map(([id]) => id).sort((a, b) => a - b), baseId: kept[0][0], ...(icon && { icon }) });
-    killCreditReview.push({
-      index,
-      text,
-      kept: kept.map(([id, candidate]) => entry(id, candidate)),
-      dropped: [...ranked.slice(kept.length), ...lessShared]
-        .sort((a, b) => b[1].contributors.size - a[1].contributors.size || a[0] - b[0])
-        .map(([id, candidate]) => entry(id, candidate)),
-    });
+    const entry = ([id, candidate]: [number, Candidate]) => ({ id, name: candidate.name, contributors: candidate.contributors.size });
+    const creditIcon = KILL_OBJECTIVE.test(text) ? "slay" : icon;
+    killCredits.push({ ids: kept.map(([id]) => id).sort((a, b) => a - b), baseId: kept[0][0], ...(creditIcon && { icon: creditIcon }) });
+    killCreditReview.push({ index, text, kept: kept.map(entry), dropped: dropped.map(entry) });
   }
 
   const ordered = (kind: "object" | "item") => {
@@ -277,7 +299,7 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
     return [...new Set(ids)];
   };
 
-  const creatures = [...new Set(creatureSlots.map(([, id]) => id))];
+  const creatures = [...new Set(creatureSlots.map(({ id }) => id))];
   const objects = ordered("object");
   const items = ordered("item");
 
@@ -291,7 +313,9 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
     value[KILL_CREDIT_OBJECTIVE_INDEX] = killCredits;
     value.killCreditReview = killCreditReview;
   }
-  const creatureIcons = Object.fromEntries(creatures.filter((id) => icons.has(id)).map((id) => [id, icons.get(id)!]));
+  const icons = new Map<number, CreatureIcon>();
+  for (const { id, icon } of creatureSlots) if (icon && !icons.has(id)) icons.set(id, icon);
+  const creatureIcons = Object.fromEntries(icons);
   if (Object.keys(creatureIcons).length > 0) value.creatureIcons = creatureIcons;
   return value;
 }
