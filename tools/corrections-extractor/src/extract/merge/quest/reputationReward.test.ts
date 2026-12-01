@@ -56,6 +56,24 @@ describe("mergeReputationReward", () => {
     expect(mergeReputationReward(observations)).toBeUndefined();
   });
 
+  it("should count a session that saw the base amount and a lower one once", () => {
+    const observations = [1, 2, 3].map((key) => vote(key, "H", { 68: 100 }));
+    observations.push(vote(1, "H", { 68: 50 }));
+    expect(mergeReputationReward(observations)).toEqual([[68, 100]]);
+  });
+
+  it("should keep the base amount next to a lower one seen in a few of many sessions", () => {
+    const observations = Array.from({ length: 50 }, (_, key) => vote(key, "H", { 68: 100 }));
+    observations.push(vote(50, "H", { 68: 50 }), vote(51, "H", { 68: 50 }));
+    expect(mergeReputationReward(observations)).toEqual([[68, 100]]);
+  });
+
+  it("should still count a session that only saw a lower amount against the base amount", () => {
+    const observations = [1, 2, 3].map((key) => vote(key, "H", { 68: 100 }));
+    observations.push(vote(1, "H", { 68: 50 }), vote(4, "H", { 68: 50 }));
+    expect(mergeReputationReward(observations)).toBeUndefined();
+  });
+
   it("should ignore bonus amounts of a reputation loss", () => {
     const observations = [1, 2, 3].map((key) => vote(key, "H", { 87: -100 }));
     observations.push(vote(4, "H", { 87: -110 }), vote(5, "H", { 87: -105 }));
