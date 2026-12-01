@@ -181,6 +181,9 @@ describe("mergeQuestObjectives", () => {
       ["0/1 Confront Lorthuna", "High Priestess Lorthuna"],
       ["0/1 Report to Sergeant Ulka", "Sergeant Ulka"],
       ["0/1 Speak with Sully", "Sully McCleary"],
+      ["0/1 Ghansurok baited with Nightsaber meat", "Ghansurok"],
+      ["0/1 Poultice Delivered to Maruke", "Maruke"],
+      ["0/1 Farholde Scouts rescued", "Farholde Scout"],
     ])("should keep '%s' matched to %s", (text, npc) => {
       expect(kept(text, npc)).toBe(true);
     });
@@ -192,6 +195,10 @@ describe("mergeQuestObjectives", () => {
       ["0/4 Portals Banished", "Demon Portal Guardian"],
       ["0/7 Deviate Ravager slain", "Deviate Slayer"],
       ["0/1 Twilight miner convinced", "Twilight Shadowmancer"],
+      ["0/1 Fallrook Varietal delivered to Dun Garok", "Dun Garok Mountaineer"],
+      ["0/1 Warlock Bones Thrown on Slime Altar", "Noxious Slime"],
+      ["0/1 Ghansurok baited with Nightsaber meat", "Nightsaber Guardian"],
+      ["0/1 Sealed Company Request delivered to Hillsbrad council", "Hillsbrad Footman"],
     ])("should drop '%s' matched to %s, which shares too little of its name", (text, npc) => {
       expect(kept(text, npc)).toBe(false);
     });
