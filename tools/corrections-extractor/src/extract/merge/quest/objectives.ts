@@ -139,6 +139,33 @@ function progressMatchStrength(text: string, npcName: string): "strong" | "weak"
   return startsWithAfter ? "weak" : false;
 }
 
+/**
+ * Whether the objective names the NPC as what it is done to, not only a place or something near it:
+ * "Recruit the Windshapers" names Windshaper Shamans, "Confront Lorthuna" High Priestess Lorthuna,
+ * "Find Shaw's Agent in Theramore" no Theramore Guard. The words before the first preposition are
+ * what the objective is about, or, in a text naming a thing and what was done to it, the thing.
+ */
+function namesNpc(text: string, npcName: string): boolean {
+  const parts = stripObjectiveProgress(text).trim().split(/\s+/);
+  const done = parts.findIndex(
+    (part, i) =>
+      i > 0 &&
+      !ARTICLES.has(parts[i - 1].toLocaleLowerCase()) &&
+      PARTICIPLE.test(part) &&
+      (i === parts.length - 1 || PREPOSITIONS.has(parts[i + 1].toLocaleLowerCase())),
+  );
+  const preposition = parts.findIndex((part, i) => i > 0 && PREPOSITIONS.has(part.toLocaleLowerCase()));
+  const end = done >= 0 ? done : preposition >= 0 ? preposition : parts.length;
+  const npcWords = new Set(words(npcName));
+  return words(parts.slice(0, end).join(" ")).some((word) => npcWords.has(word));
+}
+
+/** Distinct words of an NPC's name that are in the objective text. */
+function sharedWords(text: string, npcName: string): number {
+  const textWords = new Set(words(stripObjectiveProgress(text)));
+  return new Set(words(npcName).filter((word) => textWords.has(word))).size;
+}
+
 interface Candidate {
   name: string;
   /** Only named partly after what the objective did (see progressMatchStrength). */
@@ -211,7 +238,13 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
     }
     if (candidates.size === 0) continue;
     const contributors = new Set([...candidates.values()].flatMap((candidate) => [...candidate.contributors])).size;
-    if (contributors < (completed === undefined ? PROGRESS_MIN_CONTRIBUTORS : completed * PROGRESS_MIN_EXPLAINED)) continue;
+    const named = [...candidates.values()].some((candidate) => namesNpc(text, candidate.name));
+    if (completed === undefined ? contributors < PROGRESS_MIN_CONTRIBUTORS : !named && contributors < completed * PROGRESS_MIN_EXPLAINED) continue;
+    // NPCs standing among the ones the objective is about share fewer of its words (94888: Rog'mar
+    // Scouts among the Farholde Scouts to rescue).
+    const mostShared = Math.max(...[...candidates.values()].map((candidate) => sharedWords(text, candidate.name)));
+    const lessShared = [...candidates].filter(([, candidate]) => sharedWords(text, candidate.name) < mostShared);
+    for (const [id] of lessShared) candidates.delete(id);
     const ranked = [...candidates].sort((a, b) => b[1].contributors.size - a[1].contributors.size || a[0] - b[0]);
     const most = ranked[0][1].contributors.size;
     const kept = ranked.filter(([, candidate]) => candidate.contributors.size >= most * KILL_CREDIT_MIN_SHARE);
@@ -226,7 +259,9 @@ export function mergeQuestObjectives(observations: Observation<ObjectiveMatch[]>
       index,
       text,
       kept: kept.map(([id, candidate]) => entry(id, candidate)),
-      dropped: ranked.slice(kept.length).map(([id, candidate]) => entry(id, candidate)),
+      dropped: [...ranked.slice(kept.length), ...lessShared]
+        .sort((a, b) => b[1].contributors.size - a[1].contributors.size || a[0] - b[0])
+        .map(([id, candidate]) => entry(id, candidate)),
     });
   }
 

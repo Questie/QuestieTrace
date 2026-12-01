@@ -327,4 +327,46 @@ describe("mergeQuestObjectives", () => {
       expect(mergeQuestObjectives(progressed(265862, "Enho Runehoof", "0/3 Poultice Delivered to Enho", 119))[CREATURE_OBJECTIVE_INDEX]).toBeUndefined();
     });
   });
+
+  describe("npcs an objective names", () => {
+    const progressed = (id: number, name: string, text: string, contributors: number, prefix = `${id}`) =>
+      Array.from({ length: contributors }, (_, i) => ({
+        entityId: 92640,
+        value: [{ kind: "monster", name, text, id, index: 0, progress: true }] as ObjectiveMatch[],
+        confidence: "low" as const,
+        provenance: { session: `${prefix}-${i}`, sessionKey: `${prefix}-${i}`, contributorId: `${prefix}-${i}`, t: 1 },
+      }));
+
+    it.each([
+      ["0/1 Recruit the Windshapers", "Windshaper Shaman"],
+      ["0/1 Confront Lorthuna", "High Priestess Lorthuna"],
+    ])("should keep '%s' matched to %s, however few of its completions were made with it", (text, npc) => {
+      const completions = new Map([[text.slice(4), 936]]);
+
+      expect(mergeQuestObjectives(progressed(259058, npc, text, 29), completions)[CREATURE_OBJECTIVE_INDEX]).toEqual([259058]);
+    });
+
+    it.each([
+      ["0/1 Find Shaw's Agent in Theramore", "Theramore Guard"],
+      ["0/1 Travel to Theramore and find the mysterious merchant.", "Theramore Guard"],
+      ["0/1 Find the secluded house in Shen'dar Highlands", "Highlands Ursera"],
+    ])("should still drop '%s' matched to %s, which only shares a place, when too few completions were made with it", (text, npc) => {
+      const completions = new Map([[text.slice(4), 460]]);
+
+      expect(mergeQuestObjectives(progressed(4979, npc, text, 7), completions)[CREATURE_OBJECTIVE_INDEX]).toBeUndefined();
+    });
+
+    it("should keep only the npcs sharing the most words with the objective", () => {
+      // 94888: Rog'mar Scouts stand among the Farholde Scouts to rescue.
+      const scouts = [
+        ...progressed(256904, "Farholde Scout", "0/5 Farholde Scouts rescued", 417),
+        ...progressed(257450, "Rog'mar Scout", "0/5 Farholde Scouts rescued", 159),
+      ];
+
+      const value = mergeQuestObjectives(scouts);
+
+      expect(value[CREATURE_OBJECTIVE_INDEX]).toEqual([256904]);
+      expect(value[KILL_CREDIT_OBJECTIVE_INDEX]).toBeUndefined();
+    });
+  });
 });
