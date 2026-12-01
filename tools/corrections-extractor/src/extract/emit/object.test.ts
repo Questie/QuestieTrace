@@ -29,6 +29,15 @@ describe("emitObjectRecords", () => {
     });
   });
 
+  it.each([651953, 612073, 612350, 657380, 657468])("should skip spawns and zoneID of profession object %i placed by players", (id) => {
+    const records = emitObjectRecords({
+      name: new Map([[id, fact(id, "Peacebloom")]]),
+      spawns: new Map([[id, fact(id, { 40: [[30.01, 86.02]] })]]),
+      zoneID: new Map([[id, fact(id, 40)]]),
+    });
+    expect(records.get(id)).toEqual({ name: "Peacebloom" });
+  });
+
   it("should return an empty map when no facts were observed", () => {
     const records = emitObjectRecords({ name: new Map(), spawns: new Map(), zoneID: new Map() });
     expect(records.size).toBe(0);

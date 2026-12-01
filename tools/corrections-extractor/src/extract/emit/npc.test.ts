@@ -35,6 +35,20 @@ describe("emitNpcRecords", () => {
     expect(records.get(271929)).toEqual({ name: "Shen'dorei Windwell" });
   });
 
+  it.each([242498, 254695, 259224, 260105])("should skip spawns and zoneID of profession npc %i placed by players", (id) => {
+    const records = emitNpcRecords({
+      name: new Map([[id, fact(id, "Profession Npc")]]),
+      minLevel: new Map(),
+      maxLevel: new Map(),
+      spawns: new Map([[id, fact(id, { 40: [[30.01, 86.02]] })]]),
+      zoneID: new Map([[id, fact(id, 40)]]),
+      friendlyToFaction: new Map(),
+      rank: new Map(),
+      subName: new Map(),
+    });
+    expect(records.get(id)).toEqual({ name: "Profession Npc" });
+  });
+
   it("should include spawns, zoneID and friendlyToFaction when present", () => {
     const records = emitNpcRecords({
       name: new Map([[823, fact(823, "Old Murk-Eye")]]),
