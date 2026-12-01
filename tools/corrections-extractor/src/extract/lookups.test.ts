@@ -46,7 +46,7 @@ describe("finalizeLookups", () => {
   });
 
   it("should report items the locale's ItemSparse CSV does not have", () => {
-    expect(missingFromCsv([itemSession("deDE", ITEM_LINK_DE)])).toEqual([30000]);
+    expect(missingFromCsv([itemSession("deDE", ITEM_LINK_DE)])).toEqual([{ id: 30000, locales: ["deDE"] }]);
   });
 
   it("should write the item name of the newest sessions", () => {
