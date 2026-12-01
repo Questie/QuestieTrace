@@ -24,6 +24,11 @@ export interface NpcFacts {
 // NPCs that can be spawned anywhere in the world, so their spawns and zoneID are never exported.
 const SPAWN_ANYWHERE_NPC_IDS: ReadonlySet<number> = new Set([
   271929, // Shen'dorei Windwell
+  // Profession NPCs players place
+  242498, // Engineering, tier 1
+  254695, // Engineering, tier 2
+  259224, // Mining, tier 2
+  260105, // Herbalism, tier 3
 ]);
 
 function withoutSpawnAnywhere<T>(facts: Map<number, Fact<T>>): Map<number, Fact<T>> {
