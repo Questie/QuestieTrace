@@ -271,6 +271,27 @@ function factionSplitQuestValues(
   return { alliance, horde };
 }
 
+/** The quest records with the starters and finishers of each faction's split values added. */
+function withFactionGivers(
+  quests: Map<number, Record<string, unknown>>,
+  splits: ReturnType<typeof factionSplitQuestValues>,
+): Map<number, Record<string, unknown>> {
+  type Givers = { creatures: number[]; objects: number[] };
+  const merged = new Map(quests);
+  for (const [questId, alliance] of splits.alliance) {
+    const horde = splits.horde.get(questId) ?? {};
+    const record = { ...merged.get(questId) };
+    for (const name of ["startedBy", "finishedBy"]) {
+      const sides = [record[name], alliance[name], horde[name]].filter(Boolean) as Givers[];
+      if (sides.length === 0) continue;
+      const union = (key: keyof Givers) => [...new Set(sides.flatMap((side) => side[key] ?? []))].sort((a, b) => a - b);
+      record[name] = { creatures: union("creatures"), objects: union("objects") };
+    }
+    merged.set(questId, record);
+  }
+  return merged;
+}
+
 /**
  * Characters per "<raceId>:<classId>" of a scalar summary's value groups: their distinct contributors,
  * as a character is played in many sessions (high-level ones most of all).
@@ -484,7 +505,11 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
     const exported = id > effectiveMaxIds.quest ? record : relationsToNewEntities(record);
     if (Object.keys(exported).length > 0) exportedQuestRecords.set(id, exported);
   }
-  const questRelations = invertQuestRelations(exportedQuestRecords);
+  // Values that differ between Alliance and Horde go into Dynamic Corrections of each faction. The
+  // static quest corrections leave them out, but the NPCs and objects keep both factions' relations,
+  // also those of givers that only one faction's sessions accept.
+  const factionSplits = factionSplitQuestValues(field, effectiveMaxIds.quest);
+  const questRelations = invertQuestRelations(withFactionGivers(exportedQuestRecords, factionSplits));
 
   // Relations are kept even for entities below MAX_IDS, so quests always resolve their starters/finishers.
   function withQuestRelations(
@@ -501,9 +526,6 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
 
   const exportedItemRecords = filterBelowMax(itemRecords, "item");
 
-  // Values that differ between Alliance and Horde go into Dynamic Corrections of each faction. The
-  // static quest corrections leave them out, but the NPCs and objects keep both factions' relations.
-  const factionSplits = factionSplitQuestValues(field, effectiveMaxIds.quest);
   const staticQuestRecords = new Map<number, Record<string, unknown>>();
   for (const [id, record] of exportedQuestRecords) {
     const split = factionSplits.alliance.get(id);
