@@ -4,3 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+  - package-ecosystem: "npm"
+    directory: "/tools/trace-analyzer"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "npm"
+    directory: "/tools/corrections-extractor"
+    schedule:
+      interval: "weekly"
