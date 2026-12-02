@@ -44,8 +44,10 @@ use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use spill::{contributor_partition, copy_partition, KeptSession, Partitions, SpilledCopy, Written};
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 use submission::{distill_submission, DistilledSubmission, SubmissionError};
@@ -90,15 +92,15 @@ pub fn run(config: &Config) -> Result<IngestOutput> {
     let distill =
         |file: &StoredSubmission, inflater: &mut Inflater, arena: &mut Arena| distill_submission(file.read(inflater), require_forever, inflater, arena);
     distill_all(&files, distill, |index, submission| {
-        // After a failed write the rest is only drained: the run fails below.
-        if spill_error.is_none() {
-            if let Err(error) = read.add(index, submission, &mut copies) {
-                spill_error = Some(error);
-            }
+        if let Err(error) = read.add(index, submission, &mut copies) {
+            // A disk that is full stays full: the run stops here and fails below.
+            spill_error = Some(error);
+            return ControlFlow::Break(());
         }
         if read.submissions % 1000 == 0 {
             eprintln!("ingest: {}/{} decoded ({:.0}s)", read.submissions, files.len(), started.elapsed().as_secs_f64());
         }
+        ControlFlow::Continue(())
     });
     if let Some(error) = spill_error {
         return Err(error);
@@ -152,31 +154,41 @@ const RESULTS_IN_FLIGHT: usize = 64;
 /// Runs `distill` (decode and distill one submission) on every file on all cores and hands each
 /// result, with its position in `files`, to `merge` on this thread in whatever order they finish
 /// (the merge does not depend on that order). A submission whose `distill` panics becomes a
-/// [`SubmissionError::Crashed`] failure of its own; the run goes on.
+/// [`SubmissionError::Crashed`] failure of its own; the run goes on. A merge that breaks stops
+/// the run: the workers distill nothing more.
 fn distill_all(
     files: &[StoredSubmission],
     distill: impl Fn(&StoredSubmission, &mut Inflater, &mut Arena) -> DistilledSubmission + Sync,
-    mut merge: impl FnMut(usize, DistilledSubmission),
+    mut merge: impl FnMut(usize, DistilledSubmission) -> ControlFlow<()>,
 ) {
     let (results, received) = mpsc::sync_channel(RESULTS_IN_FLIGHT);
     let distill = &distill;
+    let stopped = AtomicBool::new(false);
+    let stopped = &stopped;
     std::thread::scope(|scope| {
         scope.spawn(move || {
             files.par_iter().enumerate().for_each_init(
                 || (Inflater::new(), Arena::new()),
                 |(inflater, arena), (index, file)| {
+                    if stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let distilled = catch_unwind(AssertUnwindSafe(|| distill(file, inflater, arena))).unwrap_or_else(|_| {
                         // Nothing borrows the crashed submission's values any more.
                         arena.reset();
                         DistilledSubmission::crashed(Path::new(&file.key))
                     });
-                    // Only fails once the merge stopped listening, which it does by panicking.
+                    // Only fails once the merge stopped listening: it broke, or panicked.
                     let _ = results.send((index, distilled));
                 },
             );
         });
         for (index, distilled) in received {
-            merge(index, distilled);
+            if merge(index, distilled).is_break() {
+                stopped.store(true, Ordering::Relaxed);
+                // Dropping the receiver lets a worker blocked on a full channel go on to stop.
+                break;
+            }
         }
     });
 }
@@ -647,9 +659,35 @@ mod tests {
         let mut results = std::collections::BTreeMap::new();
         distill_all(&files, distill, |index, submission| {
             results.insert(index, (submission.submission_id, submission.error));
+            ControlFlow::Continue(())
         });
         assert_eq!(results.len(), 40, "every submission has a result");
         assert_eq!(results[&13], ("13".to_string(), Some(SubmissionError::Crashed)));
         assert!(results.iter().all(|(&index, (_, error))| index == 13 || error.is_none()));
+    }
+
+    #[test]
+    fn a_merge_that_breaks_stops_the_distilling() {
+        let files: Vec<StoredSubmission> = (0..20_000)
+            .map(|n| StoredSubmission::file(format!("2026-10/{n}.json"), std::path::Path::new("/nowhere").join(format!("{n}.json"))))
+            .collect();
+        let distilled = std::sync::atomic::AtomicUsize::new(0);
+        let distill = |file: &StoredSubmission, _: &mut Inflater, _: &mut Arena| {
+            distilled.fetch_add(1, Ordering::Relaxed);
+            DistilledSubmission::crashed(Path::new(&file.key))
+        };
+        let mut merged = 0;
+        distill_all(&files, distill, |_, _| {
+            merged += 1;
+            if merged == 100 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert_eq!(merged, 100, "nothing is merged after the break");
+        // At most what was in flight or being distilled when the merge broke.
+        let distilled = distilled.load(Ordering::Relaxed);
+        assert!(distilled < 100 + RESULTS_IN_FLIGHT + 256, "{distilled} of 20,000 submissions were distilled");
     }
 }
