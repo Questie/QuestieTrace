@@ -68,6 +68,19 @@ describe("mergeReputationReward", () => {
     expect(mergeReputationReward(observations)).toEqual([[68, 100]]);
   });
 
+  it("should keep the base amount next to a lower one seen in exactly a fifth of the sessions", () => {
+    // Sessions 1 and 2 saw both amounts: 2 of 10 sessions saw 50, 10 of 10 saw 100.
+    const observations = Array.from({ length: 10 }, (_, key) => vote(key, "H", { 68: 100 }));
+    observations.push(vote(1, "H", { 68: 50 }), vote(2, "H", { 68: 50 }));
+    expect(mergeReputationReward(observations)).toEqual([[68, 100]]);
+  });
+
+  it("should drop the base amount next to a lower one seen in more than a fifth of the sessions", () => {
+    const observations = Array.from({ length: 10 }, (_, key) => vote(key, "H", { 68: 100 }));
+    observations.push(vote(1, "H", { 68: 50 }), vote(2, "H", { 68: 50 }), vote(3, "H", { 68: 50 }));
+    expect(mergeReputationReward(observations)).toBeUndefined();
+  });
+
   it("should still count a session that only saw a lower amount against the base amount", () => {
     const observations = [1, 2, 3].map((key) => vote(key, "H", { 68: 100 }));
     observations.push(vote(1, "H", { 68: 50 }), vote(4, "H", { 68: 50 }));
