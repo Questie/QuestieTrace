@@ -21,6 +21,10 @@ cargo run --release -- --trace-data ../../../trace-data
 | `--output DIR` | `output`, or `output/sample-<PERCENT>` | Where the modules go |
 | `--sample PERCENT` | `$EXTRACT_SAMPLE` | Only this percentage of submissions, the same ones every run (and the same ones as the TypeScript tool's sample) |
 | `--threads N` | one per core | Decoding threads |
+| `--spill-dir DIR` | `<output>.spill`, beside the output | Where the observations of the fields with a custom merge go while the run lasts. It must be missing, empty, or left by a stopped run; it is emptied at the end, and removed if the run made it |
+| `--spill-segment-mib N` | 256 | How much of one field's observations is merged at a time: memory follows it, at a few times as much |
+
+The observations need about 50 KB of disk per submission (30 GB for 600k), plus room for one copy of the largest field while it is split into segments; each field's file is deleted once merged. Memory stays at a few GB whatever the size of the archive, except that one entity's observations are always merged together.
 
 Every run reads every submission: there is no incremental store. To work from the OVH bucket, sync it to a local directory first.
 

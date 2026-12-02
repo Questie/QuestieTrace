@@ -412,57 +412,6 @@ fn default_order<T>(a: &ScalarGroup<T>, b: &ScalarGroup<T>) -> Ordering {
         })
 }
 
-/// Custom-merge fields: every observation, grouped by entity in the order they were added.
-pub struct ObservationsByEntity<T> {
-    entities: IndexMap<i64, Vec<Observation<T>>, FxBuildHasher>,
-}
-
-impl<T> Default for ObservationsByEntity<T> {
-    fn default() -> Self {
-        ObservationsByEntity { entities: IndexMap::default() }
-    }
-}
-
-impl<T: crate::memory::HeapSize> ObservationsByEntity<T> {
-    /// (observations, approximate bytes) held.
-    pub fn memory(&self) -> (usize, usize) {
-        let rows = self.entities.values().map(Vec::len).sum();
-        let bytes = self
-            .entities
-            .values()
-            .map(|list| {
-                crate::memory::MAP_ENTRY_OVERHEAD
-                    + std::mem::size_of::<(i64, Vec<Observation<T>>)>()
-                    + list.capacity() * std::mem::size_of::<Observation<T>>()
-                    + list.iter().map(|obs| obs.value.heap_size()).sum::<usize>()
-            })
-            .sum();
-        (rows, bytes)
-    }
-}
-
-impl<T> ObservationsByEntity<T> {
-    pub fn add(&mut self, observations: impl IntoIterator<Item = Observation<T>>) {
-        for obs in observations {
-            self.entities.entry(obs.entity_id).or_default().push(obs);
-        }
-    }
-
-    pub fn get(&self, entity_id: i64) -> Option<&[Observation<T>]> {
-        self.entities.get(&entity_id).map(Vec::as_slice)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (i64, &[Observation<T>])> {
-        self.entities.iter().map(|(&id, list)| (id, list.as_slice()))
-    }
-
-    /// One merged value per entity from `merge` over its observations, in the order the
-    /// entities were first observed (aggregateField with a custom merge).
-    pub fn merge<R>(&self, mut merge: impl FnMut(&[Observation<T>]) -> R) -> IndexMap<i64, R> {
-        self.entities.iter().map(|(&id, list)| (id, merge(list))).collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -25,7 +25,7 @@ The port keeps the observable behaviour and changes how it is computed:
 | Incremental DuckDB/parquet store between runs | None: every run is a full scan of a local checkout |
 | Observations as JSON values with string keys | Typed observations per field |
 | Scalar observations summarized on the main thread | Pre-merged per session and value on the worker that observed them |
-| Raw custom-merge observations on disk | Kept in memory, compact and typed |
+| Raw custom-merge observations on disk | On disk too, for the run only: one log per field, keyed by entity, merged one segment of entities at a time (`src/spilled.rs`, `crates/spill`). At about 50 KB per submission they outgrew memory |
 
 Source: a local trace-data checkout only (`--trace-data` or `TRACE_DATA_DIR`). Runs against the
 OVH bucket sync it first.

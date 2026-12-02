@@ -90,43 +90,35 @@ pub fn observe(session: &Session) -> Vec<Observation<TurnInPoiValue>> {
     observations
 }
 
-/// Turn-in POIs as spawn observations of each quest's finisher (TS `TurnInSpawnObservation`s).
-#[derive(Clone, PartialEq, Debug, Default)]
-pub struct TurnInPoiSpawns {
-    pub npcs: Vec<Observation<SpawnObservation>>,
-    pub objects: Vec<Observation<SpawnObservation>>,
+/// A turn-in POI as a spawn of its quest's single finisher (TS `TurnInSpawnObservation`).
+#[derive(Clone, PartialEq, Debug)]
+pub enum TurnInSpawn {
+    Npc(Observation<SpawnObservation>),
+    Object(Observation<SpawnObservation>),
 }
 
-/// Converts quest turn-in POIs into spawn observations of the quest's single finisher. Quests
-/// with no or several finishers are skipped: their POI cannot be attributed to one of them.
-pub fn turn_in_poi_spawns(pois: &[Observation<TurnInPoiValue>], finished_by: &IndexMap<i64, FinishedByValue>) -> TurnInPoiSpawns {
-    let mut spawns = TurnInPoiSpawns::default();
-
-    for poi in pois {
-        let Some(finisher) = finished_by.get(&poi.entity_id) else {
-            continue;
-        };
-        let (target, finisher_id) = match (finisher.creatures.as_slice(), finisher.objects.as_slice()) {
-            (&[npc_id], []) => (&mut spawns.npcs, npc_id),
-            ([], &[object_id]) => (&mut spawns.objects, object_id),
-            _ => continue,
-        };
-        let TurnInPoiValue { zone_id, x, y } = poi.value;
-        target.push(Observation {
-            entity_id: finisher_id,
-            value: SpawnObservation {
-                zone_id,
-                x,
-                y,
-                token: SpawnToken::QuestPoi,
-            },
-            confidence: poi.confidence,
-            t: poi.t,
-            session: poi.session,
-        });
+/// The spawn a quest turn-in POI gives its quest's single finisher. None for a quest with no or
+/// several finishers: its POI cannot be attributed to one of them.
+pub fn turn_in_poi_spawn(poi: &Observation<TurnInPoiValue>, finished_by: &IndexMap<i64, FinishedByValue>) -> Option<TurnInSpawn> {
+    let finisher = finished_by.get(&poi.entity_id)?;
+    let TurnInPoiValue { zone_id, x, y } = poi.value;
+    let spawn = |entity_id| Observation {
+        entity_id,
+        value: SpawnObservation {
+            zone_id,
+            x,
+            y,
+            token: SpawnToken::QuestPoi,
+        },
+        confidence: poi.confidence,
+        t: poi.t,
+        session: poi.session,
+    };
+    match (finisher.creatures.as_slice(), finisher.objects.as_slice()) {
+        (&[npc_id], []) => Some(TurnInSpawn::Npc(spawn(npc_id))),
+        ([], &[object_id]) => Some(TurnInSpawn::Object(spawn(object_id))),
+        _ => None,
     }
-
-    spawns
 }
 
 #[cfg(test)]
@@ -275,31 +267,19 @@ mod tests {
 
     #[test]
     fn attributes_the_poi_to_a_single_creature_finisher() {
-        let spawns = turn_in_poi_spawns(&[poi_obs()], &finished_by(891, &[3453], &[]));
-        assert_eq!(
-            spawns,
-            TurnInPoiSpawns {
-                npcs: vec![spawn_of(3453)],
-                objects: vec![]
-            }
-        );
+        let spawn = turn_in_poi_spawn(&poi_obs(), &finished_by(891, &[3453], &[]));
+        assert_eq!(spawn, Some(TurnInSpawn::Npc(spawn_of(3453))));
     }
 
     #[test]
     fn attributes_the_poi_to_a_single_object_finisher() {
-        let spawns = turn_in_poi_spawns(&[poi_obs()], &finished_by(891, &[], &[9000]));
-        assert_eq!(
-            spawns,
-            TurnInPoiSpawns {
-                npcs: vec![],
-                objects: vec![spawn_of(9000)]
-            }
-        );
+        let spawn = turn_in_poi_spawn(&poi_obs(), &finished_by(891, &[], &[9000]));
+        assert_eq!(spawn, Some(TurnInSpawn::Object(spawn_of(9000))));
     }
 
     #[test]
     fn skips_quests_with_ambiguous_or_unknown_finishers() {
-        assert_eq!(turn_in_poi_spawns(&[poi_obs()], &finished_by(891, &[1, 2], &[])), TurnInPoiSpawns::default());
-        assert_eq!(turn_in_poi_spawns(&[poi_obs()], &IndexMap::new()), TurnInPoiSpawns::default());
+        assert_eq!(turn_in_poi_spawn(&poi_obs(), &finished_by(891, &[1, 2], &[])), None);
+        assert_eq!(turn_in_poi_spawn(&poi_obs(), &IndexMap::new()), None);
     }
 }

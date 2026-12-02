@@ -16,6 +16,7 @@ pub mod pipeline;
 pub mod probes;
 pub mod resources;
 pub mod run;
+pub mod spilled;
 
 #[cfg(test)]
 pub(crate) mod test_support;

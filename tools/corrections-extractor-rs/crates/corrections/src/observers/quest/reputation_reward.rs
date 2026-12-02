@@ -47,6 +47,19 @@ pub type QuestReputationRewardValue = Vec<(f64, f64)>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FactionRecord(Vec<(f64, f64)>);
 
+/// Its entries in order, as a list of (faction id, amount) pairs (spilled.rs).
+impl spill::Encode for FactionRecord {
+    fn encode(&self, out: &mut Vec<u8>) {
+        spill::Encode::encode(&self.0, out);
+    }
+}
+
+impl spill::Decode for FactionRecord {
+    fn decode(input: &mut spill::Input) -> spill::Result<Self> {
+        <Vec<(f64, f64)> as spill::Decode>::decode(input).map(FactionRecord)
+    }
+}
+
 impl crate::memory::HeapSize for FactionRecord {
     fn heap_size(&self) -> usize {
         self.0.capacity() * std::mem::size_of::<(f64, f64)>()

@@ -6,20 +6,19 @@
 //! renders ([`Js`]) only when its record is built.
 
 use crate::accumulator::{Accumulator, LookupAccumulator};
-use crate::aggregate::{Num, ObservationsByEntity, ScalarSummary};
+use crate::aggregate::{Num, ScalarSummary};
 use crate::js::format_number;
 use crate::lua::{write_corrections, write_lookup, write_quest_xp, Header, Js, LookupTable, Record};
-use crate::observation::Observation;
 use crate::observe::{MaxIds, MAX_IDS};
 use crate::observers::item::drops_merge;
 use crate::observers::npc::{friendly_to_faction, level, rank, spawns_merge};
 use crate::observers::object::spawns_merge as object_spawns_merge;
 use crate::observers::quest::required_races::{merge_quest_factions, merge_required_races, summarize_reactions, ReactionSummary};
-use crate::observers::quest::turn_in_poi::turn_in_poi_spawns;
+use crate::observers::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
 use crate::observers::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
-use crate::observers::spawn::SpawnObservation;
 use crate::probes::Faction;
 use indexmap::{IndexMap, IndexSet};
+use spill::Result;
 use std::collections::HashSet;
 use std::hash::Hash;
 
@@ -75,58 +74,9 @@ fn only_defined<T>(values: IndexMap<i64, Option<T>>) -> IndexMap<i64, T> {
     values.into_iter().filter_map(|(id, value)| value.map(|value| (id, value))).collect()
 }
 
-/// A merge over each entity's observations of `field` followed by those of `extra` (TS
-/// `store.groups([key, extraKey])`): spawns and their quest turn-in spawns. Entities merge
-/// independently, so they are spread over threads; the result keeps the entity order.
-fn merge_with_extra<R: Send>(
-    field: &ObservationsByEntity<SpawnObservation>,
-    extra: &IndexMap<i64, Vec<Observation<SpawnObservation>>>,
-    merge: impl Fn(i64, &[Observation<SpawnObservation>]) -> R + Sync,
-) -> IndexMap<i64, R> {
-    let ids: Vec<i64> = field
-        .iter()
-        .map(|(id, _)| id)
-        .chain(extra.keys().copied().filter(|&id| field.get(id).is_none()))
-        .collect();
-    let merge_one = |id: i64| -> R {
-        match (field.get(id), extra.get(&id)) {
-            (Some(observed), turn_in) => {
-                let mut combined = observed.to_vec();
-                combined.extend(turn_in.into_iter().flatten().cloned());
-                merge(id, &combined)
-            }
-            (None, Some(turn_in)) => merge(id, turn_in),
-            (None, None) => unreachable!("every id comes from one of the two"),
-        }
-    };
-    // Workers take entities one at a time: a few entities hold most observations.
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut merged: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&id) = ids.get(at) else { return done };
-                        done.push((at, merge_one(id)));
-                    }
-                })
-            })
-            .collect();
-        workers.into_iter().flat_map(|worker| worker.join().expect("a merge panicked")).collect()
-    });
-    merged.sort_unstable_by_key(|(at, _)| *at);
-    ids.into_iter().zip(merged.into_iter().map(|(_, result)| result)).collect()
-}
-
-fn by_entity<T>(observations: Vec<Observation<T>>) -> IndexMap<i64, Vec<Observation<T>>> {
-    let mut grouped: IndexMap<i64, Vec<Observation<T>>> = IndexMap::new();
-    for obs in observations {
-        grouped.entry(obs.entity_id).or_default().push(obs);
-    }
-    grouped
+/// Two merged values per entity as two maps, in the same entity order.
+fn unzip<A, B>(merged: IndexMap<i64, (A, B)>) -> (IndexMap<i64, A>, IndexMap<i64, B>) {
+    merged.into_iter().map(|(id, (a, b))| ((id, a), (id, b))).unzip()
 }
 
 /// A quest's starters or finishers as exported: creatures and objects (starters also items).
@@ -190,7 +140,9 @@ fn with_quest_relations(records: Records, relations: &IndexMap<i64, QuestRelatio
     merged.into_iter().collect()
 }
 
-pub fn finalize(acc: &Accumulator, source_file_count: usize, generated_at: &str) -> Bundle {
+/// Merges every field and renders the modules. Each log of observations is read back (one segment
+/// at a time) where its field is merged; fields merged for two outputs are read once for both.
+pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) -> Result<Bundle> {
     let max = MAX_IDS;
     let header = Header {
         source_file_count,
@@ -199,28 +151,48 @@ pub fn finalize(acc: &Accumulator, source_file_count: usize, generated_at: &str)
     };
 
     let zone_or_sort = acc.zone_or_sort.aggregate();
-    let finished_by = only_defined(acc.finished_by.merge(finished_by::merge));
-    // Quest turn-in POIs are spawns of the quest's single finisher: they join its spawn observations.
-    let turn_in = turn_in_poi_spawns(&acc.turn_in_poi, &finished_by);
-    let (npc_turn_in, object_turn_in) = (by_entity(turn_in.npcs), by_entity(turn_in.objects));
+    let finished_by = only_defined(acc.finished_by.finish()?.merge(finished_by::merge)?);
+    // Quest turn-in POIs are spawns of the quest's single finisher: they join its spawn
+    // observations, after those (TS `store.groups([key, extraKey])`), in fold order.
+    let (mut npc_spawns, mut object_spawns) = (acc.npc_spawns, acc.object_spawns);
+    acc.turn_in_poi.finish()?.for_each(|poi| match turn_in_poi_spawn(&poi, &finished_by) {
+        Some(TurnInSpawn::Npc(spawn)) => npc_spawns.add([spawn]),
+        Some(TurnInSpawn::Object(spawn)) => object_spawns.add([spawn]),
+        None => Ok(()),
+    })?;
 
     let quest_level = acc.quest_level.aggregate();
-    let mut quest_xp_rows = Vec::new();
-    for (quest_id, observations) in acc.quest_xp.iter() {
-        let level = quest_level.get(&quest_id).map(|level| level.0);
-        if let (Some(xp), Some(level)) = (quest_xp::merge(observations, level), level) {
-            quest_xp_rows.push((quest_id, level, xp));
-        }
-    }
+    let quest_xp_rows: Vec<(i64, f64, f64)> = acc
+        .quest_xp
+        .finish()?
+        .merge(|observations| {
+            let level = quest_level.get(&observations[0].entity_id).map(|level| level.0);
+            quest_xp::merge(observations, level).zip(level)
+        })?
+        .into_iter()
+        .filter_map(|(quest_id, merged)| merged.map(|(xp, level)| (quest_id, level, xp)))
+        .collect();
 
-    let started_by = only_defined(acc.started_by.merge(started_by::merge));
-    let required_races = required_races(acc, &started_by);
+    let (started_by, non_npc_starter) = unzip(
+        acc.started_by
+            .finish()?
+            .merge(|observations| (started_by::merge(observations), started_by::has_non_npc_starter(observations)))?,
+    );
+    let started_by = only_defined(started_by);
+    let (friendly_to_faction, npc_reactions) = unzip(
+        acc.npc_friendly_to_faction
+            .finish()?
+            .merge(|observations| (friendly_to_faction::merge(observations), summarize_reactions(observations)))?,
+    );
+    let quest_factions = acc.quest_factions.finish()?.merge(merge_quest_factions)?;
+    let required_races = required_races(&started_by, &non_npc_starter, &npc_reactions, &quest_factions);
 
     let objective_count = acc.objective_count.aggregate();
     // Objectives only count when every objective the API reports was matched to an id.
     let quest_objectives: IndexMap<i64, objectives::QuestObjectivesValue> = acc
         .objectives
-        .merge(objectives::merge)
+        .finish()?
+        .merge(objectives::merge)?
         .into_iter()
         .filter(|(id, value)| {
             let matched = value.creatures.len() + value.objects.len() + value.items.len();
@@ -229,11 +201,13 @@ pub fn finalize(acc: &Accumulator, source_file_count: usize, generated_at: &str)
         .collect();
     let trigger_end = acc
         .trigger_end
-        .merge(|obs| trigger_end::merge(obs, zone_or_sort.get(&obs[0].entity_id).map(|zone| zone.0)));
+        .finish()?
+        .merge(|obs| trigger_end::merge(obs, zone_or_sort.get(&obs[0].entity_id).map(|zone| zone.0)))?;
     // requiredLevel never exceeds questLevel.
     let required_level: IndexMap<i64, f64> = acc
         .required_level
-        .merge(required_level::merge)
+        .finish()?
+        .merge(required_level::merge)?
         .into_iter()
         .map(|(id, required)| match quest_level.get(&id) {
             Some(level) if required > level.0 => (id, level.0),
@@ -280,7 +254,7 @@ pub fn finalize(acc: &Accumulator, source_file_count: usize, generated_at: &str)
     });
     quests.field(
         "reputationReward",
-        &only_defined(acc.reputation_reward.merge(reputation_reward::merge)),
+        &only_defined(acc.reputation_reward.finish()?.merge(reputation_reward::merge)?),
         |rewards| Js::Array(rewards.iter().map(|&(faction, amount)| Js::nums([faction, amount])).collect()),
     );
 
@@ -296,11 +270,13 @@ pub fn finalize(acc: &Accumulator, source_file_count: usize, generated_at: &str)
         }
     }
 
-    let npc_level = only_defined(acc.npc_level.merge(level::merge));
-    let npc_spawns = without_spawn_anywhere(merge_with_extra(&acc.npc_spawns, &npc_turn_in, |id, obs| {
-        spawns_merge::merge_spawns(obs, quest_npc_ids.contains(&id))
-    }));
-    let npc_zones = without_spawn_anywhere(merge_with_extra(&acc.npc_spawns, &npc_turn_in, |_, obs| spawns_merge::merge_zone_id(obs)));
+    let npc_level = only_defined(acc.npc_level.finish()?.merge(level::merge)?);
+    let (npc_spawns, npc_zones) = unzip(
+        npc_spawns
+            .finish()?
+            .merge_parallel(|id, obs| (spawns_merge::merge_spawns(obs, quest_npc_ids.contains(&id)), spawns_merge::merge_zone_id(obs)))?,
+    );
+    let (npc_spawns, npc_zones) = (without_spawn_anywhere(npc_spawns), without_spawn_anywhere(npc_zones));
     let mut npcs = Records::default();
     npcs.field("name", &acc.npc_name.aggregate_newest(), |name| Js::str(name));
     // "" means the NPC has no subname, which is Questie's default.
@@ -315,24 +291,22 @@ pub fn finalize(acc: &Accumulator, source_file_count: usize, generated_at: &str)
     npcs.field("maxLevel", &npc_level, |range| Js::Num(range.max));
     npcs.field("spawns", &npc_spawns, |spawns| zone_coordinates(spawns.iter().cloned()));
     npcs.field("zoneID", &npc_zones, |zone| Js::Num(*zone));
-    npcs.field(
-        "friendlyToFaction",
-        &only_defined(acc.npc_friendly_to_faction.merge(friendly_to_faction::merge)),
-        |factions| Js::str(*factions),
-    );
-    npcs.field("rank", &only_defined(acc.npc_rank.merge(rank::merge)), |rank| Js::Num(*rank as f64));
+    npcs.field("friendlyToFaction", &only_defined(friendly_to_faction), |factions| Js::str(*factions));
+    npcs.field("rank", &only_defined(acc.npc_rank.finish()?.merge(rank::merge)?), |rank| Js::Num(*rank as f64));
 
     let mut items = Records::default();
     items.field("name", &acc.item_name.aggregate_newest(), |name| Js::str(name));
-    let npc_drops = drops_merge::without_world_drops(acc.npc_drops.merge(drops_merge::merge_npc_drops));
-    let object_drops = drops_merge::without_world_drops(acc.object_drops.merge(drops_merge::merge_object_drops));
+    let npc_drops = drops_merge::without_world_drops(acc.npc_drops.finish()?.merge(drops_merge::merge_npc_drops)?);
+    let object_drops = drops_merge::without_world_drops(acc.object_drops.finish()?.merge(drops_merge::merge_object_drops)?);
     items.field("npcDrops", &npc_drops, |drops| ids(drops));
     items.field("objectDrops", &object_drops, |drops| ids(drops));
 
-    let object_spawns = merge_with_extra(&acc.object_spawns, &object_turn_in, |id, obs| {
-        object_spawns_merge::merge_spawns(obs, quest_object_ids.contains(&id))
-    });
-    let object_zones = merge_with_extra(&acc.object_spawns, &object_turn_in, |_, obs| object_spawns_merge::merge_zone_id(obs));
+    let (object_spawns, object_zones) = unzip(object_spawns.finish()?.merge_parallel(|id, obs| {
+        (
+            object_spawns_merge::merge_spawns(obs, quest_object_ids.contains(&id)),
+            object_spawns_merge::merge_zone_id(obs),
+        )
+    })?);
     let mut objects = Records::default();
     objects.field("name", &acc.object_name.aggregate_agreed_or_uncontested(), |name| Js::str(name));
     objects.field("spawns", &object_spawns, |spawns| zone_coordinates(spawns.iter().cloned()));
@@ -369,7 +343,7 @@ pub fn finalize(acc: &Accumulator, source_file_count: usize, generated_at: &str)
     }
     let (npc_relations, object_relations) = invert_quest_relations(&exported_relations);
 
-    Bundle {
+    Ok(Bundle {
         modules: vec![
             (
                 "foreverNpcTraces.lua",
@@ -400,7 +374,7 @@ pub fn finalize(acc: &Accumulator, source_file_count: usize, generated_at: &str)
             ("xpDB-traces.lua", write_quest_xp(&quest_xp_rows, &header)),
         ],
         lookups: finalize_lookups(&acc.lookups),
-    }
+    })
 }
 
 type Ids<'r> = (&'r Vec<i64>, &'r Vec<i64>);
@@ -435,18 +409,20 @@ fn relations_to_new_entities(starters: Option<Ids>, finishers: Option<Ids>, max:
 
 /// requiredRaces from the factions that saw each quest, the reactions of its NPC starters, and
 /// the factions that saw the other quests of those starters.
-fn required_races(acc: &Accumulator, started_by: &IndexMap<i64, started_by::StartedByValue>) -> IndexMap<i64, u64> {
-    let non_npc_starter = acc.started_by.merge(started_by::has_non_npc_starter);
-    let npc_reactions = acc.npc_friendly_to_faction.merge(summarize_reactions);
-    let quest_factions = acc.quest_factions.merge(merge_quest_factions);
+fn required_races(
+    started_by: &IndexMap<i64, started_by::StartedByValue>,
+    non_npc_starter: &IndexMap<i64, bool>,
+    npc_reactions: &IndexMap<i64, ReactionSummary>,
+    quest_factions: &IndexMap<i64, IndexSet<Faction>>,
+) -> IndexMap<i64, u64> {
     let mut factions_by_starter: IndexMap<i64, IndexMap<i64, &IndexSet<Faction>>> = IndexMap::new();
-    for (&quest_id, factions) in &quest_factions {
+    for (&quest_id, factions) in quest_factions {
         for &npc_id in started_by.get(&quest_id).map(|s| s.creatures.as_slice()).unwrap_or_default() {
             factions_by_starter.entry(npc_id).or_default().insert(quest_id, factions);
         }
     }
     let mut required_races = IndexMap::new();
-    for (&quest_id, seen_factions) in &quest_factions {
+    for (&quest_id, seen_factions) in quest_factions {
         let starters = started_by.get(&quest_id);
         let npc_starters: Vec<ReactionSummary> = match starters {
             Some(s) if non_npc_starter.get(&quest_id) != Some(&true) => {
@@ -555,13 +531,14 @@ fn finalize_lookups(acc: &LookupAccumulator) -> Vec<(&'static str, Vec<(String, 
 mod tests {
     use super::*;
     use crate::aggregate::SessionScalars;
-    use crate::observation::{Confidence, Localized};
+    use crate::observation::{Confidence, Localized, Observation};
     use crate::observe::StagedSession;
     use crate::observers::item::npc_drops::NpcDrop;
     use crate::observers::item::object_drops::ObjectDrop;
     use crate::observers::npc::friendly_to_faction::FactionReactionValue;
     use crate::observers::quest::finished_by::FinishedByFinisher;
     use crate::observers::quest::started_by::StartedByStarter;
+    use crate::observers::quest::turn_in_poi::TurnInPoiValue;
     use crate::observers::spawn::{SpawnObservation, SpawnToken};
 
     const QUEST: i64 = 96659;
@@ -572,11 +549,12 @@ mod tests {
 
     /// Folds one staged session per entry, in order, and renders the output modules.
     fn finalized(sessions: Vec<StagedSession>) -> Bundle {
-        let mut acc = Accumulator::default();
+        let spill = crate::test_support::TempDir::new("finalize-spill");
+        let mut acc = Accumulator::create(&spill.0, crate::spilled::SEGMENT_BYTES).unwrap();
         for staged in sessions {
-            acc.add(staged);
+            acc.add(staged).unwrap();
         }
-        finalize(&acc, 1, "test")
+        finalize(acc, 1, "test").unwrap()
     }
 
     fn module<'b>(bundle: &'b Bundle, name: &str) -> &'b str {
@@ -635,6 +613,40 @@ mod tests {
         assert!(starter.contains("[npcKeys.questStarts_add] = {96659}"), "{starter}");
         assert_eq!(record(npcs, 20002), None);
         assert_eq!(record(npcs, 20003), None);
+    }
+
+    #[test]
+    fn a_turn_in_poi_joins_the_spawns_of_its_quests_single_finisher() {
+        // Five sessions agree that NPC 20003 finishes QUEST. One also showed the quest's turn-in
+        // POI, another saw 20003 from a distance (target). A questpoi overrules a target.
+        let mut sessions: Vec<StagedSession> = (0..5)
+            .map(|_| StagedSession {
+                finished_by: vec![obs(QUEST, FinishedByFinisher::Creature(20003))],
+                ..StagedSession::default()
+            })
+            .collect();
+        sessions[1].turn_in_poi = vec![obs(
+            QUEST,
+            TurnInPoiValue {
+                zone_id: 1519.0,
+                x: 45.5,
+                y: 60.25,
+            },
+        )];
+        sessions[3].npc_spawns = vec![obs(
+            20003,
+            SpawnObservation {
+                zone_id: 12.0,
+                x: 10.0,
+                y: 20.0,
+                token: SpawnToken::Target,
+            },
+        )];
+        let bundle = finalized(sessions);
+        let finisher = record(module(&bundle, "foreverNpcTraces.lua"), 20003).expect("the finisher's record");
+        let spawns = finisher.lines().find(|line| line.contains("[npcKeys.spawns]")).expect("spawns");
+        assert!(spawns.contains("[1519]={{45.5,60.25}}"), "{finisher}");
+        assert!(!spawns.contains("[12]="), "{finisher}");
     }
 
     /// Five sessions in which the Alliance saw `QUEST`, started by NPC 20001, which was hostile

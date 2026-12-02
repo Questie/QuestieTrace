@@ -21,13 +21,21 @@ use std::time::Instant;
 
 const USAGE: &str = "\
 Usage: corrections-extractor-rs [--trace-data DIR] [--output DIR] [--sample PERCENT] [--threads N]
+                                [--spill-dir DIR] [--spill-segment-mib N]
 
   --trace-data DIR   trace-data checkout (default: $TRACE_DATA_DIR)
   --output DIR       where the modules go (default: output, or output/sample-<PERCENT>)
   --sample PERCENT   only this percentage of submissions, the same ones every run
                      (default: $EXTRACT_SAMPLE)
   --threads N        decoding threads (default: one per core)
-  --stats            log approximately how much memory the fold holds per field";
+  --stats            log approximately how much memory the fold holds per field
+  --spill-dir DIR    where the observations are written while the run lasts: about 50 KB per
+                     submission, plus a copy of the largest field while it is split. It must be
+                     missing, empty or left by a stopped run; it is emptied at the end
+                     (default: the output directory's name plus .spill, beside it)
+  --spill-segment-mib N
+                     MiB of a field's observations merged at a time: memory follows it, at a
+                     few times as much (default: 256)";
 
 struct Args {
     trace_data: PathBuf,
@@ -35,6 +43,8 @@ struct Args {
     sample_percent: Option<f64>,
     threads: Option<usize>,
     stats: bool,
+    spill_dir: Option<PathBuf>,
+    segment_mib: Option<u64>,
 }
 
 fn parse_sample(value: &str) -> Result<f64, String> {
@@ -54,6 +64,8 @@ fn parse_args() -> Result<Args, String> {
     };
     let mut threads = None;
     let mut stats = false;
+    let mut spill_dir = None;
+    let mut segment_mib = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -66,6 +78,13 @@ fn parse_args() -> Result<Args, String> {
                 threads = Some(raw.parse().map_err(|_| format!("--threads must be a whole number (got \"{raw}\")"))?);
             }
             "--stats" => stats = true,
+            "--spill-dir" => spill_dir = Some(PathBuf::from(value()?)),
+            "--spill-segment-mib" => {
+                let raw = value()?;
+                // Kept in MiB, so that it converts to bytes without overflowing.
+                let mib = raw.parse::<u64>().ok().filter(|&mib| (1..=1 << 30).contains(&mib));
+                segment_mib = Some(mib.ok_or_else(|| format!("--spill-segment-mib must be a whole number from 1 to 1073741824 (got \"{raw}\")"))?);
+            }
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("Unknown argument {other}\n\n{USAGE}")),
         }
@@ -82,7 +101,19 @@ fn parse_args() -> Result<Args, String> {
         sample_percent,
         threads,
         stats,
+        spill_dir,
+        segment_mib,
     })
+}
+
+/// `<output>.spill` beside the output directory: on the same disk, and never inside the output.
+fn default_spill_dir(output: &std::path::Path) -> Result<PathBuf, String> {
+    let name = output
+        .file_name()
+        .ok_or_else(|| format!("{} has no name to put the spill directory beside: set --spill-dir", output.display()))?;
+    let mut spill = name.to_owned();
+    spill.push(".spill");
+    Ok(output.with_file_name(spill))
 }
 
 fn main() -> ExitCode {
@@ -96,6 +127,13 @@ fn main() -> ExitCode {
         }
     };
     let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let spill_dir = match args.spill_dir.clone().map_or_else(|| default_spill_dir(&args.output), Ok) {
+        Ok(dir) => dir,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let started = Instant::now();
     let options = Options {
         trace_data: args.trace_data,
@@ -103,6 +141,8 @@ fn main() -> ExitCode {
         sample_percent: args.sample_percent,
         threads,
         stats: args.stats,
+        spill_dir,
+        segment_bytes: args.segment_mib.map_or(corrections::spilled::SEGMENT_BYTES, |mib| mib << 20),
     };
     match run(&options, &|line| eprintln!("{line}")) {
         Ok(meta) => {

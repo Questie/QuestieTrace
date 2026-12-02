@@ -101,6 +101,7 @@ dependencies = [
  "ryu-js",
  "serde",
  "serde_json",
+ "spill",
  "trace-data",
  "trace-pack",
 ]
