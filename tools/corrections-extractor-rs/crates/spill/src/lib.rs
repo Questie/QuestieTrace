@@ -1,7 +1,13 @@
-//! Values as compact bytes ([`codec`]), shared by the tools that write records to disk: the
-//! relations episode store and ingest's spill files.
+//! Records written to disk by the tools that process more than fits in memory.
+//!
+//! - [`codec`]: values as compact bytes, field by field (the relations episode store and ingest's
+//!   spill files use it).
+//! - [`log`]: values appended under a key, read back grouped by key one bounded segment at a
+//!   time, in the order the keys were first appended.
 
-mod codec;
+pub mod codec;
+pub mod log;
 
 pub use anyhow::{Error, Result};
 pub use codec::{read_varint, write_varint, Decode, Encode, Input};
+pub use log::{KeyedLog, WrittenLog};
