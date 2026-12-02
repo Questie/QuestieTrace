@@ -273,22 +273,18 @@ describe("extractAll (quest/item/object entities)", () => {
     const sawQuest = (count: number, races: number[], classes: number[], quest = QUEST) =>
       Array.from({ length: count }, (_, i) => character(`saw-${quest}-${i}`, races[i % races.length], classes[i % classes.length], true, quest));
 
-    it("should export the classes seen when the others were expected often but never seen", () => {
-      const questFixes = run(sawQuest(40, [HUMAN, ORC, DWARF, UNDEAD], [MAGE]));
+    it("should export the classes seen and every race when both factions saw the quest", () => {
+      const questFixes = run(sawQuest(4, [HUMAN, ORC, DWARF, UNDEAD], [MAGE]));
 
       expect(questFixes).toContain("[questKeys.requiredClasses] = 128,");
       expect(questFixes).toContain("[questKeys.requiredRaces] = 0,");
     });
 
-    it("should export the races of an Undead Paladin quest", () => {
-      const questFixes = run(sawQuest(80, [UNDEAD], [PALADIN]));
+    it("should export the Horde and Paladins for a quest a single Undead Paladin saw", () => {
+      const questFixes = run(sawQuest(1, [UNDEAD], [PALADIN]));
 
-      expect(questFixes).toContain("[questKeys.requiredRaces] = 16,");
+      expect(questFixes).toContain("[questKeys.requiredRaces] = 8589934770,");
       expect(questFixes).toContain("[questKeys.requiredClasses] = 2,");
-    });
-
-    it("should export nothing for a quest seen fewer than 20 times", () => {
-      expect(run(sawQuest(19, [UNDEAD], [PALADIN]))).not.toMatch(/requiredRaces|requiredClasses/);
     });
 
     it("should export nothing for quests known from Classic", () => {

@@ -44,7 +44,7 @@ import { writeQuestieCorrectionsLua, writeQuestieDynamicCorrectionsLua } from ".
 import { isFactionSplit, mergeByFaction, type FactionValues } from "./merge/quest/factionSplit";
 import { writeQuestXpLua } from "./schema/quest-xp-writer";
 import {mergeRequiredLevel} from './merge/quest/requiredLevel';
-import { CharacterPopulation, mergeCharacterRequirements, type CharacterCounts, type CharacterRequirements } from "./merge/quest/characterRequirements";
+import { mergeCharacterRequirements, type CharacterCounts, type CharacterRequirements } from "./merge/quest/characterRequirements";
 import type { CharacterValue } from "./observers/quest/questCharacters";
 import type { ObjectiveMatch } from "./observers/quest/objectives";
 import type { Faction } from "./observers/npc/friendlyToFaction";
@@ -309,13 +309,12 @@ function characterCounts(groups: Map<string, ScalarGroup<CharacterValue>>): Char
 function mergeAllCharacterRequirements(
   questCharacters: ScalarSummary<CharacterValue>,
   characterLevels: ScalarSummary<CharacterValue>,
-  questLevels: Map<number, Fact<number>>,
 ): Map<number, Fact<CharacterRequirements>> {
-  const population = new CharacterPopulation(new Map([...characterLevels].map(([level, groups]) => [level, characterCounts(groups)])));
+  const playedClasses = new Set([...characterLevels.values()].flatMap((groups) => [...groups.values()].map((group) => group.value[1])));
   const facts = new Map<number, Fact<CharacterRequirements>>();
   for (const [questId, groups] of questCharacters) {
     const sightings = characterCounts(groups);
-    const value = mergeCharacterRequirements(sightings, population, questLevels.get(questId)?.value);
+    const value = mergeCharacterRequirements(sightings, playedClasses);
     const observationCount = [...sightings.values()].reduce((sum, count) => sum + count, 0);
     facts.set(questId, { entityId: questId, value, confidence: "high", observationCount, alternativeCount: 0 });
   }
@@ -423,7 +422,7 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
     if (fact.value !== undefined) questXpRows.set(questId, { level: questLevelFacts.get(questId)!.value, xp: fact.value });
   }
   const startedByFacts = onlyDefinedFacts(field("startedBy", mergeStartedBy));
-  const characterRequirements = mergeAllCharacterRequirements(scalars.questCharacters, scalars.characterLevels, questLevelFacts);
+  const characterRequirements = mergeAllCharacterRequirements(scalars.questCharacters, scalars.characterLevels);
   const covered = withAllObjectivesCovered(
     withObjectives(field("objectives", mergeObjectivesWithCompletions, "triggerEnd")),
     onlyDefinedFacts(

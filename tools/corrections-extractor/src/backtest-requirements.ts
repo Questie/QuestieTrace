@@ -1,14 +1,14 @@
-// Backtests requiredRaces / requiredClasses against Questie's Classic quest data, for a grid of
-// thresholds (merge/quest/characterRequirements.ts). Uses the observations of a store written by a
-// run (its views.sql) and the Classic quests Forever players also do, whose masks Classic knows.
+// Backtests requiredRaces / requiredClasses (merge/quest/characterRequirements.ts) against Questie's
+// Classic quest data. Uses the observations of a store written by a run (its views.sql) and the
+// Classic quests Forever players also do, whose masks Classic knows.
 //
 //   npm run backtest:requirements -- <store dir> [classicQuestDB.lua]
 //
-// Reads the Classic quest data with lua5.1. Prints, per rule and threshold combination, how many quests got a
-// decision and how many of them excluded a race or class Classic allows (wrong exclusions hide a
-// quest from characters who can take it), next to the restrictions they missed. Characters are
-// counted as distinct contributors, as the merge does. Profession quests (Classic requiredSkill) are
-// left out: Forever ties them to the classes that can wear what they make, which Classic does not.
+// Reads the Classic quest data with lua5.1. Prints, overall and by how many distinct contributors saw
+// a quest, how many quests hide a race/class combination Classic allows (characters cannot see a
+// quest they can take), how many allow one it excludes, and how many class quests get exactly
+// Classic's classes. Profession quests (Classic requiredSkill) are left out: Forever ties them to the
+// classes that can wear what they make, which Classic does not.
 
 import { DuckDBInstance } from "@duckdb/node-api";
 import { execFileSync } from "child_process";
@@ -16,28 +16,14 @@ import { readFileSync } from "fs";
 import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 import { MAX_IDS } from "./extract";
-import {
-  CharacterPopulation,
-  DEFAULT_THRESHOLDS,
-  mergeCharacterRequirements,
-  type CharacterCounts,
-  type CharacterRequirements,
-  type RequirementRule,
-  type RequirementThresholds,
-} from "./extract/merge/quest/characterRequirements";
+import { mergeCharacterRequirements, type CharacterCounts, type CharacterRequirements } from "./extract/merge/quest/characterRequirements";
 import { scoreRequirements, type RequirementTruth } from "./backtest/requirements";
 
 const toolDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const storeDir = resolve(process.argv[2] ?? resolve(toolDir, "../../../trace-session-store"));
 const classicQuestDb = resolve(process.argv[3] ?? resolve(toolDir, "../classic-data/classicQuestDB.lua"));
 
-const GRID = {
-  minSightings: [10, 20, 50, 100],
-  expectedMin: [3, 5, 8, 12, 20],
-  levelBand: [3, 5, 10],
-};
-
-async function readStore(): Promise<{ sightings: Map<number, CharacterCounts>; population: CharacterPopulation; questLevels: Map<number, number> }> {
+async function readStore(): Promise<{ sightings: Map<number, CharacterCounts>; played: Array<[number, number]> }> {
   const connection = await (await DuckDBInstance.create(":memory:")).connect();
   process.chdir(storeDir);
   await connection.run(readFileSync("views.sql", "utf8"));
@@ -58,21 +44,11 @@ async function readStore(): Promise<{ sightings: Map<number, CharacterCounts>; p
     }
     return map;
   };
-  const questLevels = new Map<number, number>();
-  for (const row of await rows("questLevel")) {
-    // The level most observations agree on.
-    const entity = Number(row.entity);
-    const level = Number(JSON.parse(row.value as string));
-    const best = questLevels.get(-entity) ?? 0;
-    if (Number(row.n) > best) {
-      questLevels.set(entity, level);
-      questLevels.set(-entity, Number(row.n));
-    }
-  }
+  const played = new Set<string>();
+  for (const counts of byEntity(await rows("characterLevels")).values()) for (const [key, count] of counts) if (count > 0) played.add(key);
   return {
     sightings: byEntity(await rows("questCharacters")),
-    population: new CharacterPopulation(byEntity(await rows("characterLevels"))),
-    questLevels,
+    played: [...played].map((key) => key.split(":").map(Number) as [number, number]),
   };
 }
 
@@ -91,30 +67,27 @@ function readClassicTruth(): Map<number, RequirementTruth> {
   return truth;
 }
 
-const { sightings, population, questLevels } = await readStore();
+const { sightings, played } = await readStore();
 const truth = readClassicTruth();
 const classicQuests = [...sightings].filter(([questId]) => questId <= MAX_IDS.quest && truth.has(questId));
-console.log(`${classicQuests.length} Classic quests with sightings (profession quests left out), ${population.levels.size} character levels`);
-console.log("rule minSightings expectedMin levelBand | decided | races: ok faction wrong missed | classes: ok wrong missed | wrong exclusions");
+const playedClasses = new Set(played.map(([, classId]) => classId));
+const classQuests = classicQuests.filter(([questId]) => truth.get(questId)!.classes !== 0).length;
+console.log(`${classicQuests.length} Classic quests with sightings (profession quests left out), ${classQuests} of them class quests`);
+console.log("contributors | decided | hiding: quests byRace byClass | too wide | class quests restricted exactly | hiding examples");
 
-function report(rule: RequirementRule, thresholds: RequirementThresholds): void {
-  const results = new Map<number, CharacterRequirements>(
-    classicQuests.map(([questId, counts]) => [questId, mergeCharacterRequirements(counts, population, questLevels.get(questId), { ...thresholds, rule })]),
-  );
-  const score = scoreRequirements(results, truth);
-  const { races, classes } = score;
+const contributors = (counts: CharacterCounts) => [...counts.values()].reduce((sum, count) => sum + count, 0);
+for (const [label, min, max] of [
+  ["all", 1, Infinity],
+  ["1-9", 1, 9],
+  ["10-19", 10, 19],
+  ["20-49", 20, 49],
+  ["50-99", 50, 99],
+  ["100+", 100, Infinity],
+] as const) {
+  const quests = classicQuests.filter(([, counts]) => contributors(counts) >= min && contributors(counts) <= max);
+  const results = new Map<number, CharacterRequirements>(quests.map(([questId, counts]) => [questId, mergeCharacterRequirements(counts, playedClasses)]));
+  const score = scoreRequirements(results, truth, played);
   console.log(
-    `${rule} ${thresholds.minSightings} ${thresholds.expectedMin} ${thresholds.levelBand} | ${score.decided} | ${races.correct} ${races.factionNarrowed} ${races.wrongExclusion} ${races.missed}` +
-      ` | ${classes.correct} ${classes.wrongExclusion} ${classes.missed} | ${score.wrongExclusionIds.slice(0, 8).join(" ")}`,
+    `${label} | ${score.decided} | ${score.hiding} ${score.hidingByRace} ${score.hidingByClass} | ${score.tooWide} | ${score.classRestricted} | ${score.hidingIds.slice(0, 10).join(" ")}`,
   );
 }
-
-for (const rule of ["expected", "allowedRaces"] as const) {
-  for (const minSightings of GRID.minSightings) {
-    for (const expectedMin of GRID.expectedMin) {
-      for (const levelBand of GRID.levelBand) report(rule, { minSightings, expectedMin, levelBand });
-    }
-  }
-}
-// Only minSightings matters for what was seen.
-for (const minSightings of [...GRID.minSightings, 200, 500]) report("seen", { ...DEFAULT_THRESHOLDS, minSightings });

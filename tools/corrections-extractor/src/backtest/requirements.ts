@@ -1,5 +1,7 @@
 // Scores requiredRaces / requiredClasses decided from traces against Questie's Classic quest data,
-// for the Classic quests Forever players also do (see backtest-requirements.ts).
+// for the Classic quests Forever players also do (see backtest-requirements.ts). Judged by
+// combination: what matters in game is which race/class combinations the two masks together let
+// take a quest, not each mask alone (a Tauren quest that leaves out Mages hides it from no one).
 
 import type { CharacterRequirements } from "../extract/merge/quest/characterRequirements";
 
@@ -13,67 +15,61 @@ export interface RequirementTruth {
 export interface RequirementScore {
   /** Quests something was decided for that Classic knows. */
   decided: number;
-  races: {
-    correct: number;
-    /** A quest Classic allows to every race limited to the races of one faction: acceptable, as only that faction goes there. */
-    factionNarrowed: number;
-    /** A race Classic allows excluded: hides the quest from characters who can take it. */
-    wrongExclusion: number;
-    /** A race Classic excludes allowed. */
-    missed: number;
-  };
-  classes: { correct: number; wrongExclusion: number; missed: number };
-  /** Quest IDs of the wrong exclusions, for review. */
-  wrongExclusionIds: number[];
+  /** Quests hiding a combination characters play that Classic allows: they cannot see a quest they can take. */
+  hiding: number;
+  /** Of them, quests hiding such a combination by its race, or by its class. */
+  hidingByRace: number;
+  hidingByClass: number;
+  /** Quests allowing a combination characters play that Classic excludes. */
+  tooWide: number;
+  /** Class-restricted Classic quests restricted to exactly Classic's classes. */
+  classRestricted: number;
+  /** Quest IDs that hide a combination, for review. */
+  hidingIds: number[];
 }
 
-const CLASSIC_RACES = 255;
-const CLASSIC_ALLIANCE = 77;
-const CLASSIC_HORDE = 178;
+/** Classic's race bits (Skyborne's bits 32 and 33 have no Classic race). */
+const CLASSIC_RACE_BITS: Record<number, number> = { 1: 1, 2: 2, 3: 4, 4: 8, 5: 16, 6: 32, 7: 64, 8: 128 };
 const CLASSIC_CLASSES = 1503;
-const SKYBORNE_BITS = 2 ** 32;
 
-/** The Classic races of a race mask; Skyborne's bits 32 and 33 have no Classic race. */
-function classicRaces(mask: number): number {
-  return mask === 0 ? CLASSIC_RACES : (mask % SKYBORNE_BITS) & CLASSIC_RACES;
-}
+const allows = (mask: number | undefined, bit: number) => mask === undefined || mask === 0 || Math.floor(mask / bit) % 2 === 1;
 
-export function scoreRequirements(results: Map<number, CharacterRequirements>, truth: Map<number, RequirementTruth>): RequirementScore {
-  const score: RequirementScore = {
-    decided: 0,
-    races: { correct: 0, factionNarrowed: 0, wrongExclusion: 0, missed: 0 },
-    classes: { correct: 0, wrongExclusion: 0, missed: 0 },
-    wrongExclusionIds: [],
-  };
+/**
+ * @param played the race/class combinations characters play
+ */
+export function scoreRequirements(
+  results: Map<number, CharacterRequirements>,
+  truth: Map<number, RequirementTruth>,
+  played: Array<[raceId: number, classId: number]>,
+): RequirementScore {
+  const score: RequirementScore = { decided: 0, hiding: 0, hidingByRace: 0, hidingByClass: 0, tooWide: 0, classRestricted: 0, hidingIds: [] };
   for (const [questId, result] of results) {
     const known = truth.get(questId);
     if (!known || (result.requiredRaces === undefined && result.requiredClasses === undefined)) continue;
     score.decided++;
-    let wrong = false;
-
-    if (result.requiredRaces !== undefined) {
-      const ours = classicRaces(result.requiredRaces);
-      const allowed = classicRaces(known.races);
-      if (allowed & ~ours) {
-        if (known.races === 0 && (ours === CLASSIC_ALLIANCE || ours === CLASSIC_HORDE)) score.races.factionNarrowed++;
-        else {
-          score.races.wrongExclusion++;
-          wrong = true;
-        }
-      } else if (ours & ~allowed) score.races.missed++;
-      else score.races.correct++;
+    let byRace = false;
+    let byClass = false;
+    let tooWide = false;
+    for (const [raceId, classId] of played) {
+      const raceBit = CLASSIC_RACE_BITS[raceId];
+      if (raceBit === undefined) continue;
+      const classBit = 2 ** (classId - 1);
+      const classic = allows(known.races, raceBit) && allows(known.classes, classBit);
+      const oursRace = allows(result.requiredRaces, raceBit);
+      const oursClass = allows(result.requiredClasses, classBit);
+      if (classic && !oursRace) byRace = true;
+      else if (classic && !oursClass) byClass = true;
+      else if (!classic && oursRace && oursClass) tooWide = true;
     }
-
-    if (result.requiredClasses !== undefined) {
-      const ours = result.requiredClasses === 0 ? CLASSIC_CLASSES : result.requiredClasses;
-      const allowed = known.classes === 0 ? CLASSIC_CLASSES : known.classes;
-      if (allowed & ~ours) {
-        score.classes.wrongExclusion++;
-        wrong = true;
-      } else if (ours & ~allowed) score.classes.missed++;
-      else score.classes.correct++;
+    if (byRace || byClass) {
+      score.hiding++;
+      score.hidingIds.push(questId);
     }
-    if (wrong) score.wrongExclusionIds.push(questId);
+    if (byRace) score.hidingByRace++;
+    if (byClass) score.hidingByClass++;
+    if (tooWide) score.tooWide++;
+    const ourClasses = result.requiredClasses;
+    if (known.classes !== 0 && ourClasses !== undefined && ourClasses !== 0 && (ourClasses & CLASSIC_CLASSES) === known.classes) score.classRestricted++;
   }
   return score;
 }
