@@ -276,15 +276,15 @@ describe("extractAll (quest/item/object entities)", () => {
     it("should export the classes seen and every race when both factions saw the quest", () => {
       const questFixes = run(sawQuest(4, [HUMAN, ORC, DWARF, UNDEAD], [MAGE]));
 
-      expect(questFixes).toContain("[questKeys.requiredClasses] = 128,");
-      expect(questFixes).toContain("[questKeys.requiredRaces] = 0,");
+      expect(questFixes).toContain("[questKeys.requiredClasses] = classIDs.MAGE,");
+      expect(questFixes).toContain("[questKeys.requiredRaces] = raceIDs.NONE,");
     });
 
     it("should export the Horde and Paladins for a quest a single Undead Paladin saw", () => {
       const questFixes = run(sawQuest(1, [UNDEAD], [PALADIN]));
 
-      expect(questFixes).toContain("[questKeys.requiredRaces] = 8589934770,");
-      expect(questFixes).toContain("[questKeys.requiredClasses] = 2,");
+      expect(questFixes).toContain("[questKeys.requiredRaces] = raceIDs.ALL_HORDE,");
+      expect(questFixes).toContain("[questKeys.requiredClasses] = classIDs.PALADIN,");
     });
 
     it("should export nothing for quests known from Classic", () => {

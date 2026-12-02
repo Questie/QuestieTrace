@@ -59,8 +59,8 @@ end
 | `finishedBy` | `questKeys.finishedBy_add` | table | **Positional:** `{creatures[], objects[]}` |
 | `questStarts` | `questKeys.questStarts_add` | table | Quest IDs this quest starts (breadcrumbs) |
 | `questEnds` | `questKeys.questEnds_add` | table | Quest IDs this quest finishes |
-| `requiredRaces` | `questKeys.requiredRaces` | bitmask | Required races |
-| `requiredClasses` | `questKeys.requiredClasses` | bitmask | Required classes |
+| `requiredRaces` | `questKeys.requiredRaces` | bitmask, written as `raceIDs` names (`raceIDs.ALL_HORDE`, `raceIDs.SKYBORNE_ALLIANCE + raceIDs.SKYBORNE_HORDE`) | Required races |
+| `requiredClasses` | `questKeys.requiredClasses` | bitmask, written as `classIDs` names (`classIDs.NONE`, `classIDs.WARRIOR + classIDs.MAGE`) | Required classes |
 | `preQuestGroup` | `questKeys.preQuestGroup` | table | Group prerequisites |
 | `preQuestSingle` | `questKeys.preQuestSingle` | table | Single prerequisites |
 | `childQuests` | `questKeys.childQuests` | table | Child quests |
