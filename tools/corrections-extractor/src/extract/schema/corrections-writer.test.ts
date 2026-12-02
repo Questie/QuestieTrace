@@ -344,6 +344,8 @@ describe("writeQuestieDynamicCorrectionsLua", () => {
         "-- Dynamic Corrections: the values of the player's faction, where Alliance and Horde differ.",
         "function ForeverQuestDynamicTraces:LoadDynamic()",
         "    local questKeys = QuestieDB.questKeys",
+        "    local raceIDs = QuestieDB.raceKeys",
+        "    local classIDs = QuestieDB.classKeys",
         "",
         "    local questFixesHorde = {",
         "        [94212] = {",
