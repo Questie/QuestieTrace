@@ -24,7 +24,7 @@
 //! requires is folded into that one (Questie lists only the direct step).
 
 use super::attribute::{attribute, Explanations, Share, SharesByCharacter};
-use super::blocked::{BlockKind, BlockedQuest, Explanation};
+use super::blocked::{BlockKind, BlockedMoment, BlockedQuest, Explanation};
 use super::locality::{LocalReason, Locality};
 use super::offers::{OfferIndex, QuestOffers};
 use super::params::AbsenceParams;
@@ -33,9 +33,10 @@ use crate::eligibility::is_forever_quest_id;
 use crate::model::{QuestCatalog, QuestId, RelationCandidate, RelationField};
 use crate::signals::CharacterId;
 use crate::text::to_fixed;
+use anyhow::Result;
 use indexmap::{IndexMap, IndexSet};
-use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashSet};
+use spill::WrittenLog;
 
 struct Edge {
     quest_id: QuestId,
@@ -50,36 +51,38 @@ struct Edge {
     note: String,
 }
 
-/// Every blocked quest's candidates. Quests are independent of each other, so they are classified
-/// side by side.
+/// Every blocked quest's candidates, read one segment of `moments` at a time. Quests are
+/// independent of each other, so they are classified side by side. A quest whose every block went
+/// unexplained has no moments, so no suspects and no candidates.
 pub fn classify(
     blocked_quests: &IndexMap<QuestId, BlockedQuest, FxBuildHasher>,
+    moments: &WrittenLog<QuestId, BlockedMoment>,
+    segment_bytes: u64,
     index: &OfferIndex,
     locality: &Locality,
     catalog: &QuestCatalog,
     params: &AbsenceParams,
-) -> Vec<RelationCandidate> {
-    let quests: Vec<(&QuestId, &BlockedQuest)> = blocked_quests.iter().collect();
-    let by_quest: Vec<Vec<RelationCandidate>> = quests
-        .par_iter()
-        .map(|&(&quest_id, blocked)| classify_quest(quest_id, blocked, index, locality, catalog, params))
-        .collect();
-    let mut candidates: Vec<RelationCandidate> = by_quest.into_iter().flatten().collect();
+) -> Result<Vec<RelationCandidate>> {
+    let by_quest = moments.merge_parallel(segment_bytes, |&quest_id, moments| {
+        classify_quest(quest_id, &blocked_quests[&quest_id], &moments, index, locality, catalog, params)
+    })?;
+    let mut candidates: Vec<RelationCandidate> = by_quest.into_iter().flat_map(|(_, found)| found).collect();
     candidates.sort_by_key(RelationCandidate::canonical_order);
-    candidates
+    Ok(candidates)
 }
 
 /// One blocked quest's candidates, in the order its edges are found.
 fn classify_quest(
     quest_id: QuestId,
     blocked: &BlockedQuest,
+    moments: &[BlockedMoment],
     index: &OfferIndex,
     locality: &Locality,
     catalog: &QuestCatalog,
     params: &AbsenceParams,
 ) -> Vec<RelationCandidate> {
     let offers = &index.quests[&quest_id];
-    let explanations = attribute(blocked, params);
+    let explanations = attribute(moments, params);
     let edges = suspects_of(&explanations, index, catalog)
         .into_iter()
         .flat_map(|target| edges_for(quest_id, target, &explanations, offers, index, params))

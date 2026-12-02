@@ -31,13 +31,13 @@ mod params;
 mod score;
 mod states;
 
-use super::{forever_episodes, to_json, Findings, Signal, SignalInput};
+use super::{forever_episodes, to_json, Findings, Scratch, Signal, SignalInput};
 use crate::eligibility::is_forever_quest_id;
 use crate::episode_store::Episodes;
 use crate::model::{QuestCatalog, QuestEpisode, QuestId, RelationCandidate};
 use crate::signals::{CharacterId, CharacterIds};
-use anyhow::Result;
-use blocked::{Blocked, BlockedFinder, SkipReason};
+use anyhow::{Context, Result};
+use blocked::{Blocked, BlockedFinder, Found, SkipReason};
 use indexmap::IndexMap;
 use locality::Locality;
 use offers::OfferIndex;
@@ -45,6 +45,7 @@ use params::AbsenceParams;
 use rayon::prelude::*;
 use rustc_hash::FxBuildHasher;
 use serde::Serialize;
+use spill::KeyedLog;
 
 /// Characters read side by side before what they showed is added up: enough to keep every core
 /// busy, few enough that their results stay small next to a bucket.
@@ -63,7 +64,7 @@ impl Signal for Absence {
 
     fn run(&self, input: &SignalInput) -> Result<Findings> {
         let params = AbsenceParams::default();
-        let result = analyze(input.episodes, input.catalog, params)?;
+        let result = analyze(input.episodes, input.catalog, params, input.scratch)?;
         let summary = Summary::of(&result, input.generated_at);
         let AbsenceResult {
             index,
@@ -89,23 +90,31 @@ struct AbsenceResult {
     covered_quest_ids: Vec<QuestId>,
 }
 
-/// The absence signal end to end, over the episodes of Forever builds. Fails when the episodes
-/// cannot be read.
-fn analyze(episodes: &dyn Episodes, catalog: &QuestCatalog, params: AbsenceParams) -> Result<AbsenceResult> {
+/// The absence signal end to end, over the episodes of Forever builds. The blocked moments, which
+/// grow faster than the episodes, go to a log in `scratch` and are read back one segment at a
+/// time. Fails when the episodes cannot be read or the log cannot be written.
+fn analyze(episodes: &dyn Episodes, catalog: &QuestCatalog, params: AbsenceParams, scratch: &Scratch) -> Result<AbsenceResult> {
     let mut characters = CharacterIds::default();
     let index = offers::index_offers(episodes, catalog, params, &mut characters)?;
 
     let locality = Locality::new(&index, catalog);
     let finder = BlockedFinder::new(&index, &locality, catalog, params);
+    let dir = scratch.dir.join("absence");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut moments = KeyedLog::create(&dir.join("moments.bin"))?;
     let mut blocked = Blocked::default();
     for_each_character_chunk(episodes, &mut characters, |chunk| {
-        let found: Vec<Blocked> = chunk.par_iter().map(|character| finder.find(character)).collect();
+        let found: Vec<Found> = chunk.par_iter().map(|character| finder.find(character)).collect();
         for found in found {
-            blocked.add(found);
+            blocked.add(found, &mut moments)?;
         }
+        Ok(())
     })?;
 
-    let candidates = classify::classify(&blocked.quests, &index, &locality, catalog, &params);
+    let moments = moments.finish()?;
+    let candidates = classify::classify(&blocked.quests, &moments, scratch.segment_bytes, &index, &locality, catalog, &params)?;
+    moments.remove()?;
+    std::fs::remove_dir(&dir).with_context(|| format!("removing {}", dir.display()))?;
     let mut covered_quest_ids: Vec<QuestId> = blocked.quests.keys().copied().collect();
     covered_quest_ids.sort_unstable();
     Ok(AbsenceResult {
@@ -125,7 +134,7 @@ struct Character<'e> {
 /// Hands every Forever episode to `work` grouped by character, a chunk of characters at a time,
 /// characters in the order the buckets list them. Ids are given here, on the calling thread in
 /// that order, so each pass gives every character the same id whatever runs in parallel.
-fn for_each_character_chunk(episodes: &dyn Episodes, ids: &mut CharacterIds, mut work: impl FnMut(&[Character])) -> Result<()> {
+fn for_each_character_chunk(episodes: &dyn Episodes, ids: &mut CharacterIds, mut work: impl FnMut(&[Character]) -> Result<()>) -> Result<()> {
     episodes.for_each_bucket(&mut |bucket| {
         // The store keeps a character's episodes together; grouping by key keeps a character whole
         // even when they are not (episodes in memory, in tests). Such a character then counts as
@@ -136,7 +145,7 @@ fn for_each_character_chunk(episodes: &dyn Episodes, ids: &mut CharacterIds, mut
         }
         let characters: Vec<Character> = by_key.into_iter().map(|(key, episodes)| Character { id: ids.id(key), episodes }).collect();
         for chunk in characters.chunks(CHARACTERS_PER_CHUNK) {
-            work(chunk);
+            work(chunk)?;
         }
         Ok(())
     })
@@ -218,6 +227,7 @@ mod tests {
         CatalogQuest, CompletedChange, CompletedSource, CompletedTimeline, Faction, Finishers, GiverRef, OfferSnapshot, OfferSource, OfferedQuest,
         PlayerContext, QuestEpisode, QuestEventKind, RelationField, Starters, TimedValue,
     };
+    use crate::signals::{TestScratch, SPILL_SEGMENT_BYTES};
     use crate::test_support::{catalog, catalog_quest, event, gossip, make_episode, npc};
     use QuestEventKind::{Accepted, Detail, TurnedIn};
     use RelationField::{BreadcrumbForQuestId, Breadcrumbs, ExclusiveTo, NextQuestInChain, PreQuestSingle};
@@ -271,7 +281,8 @@ mod tests {
     }
 
     fn run(episodes: &[QuestEpisode], catalog: &QuestCatalog) -> AbsenceResult {
-        analyze(&InMemory(episodes), catalog, AbsenceParams::default()).expect("episodes in memory")
+        let scratch = TestScratch::new(SPILL_SEGMENT_BYTES);
+        analyze(&InMemory(episodes), catalog, AbsenceParams::default(), &scratch.0).expect("episodes in memory")
     }
 
     fn edge(result: &AbsenceResult, quest_id: QuestId, field: RelationField, target: QuestId) -> Option<&RelationCandidate> {
@@ -673,14 +684,17 @@ mod tests {
         let mut quests = variants();
         quests.extend([named(prerequisite, "First Step"), named(next, "Second Step")]);
         let catalog = catalog(quests);
-        let findings = |episodes: &dyn Episodes| {
+        let findings_in_segments = |episodes: &dyn Episodes, segment_bytes: u64| {
+            let scratch = TestScratch::new(segment_bytes);
             let input = SignalInput {
                 episodes,
                 catalog: &catalog,
                 generated_at: "2026-11-22T00:00:00.000Z",
+                scratch: &scratch.0,
             };
             Absence.run(&input).expect("episodes in memory")
         };
+        let findings = |episodes: &dyn Episodes| findings_in_segments(episodes, SPILL_SEGMENT_BYTES);
 
         let one_bucket = findings(&InMemory(&episodes));
         let candidate = |quest_id, field, target| {
@@ -697,6 +711,12 @@ mod tests {
         assert_eq!(per_character.covered_quest_ids, one_bucket.covered_quest_ids);
         assert_eq!(per_character.input_count, one_bucket.input_count);
         assert_eq!(per_character.reports, one_bucket.reports);
+
+        // Moments read back in segments of a few records: the same findings as one segment.
+        let in_segments = findings_in_segments(&InMemory(&episodes), 64);
+        assert_eq!(in_segments.candidates, one_bucket.candidates);
+        assert_eq!(in_segments.covered_quest_ids, one_bucket.covered_quest_ids);
+        assert_eq!(in_segments.reports, one_bucket.reports);
     }
 
     #[test]
@@ -716,14 +736,17 @@ mod tests {
             })
             .collect();
         let catalog = catalog(plain_variants());
-        let findings = |episodes: &dyn Episodes| {
+        let findings_in_segments = |episodes: &dyn Episodes, segment_bytes: u64| {
+            let scratch = TestScratch::new(segment_bytes);
             let input = SignalInput {
                 episodes,
                 catalog: &catalog,
                 generated_at: "2026-11-22T00:00:00.000Z",
+                scratch: &scratch.0,
             };
             Absence.run(&input).expect("episodes in memory")
         };
+        let findings = |episodes: &dyn Episodes| findings_in_segments(episodes, SPILL_SEGMENT_BYTES);
 
         let one_bucket = findings(&InMemory(&choosers));
         let exclusive = one_bucket
@@ -735,6 +758,8 @@ mod tests {
         let references: Vec<&str> = exclusive.evidence.iter().map(|evidence| evidence.reference.as_str()).collect();
         assert_eq!(references, ["chooser-000", "chooser-001", "chooser-002", "chooser-003", "chooser-004"]);
         assert_eq!(findings(&PerCharacter(&choosers)).candidates, one_bucket.candidates);
+        // Each quest's moments keep the characters' order however the log is split.
+        assert_eq!(findings_in_segments(&InMemory(&choosers), 64).candidates, one_bucket.candidates);
     }
 
     mod gating {

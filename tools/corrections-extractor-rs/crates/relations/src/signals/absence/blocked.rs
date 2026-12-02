@@ -18,8 +18,10 @@ use crate::model::{CatalogQuest, GiverRef, OfferSource, QuestCatalog, QuestEpiso
 use crate::signals::CharacterId;
 use crate::text::to_fixed;
 use crate::timeline::Completion;
+use anyhow::Result;
 use indexmap::IndexMap;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use spill::{codec_enum, codec_struct, KeyedLog};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -69,13 +71,33 @@ pub struct BlockedMoment {
     pub residual_weight: f64,
 }
 
+codec_enum!(BlockKind {
+    InLog = 0,
+    Completed = 1,
+    Missing = 2,
+    Pending = 3,
+    MissingAny = 4,
+});
+codec_struct!(Explanation { kind, quest });
+codec_struct!(Suspect { explanation, weight, detail });
+codec_struct!(BlockedMoment {
+    character,
+    reference,
+    t,
+    what,
+    transition,
+    suspects,
+    residual_weight,
+});
+
+/// The characters blocked from one quest. Its moments, which grow with every list read, are in
+/// the pass's log of moments ([`Blocked::add`]), not here.
 #[derive(Default)]
 pub struct BlockedQuest {
     /// Characters with at least one blocked moment that passed gating.
     pub characters: FxHashSet<CharacterId>,
     /// Characters with a blocked moment nothing consistent explains (an unmodelled gate).
     pub unexplained: FxHashSet<CharacterId>,
-    pub moments: Vec<BlockedMoment>,
 }
 
 /// Why a candidate blocked moment was set aside, for the report.
@@ -119,7 +141,7 @@ impl SkipReason {
     }
 }
 
-/// What pass 2 found.
+/// What pass 2 found, but for the moments themselves.
 #[derive(Default)]
 pub struct Blocked {
     /// Per quest with a blocked moment that passed gating, in the order they were first blocked.
@@ -129,21 +151,39 @@ pub struct Blocked {
     pub blocked_moments: usize,
 }
 
+/// What pass 2 found in one character's episodes.
+#[derive(Default)]
+pub struct Found {
+    pub blocked: Blocked,
+    /// Per quest, the character's blocked moments in the order found.
+    pub moments: IndexMap<QuestId, Vec<BlockedMoment>, FxBuildHasher>,
+}
+
 impl Blocked {
-    /// Adds what the next character's episodes showed ([`BlockedFinder::find`]). Characters come
-    /// in the order the buckets list them: quests and reasons keep the order first met, and each
-    /// quest's moments that order, in which attribute.rs sums their blame.
-    pub fn add(&mut self, character: Blocked) {
-        self.blocked_moments += character.blocked_moments;
-        for (reason, count) in character.skipped {
+    /// Adds what the next character's episodes showed ([`BlockedFinder::find`]), its moments to
+    /// `moments` under their quest. Characters come in the order the buckets list them: quests and
+    /// reasons keep the order first met, and each quest's moments that order, in which
+    /// attribute.rs sums their blame.
+    pub fn add(&mut self, character: Found, moments: &mut KeyedLog<QuestId, BlockedMoment>) -> Result<()> {
+        let Found {
+            blocked: found,
+            moments: found_moments,
+        } = character;
+        self.blocked_moments += found.blocked_moments;
+        for (reason, count) in found.skipped {
             *self.skipped.entry(reason).or_default() += count;
         }
-        for (quest_id, found) in character.quests {
+        for (quest_id, found) in found.quests {
             let blocked = self.quests.entry(quest_id).or_default();
             blocked.characters.extend(found.characters);
             blocked.unexplained.extend(found.unexplained);
-            blocked.moments.extend(found.moments);
         }
+        for (quest_id, quest_moments) in found_moments {
+            for moment in &quest_moments {
+                moments.push(&quest_id, moment)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -196,11 +236,11 @@ impl<'i> BlockedFinder<'i> {
 
     /// The blocked moments of one character's episodes. They own what they need of an episode
     /// (the character's id, the episode's key), so the episode's bucket can go.
-    pub fn find(&self, character: &Character) -> Blocked {
+    pub fn find(&self, character: &Character) -> Found {
         let mut reader = CharacterReader {
             finder: self,
             character: character.id,
-            found: Blocked::default(),
+            found: Found::default(),
             first_offer_by_requirements: FxHashMap::default(),
         };
         for episode in &character.episodes {
@@ -214,7 +254,7 @@ impl<'i> BlockedFinder<'i> {
 struct CharacterReader<'f> {
     finder: &'f BlockedFinder<'f>,
     character: CharacterId,
-    found: Blocked,
+    found: Found,
     first_offer_by_requirements: FxHashMap<Requirements, Option<Moment>>,
 }
 
@@ -281,7 +321,7 @@ impl CharacterReader<'_> {
                 }
                 last_state.insert(quest_id, (Rc::clone(completed), log_key.clone()));
 
-                self.found.blocked_moments += 1;
+                self.found.blocked.blocked_moments += 1;
                 let read = ListRead {
                     t: snapshot.t,
                     giver,
@@ -376,7 +416,7 @@ impl CharacterReader<'_> {
         let t = read.t;
         let suspects = suspects_at(index, offers, quest_id, &read, params.max_contradictions);
         if suspects.is_empty() {
-            let blocked = self.found.quests.entry(quest_id).or_default();
+            let blocked = self.found.blocked.quests.entry(quest_id).or_default();
             blocked.characters.insert(character);
             blocked.unexplained.insert(character);
             return;
@@ -429,13 +469,12 @@ impl CharacterReader<'_> {
             suspects: kept,
             residual_weight,
         };
-        let blocked = self.found.quests.entry(quest_id).or_default();
-        blocked.characters.insert(character);
-        blocked.moments.push(moment);
+        self.found.blocked.quests.entry(quest_id).or_default().characters.insert(character);
+        self.found.moments.entry(quest_id).or_default().push(moment);
     }
 
     fn skip(&mut self, reason: SkipReason) {
-        *self.found.skipped.entry(reason).or_default() += 1;
+        *self.found.blocked.skipped.entry(reason).or_default() += 1;
     }
 }
 

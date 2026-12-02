@@ -170,6 +170,7 @@ pub fn index_offers(episodes: &dyn Episodes, catalog: &QuestCatalog, params: Abs
     for_each_character_chunk(episodes, characters, |chunk| {
         let read: Vec<CharacterOffers> = chunk.par_iter().map(|character| CharacterOffers::read(&character.episodes, &params)).collect();
         builder.add(chunk.iter().map(|character| character.id).zip(read));
+        Ok(())
     })?;
     Ok(builder.build())
 }

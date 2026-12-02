@@ -284,6 +284,7 @@ mod tests {
     use super::*;
     use crate::episode_store::{InMemory, PerCharacter};
     use crate::model::{CatalogQuest, CompletedChange, CompletedSource, CompletedTimeline, QuestEpisode, QuestEventKind, RelationField, TimedValue};
+    use crate::signals::{TestScratch, SPILL_SEGMENT_BYTES};
     use crate::test_support::{catalog, catalog_quest, event, gossip, make_episode, npc};
 
     /// A character who turns in `prerequisite` at npc 1 at t = 100 and gets `quest`'s accept dialog
@@ -314,6 +315,7 @@ mod tests {
                 episodes: &InMemory(episodes),
                 catalog: &catalog,
                 generated_at: "2026-11-11T00:00:00.000Z",
+                scratch: &TestScratch::new(SPILL_SEGMENT_BYTES).0,
             })
             .expect("in-memory episodes always read")
     }
@@ -345,6 +347,7 @@ mod tests {
                 episodes: &PerCharacter(&episodes),
                 catalog: &catalog,
                 generated_at: "2026-11-11T00:00:00.000Z",
+                scratch: &TestScratch::new(SPILL_SEGMENT_BYTES).0,
             })
             .unwrap();
 

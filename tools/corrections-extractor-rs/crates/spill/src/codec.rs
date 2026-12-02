@@ -14,6 +14,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub trait Encode {
     fn encode(&self, out: &mut Vec<u8>);
@@ -177,6 +178,22 @@ impl Decode for String {
     }
 }
 
+/// A string shared in memory is written in full with every record that holds it, and each record
+/// reads back its own.
+impl Encode for Arc<str> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        write_varint(out, self.len() as u64);
+        out.extend_from_slice(self.as_bytes());
+    }
+}
+
+impl Decode for Arc<str> {
+    fn decode(input: &mut Input) -> Result<Self> {
+        let length = input.length()?;
+        Ok(Arc::from(std::str::from_utf8(input.take(length)?).context("string is not UTF-8")?))
+    }
+}
+
 impl<T: Encode> Encode for Vec<T> {
     fn encode(&self, out: &mut Vec<u8>) {
         write_varint(out, self.len() as u64);
@@ -217,6 +234,19 @@ impl<T: Decode> Decode for Option<T> {
             1 => Ok(Some(T::decode(input)?)),
             other => bail!("option byte {other}"),
         }
+    }
+}
+
+impl<A: Encode, B: Encode> Encode for (A, B) {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+        self.1.encode(out);
+    }
+}
+
+impl<A: Decode, B: Decode> Decode for (A, B) {
+    fn decode(input: &mut Input) -> Result<Self> {
+        Ok((A::decode(input)?, B::decode(input)?))
     }
 }
 

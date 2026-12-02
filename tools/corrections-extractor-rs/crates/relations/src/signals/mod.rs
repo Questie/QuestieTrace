@@ -17,12 +17,25 @@ use crate::episode_store::Episodes;
 use crate::io;
 use crate::model::{CandidateFile, QuestCatalog, QuestEpisode, QuestId, RelationCandidate};
 use anyhow::{bail, Result};
+use std::path::PathBuf;
 
 mod absence;
 mod breadcrumbs;
 mod cooccurrence;
 mod handoff;
 mod offer_set;
+
+/// How many bytes of spilled records a signal reads back at a time, unless
+/// RELATIONS_SPILL_SEGMENT_BYTES says otherwise: memory follows it, at a few times as much.
+pub const SPILL_SEGMENT_BYTES: u64 = 256 << 20;
+
+/// Where a signal keeps what it collects beyond memory while it runs.
+pub struct Scratch {
+    /// The run's own directory: each signal works in a subdirectory it removes when it is done.
+    pub dir: PathBuf,
+    /// Bytes of spilled records read back at a time ([`SPILL_SEGMENT_BYTES`]).
+    pub segment_bytes: u64,
+}
 
 /// What every signal reads.
 pub struct SignalInput<'a> {
@@ -32,6 +45,7 @@ pub struct SignalInput<'a> {
     pub catalog: &'a QuestCatalog,
     /// The run's start time, for `generatedAt`.
     pub generated_at: &'a str,
+    pub scratch: &'a Scratch,
 }
 
 /// What a signal found: its own part of `candidates/<name>.json`, and reports for people tuning it.
@@ -96,6 +110,40 @@ pub(crate) fn forever_episodes(episodes: &[QuestEpisode]) -> Vec<&QuestEpisode> 
 /// episode whose bucket is gone, and copies of the key would cost far more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CharacterId(u32);
+
+impl spill::Encode for CharacterId {
+    fn encode(&self, out: &mut Vec<u8>) {
+        spill::Encode::encode(&self.0, out);
+    }
+}
+
+impl spill::Decode for CharacterId {
+    fn decode(input: &mut spill::Input) -> Result<Self> {
+        <u32 as spill::Decode>::decode(input).map(CharacterId)
+    }
+}
+
+/// A scratch in a temporary directory of its own, removed when dropped.
+#[cfg(test)]
+pub(crate) struct TestScratch(pub Scratch);
+
+#[cfg(test)]
+impl TestScratch {
+    pub fn new(segment_bytes: u64) -> TestScratch {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("relations-scratch-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        TestScratch(Scratch { dir, segment_bytes })
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0.dir);
+    }
+}
 
 #[cfg(test)]
 impl CharacterId {
@@ -216,10 +264,12 @@ mod tests {
     #[test]
     fn a_candidates_file_carries_the_signal_name_and_rejects_scores_outside_0_to_1() {
         let catalog = catalog([]);
+        let scratch = TestScratch::new(SPILL_SEGMENT_BYTES);
         let input = SignalInput {
             episodes: &InMemory(&[]),
             catalog: &catalog,
             generated_at: "2026-11-12T00:00:00.000Z",
+            scratch: &scratch.0,
         };
         let output = run_one(&Scoring(0.5), &input).expect("a score in [0, 1]");
         assert_eq!(

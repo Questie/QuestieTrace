@@ -7,7 +7,7 @@
 //! block, so it takes the blame from proxies that only explain some of them, such as quests that
 //! players usually do right after the real blocker.
 
-use super::blocked::{BlockedMoment, BlockedQuest, Explanation};
+use super::blocked::{BlockedMoment, Explanation};
 use super::params::AbsenceParams;
 use crate::model::Evidence;
 use crate::signals::CharacterId;
@@ -36,8 +36,7 @@ struct Propensity {
     unknown: f64,
 }
 
-pub fn attribute(blocked: &BlockedQuest, params: &AbsenceParams) -> Explanations {
-    let moments = &blocked.moments;
+pub fn attribute(moments: &[BlockedMoment], params: &AbsenceParams) -> Explanations {
     // Every character counts once, however many moments they contributed.
     let mut moments_per_character: FxHashMap<CharacterId, usize> = FxHashMap::default();
     for moment in moments {
@@ -142,13 +141,6 @@ mod tests {
         }
     }
 
-    fn blocked(moments: Vec<BlockedMoment>) -> BlockedQuest {
-        BlockedQuest {
-            moments,
-            ..BlockedQuest::default()
-        }
-    }
-
     fn completed(quest: i64) -> Explanation {
         Explanation {
             kind: BlockKind::Completed,
@@ -161,11 +153,11 @@ mod tests {
         // completed 7 is the real blocker; 8 and 9 are quests players usually do right after it.
         let mut characters = CharacterIds::default();
         let [a, b, c] = ["a", "b", "c"].map(|key| characters.id(key));
-        let quest = blocked(vec![
+        let quest = vec![
             moment(a, &[completed(7), completed(8)], 0.0),
             moment(b, &[completed(7), completed(9)], 0.0),
             moment(c, &[completed(7)], 0.0),
-        ]);
+        ];
         let shares = attribute(&quest, &AbsenceParams::default());
         assert!(shares[&completed(7)][&a].share > 0.85);
         assert!(shares[&completed(8)][&a].share < 0.1);
@@ -181,7 +173,7 @@ mod tests {
         };
         let mut characters = CharacterIds::default();
         let [a, b, c] = ["a", "b", "c"].map(|key| characters.id(key));
-        let quest = blocked(vec![moment(a, &[in_log], 3.0), moment(b, &[], 3.0), moment(c, &[], 3.0)]);
+        let quest = vec![moment(a, &[in_log], 3.0), moment(b, &[], 3.0), moment(c, &[], 3.0)];
         assert!(attribute(&quest, &AbsenceParams::default())[&in_log][&a].share < 0.3);
     }
 }

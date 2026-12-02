@@ -178,6 +178,7 @@ mod tests {
     use super::*;
     use crate::episode_store::{Episodes, InMemory, PerCharacter};
     use crate::model::{CatalogQuest, CompletedChange, CompletedSource, CompletedTimeline, QuestEpisode, QuestEventKind, Starters};
+    use crate::signals::{TestScratch, SPILL_SEGMENT_BYTES};
     use crate::test_support::{catalog, catalog_quest, event, gossip, make_episode, npc};
 
     const UNIVERSAL: QuestId = 1;
@@ -223,6 +224,7 @@ mod tests {
                     episodes,
                     catalog: &catalog,
                     generated_at: "2026-11-22T00:00:00.000Z",
+                    scratch: &TestScratch::new(SPILL_SEGMENT_BYTES).0,
                 })
                 .unwrap()
         };
