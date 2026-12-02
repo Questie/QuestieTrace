@@ -23,7 +23,7 @@ const toolDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const storeDir = resolve(process.argv[2] ?? resolve(toolDir, "../../../trace-session-store"));
 const classicQuestDb = resolve(process.argv[3] ?? resolve(toolDir, "../classic-data/classicQuestDB.lua"));
 
-async function readStore(): Promise<{ sightings: Map<number, CharacterCounts>; played: Array<[number, number]> }> {
+async function readStore(): Promise<{ sightings: Map<number, CharacterCounts>; contributors: Map<number, number>; played: Array<[number, number]> }> {
   const connection = await (await DuckDBInstance.create(":memory:")).connect();
   process.chdir(storeDir);
   await connection.run(readFileSync("views.sql", "utf8"));
@@ -48,6 +48,16 @@ async function readStore(): Promise<{ sightings: Map<number, CharacterCounts>; p
   for (const counts of byEntity(await rows("characterLevels")).values()) for (const [key, count] of counts) if (count > 0) played.add(key);
   return {
     sightings: byEntity(await rows("questCharacters")),
+    // Per quest, not per race/class pair: a contributor with characters of several pairs counts once.
+    contributors: new Map(
+      (
+        await connection.runAndReadAll(
+          "SELECT entity, count(DISTINCT coalesce(contributor, 'session:' || session_key)) AS n FROM observations WHERE field = 'questCharacters' GROUP BY entity",
+        )
+      )
+        .getRowObjectsJS()
+        .map((row) => [Number(row.entity), Number(row.n)]),
+    ),
     played: [...played].map((key) => key.split(":").map(Number) as [number, number]),
   };
 }
@@ -67,7 +77,7 @@ function readClassicTruth(): Map<number, RequirementTruth> {
   return truth;
 }
 
-const { sightings, played } = await readStore();
+const { sightings, contributors, played } = await readStore();
 const truth = readClassicTruth();
 const classicQuests = [...sightings].filter(([questId]) => questId <= MAX_IDS.quest && truth.has(questId));
 const playedClasses = new Set(played.map(([, classId]) => classId));
@@ -75,7 +85,6 @@ const classQuests = classicQuests.filter(([questId]) => truth.get(questId)!.clas
 console.log(`${classicQuests.length} Classic quests with sightings (profession quests left out), ${classQuests} of them class quests`);
 console.log("contributors | decided | hiding: quests byRace byClass | too wide | class quests restricted exactly | hiding examples");
 
-const contributors = (counts: CharacterCounts) => [...counts.values()].reduce((sum, count) => sum + count, 0);
 for (const [label, min, max] of [
   ["all", 1, Infinity],
   ["1-9", 1, 9],
@@ -84,7 +93,7 @@ for (const [label, min, max] of [
   ["50-99", 50, 99],
   ["100+", 100, Infinity],
 ] as const) {
-  const quests = classicQuests.filter(([, counts]) => contributors(counts) >= min && contributors(counts) <= max);
+  const quests = classicQuests.filter(([questId]) => (contributors.get(questId) ?? 0) >= min && (contributors.get(questId) ?? 0) <= max);
   const results = new Map<number, CharacterRequirements>(quests.map(([questId, counts]) => [questId, mergeCharacterRequirements(counts, playedClasses)]));
   const score = scoreRequirements(results, truth, played);
   console.log(

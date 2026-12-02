@@ -33,6 +33,17 @@ describe("scoreRequirements", () => {
     expect(score(ALL_HORDE, 2 ** (WARRIOR - 1), 32, 0)).toMatchObject({ hiding: 0 });
   });
 
+  it("should keep Classic's mask for a field left undefined, as the base data stays", () => {
+    // Classic allows only Mages; no class mask was decided, so the quest still allows only Mages.
+    expect(score(0, undefined, 0, 2 ** (MAGE - 1))).toMatchObject({ tooWide: 0, hiding: 0 });
+    expect(score(undefined, 2 ** (WARRIOR - 1), 32, 0)).toMatchObject({ hiding: 0, tooWide: 0 });
+  });
+
+  it("should count a quest hiding a combination by both race and class once, under both causes", () => {
+    // Classic allows Human Mages; ours allows only Horde Warriors.
+    expect(score(ALL_HORDE, 2 ** (WARRIOR - 1), 1, 2 ** (MAGE - 1))).toMatchObject({ hiding: 1, hidingByRace: 1, hidingByClass: 1 });
+  });
+
   it("should count a quest allowing a combination Classic excludes as too wide", () => {
     expect(score(0, 0, 1, 0)).toMatchObject({ tooWide: 1 });
   });
