@@ -21,14 +21,22 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
-/// The most segment files one read splits a log into: each is open while the log is split.
-const MAX_SEGMENTS: u64 = 4096;
+/// A good segment size where nothing calls for another: a few hundred MB of records in memory at
+/// a time (decoded, a few times as much), and few segments for a log of tens of GB.
+pub const SEGMENT_BYTES: u64 = 256 << 20;
+
+/// The most segment files one read splits a log into. Each is open while the log is split, so
+/// this stays well below the usual limit of 1024 open files (256 on macOS, with a few to spare).
+/// A log of more than this many segments' worth gets larger segments instead.
+const MAX_SEGMENTS: u64 = 200;
 
 /// A log being written.
 pub struct KeyedLog<K, V> {
     path: PathBuf,
     out: BufWriter<File>,
+    /// The record being written, and its length: reused, as the fold writes millions.
     record: Vec<u8>,
+    length: Vec<u8>,
     records: u64,
     bytes: u64,
     kind: PhantomData<(K, V)>,
@@ -42,6 +50,7 @@ impl<K: Encode, V: Encode> KeyedLog<K, V> {
             path: path.to_owned(),
             out: BufWriter::with_capacity(1 << 16, file),
             record: Vec::new(),
+            length: Vec::with_capacity(10),
             records: 0,
             bytes: 0,
             kind: PhantomData,
@@ -52,14 +61,14 @@ impl<K: Encode, V: Encode> KeyedLog<K, V> {
         self.record.clear();
         key.encode(&mut self.record);
         value.encode(&mut self.record);
-        let mut length = Vec::with_capacity(10);
-        write_varint(&mut length, self.record.len() as u64);
+        self.length.clear();
+        write_varint(&mut self.length, self.record.len() as u64);
         self.out
-            .write_all(&length)
+            .write_all(&self.length)
             .and_then(|()| self.out.write_all(&self.record))
             .with_context(|| format!("writing {}", self.path.display()))?;
         self.records += 1;
-        self.bytes += (length.len() + self.record.len()) as u64;
+        self.bytes += (self.length.len() + self.record.len()) as u64;
         Ok(())
     }
 
@@ -111,11 +120,13 @@ impl<K: Decode + Hash + Eq, V: Decode> WrittenLog<K, V> {
     /// Every record in the order appended.
     pub fn for_each(&self, mut each: impl FnMut(K, V) -> Result<()>) -> Result<()> {
         let mut reader = Records::open(&self.path)?;
+        let mut read = 0;
         while let Some(record) = reader.next_record(false)? {
             let (key, value) = decode_record(record.bytes).with_context(|| describe(&self.path, record.position))?;
             each(key, value)?;
+            read += 1;
         }
-        Ok(())
+        all_read(&self.path, read, self.records)
     }
 
     /// One result per key from `merge` over its values, in the order the keys were first
@@ -145,19 +156,18 @@ impl<K: Decode + Hash + Eq, V: Decode> WrittenLog<K, V> {
         let mut merged: Vec<(u64, (K, R))> = Vec::new();
         if segment_count == 1 {
             // Positions grow with the log, so the groups already come in first-appended order.
-            merged.extend(merge_groups(self.read_groups(&self.path, false)?));
+            merged.extend(merge_groups(self.read_groups(&self.path, false, self.records)?));
             return Ok(merged.into_iter().map(|(_, result)| result).collect());
         }
         let segments = self.split(segment_count)?;
-        let result = (|| -> Result<()> {
-            for path in &segments.paths {
-                merged.extend(merge_groups(self.read_groups(path, true)?));
+        let read = (|| -> Result<()> {
+            for (path, &records) in segments.paths.iter().zip(&segments.records) {
+                merged.extend(merge_groups(self.read_groups(path, true, records)?));
                 fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
             }
             Ok(())
         })();
-        segments.remove()?;
-        result?;
+        segments.remove_after(read)?;
         merged.sort_unstable_by_key(|(first, _)| *first);
         Ok(merged.into_iter().map(|(_, result)| result).collect())
     }
@@ -171,7 +181,11 @@ impl<K: Decode + Hash + Eq, V: Decode> WrittenLog<K, V> {
         }
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let paths = (0..count).map(|index| dir.join(format!("{index:05}.bin"))).collect();
-        let segments = Segments { dir, paths };
+        let mut segments = Segments {
+            dir,
+            paths,
+            records: vec![0; count as usize],
+        };
         let written = (|| -> Result<()> {
             let mut outs = Vec::with_capacity(segments.paths.len());
             for path in &segments.paths {
@@ -191,25 +205,28 @@ impl<K: Decode + Hash + Eq, V: Decode> WrittenLog<K, V> {
                 out.write_all(&header)
                     .and_then(|()| out.write_all(record.bytes))
                     .with_context(|| format!("writing {}", path.display()))?;
+                segments.records[segment] += 1;
             }
             for (out, path) in outs.iter_mut().zip(&segments.paths) {
                 out.flush().with_context(|| format!("writing {}", path.display()))?;
             }
-            Ok(())
+            all_read(&self.path, segments.records.iter().sum(), self.records)
         })();
         if let Err(error) = written {
-            segments.remove()?;
-            return Err(error);
+            return Err(segments.remove_after(Err(error)).expect_err("the split failed"));
         }
         Ok(segments)
     }
 
-    /// The groups of one file, in the order their keys first appear in it. `positioned`: a
-    /// segment file, whose records carry their position in the log.
-    fn read_groups(&self, path: &Path, positioned: bool) -> Result<IndexMap<K, Group<V>, FxBuildHasher>> {
+    /// The groups of one file, in the order their keys first appear in it, which must hold
+    /// `records` records. `positioned`: a segment file, whose records carry their position in
+    /// the log.
+    fn read_groups(&self, path: &Path, positioned: bool, records: u64) -> Result<IndexMap<K, Group<V>, FxBuildHasher>> {
         let mut groups: IndexMap<K, Group<V>, FxBuildHasher> = IndexMap::default();
         let mut reader = Records::open(path)?;
+        let mut read = 0;
         while let Some(record) = reader.next_record(positioned)? {
+            read += 1;
             let (key, value) = decode_record(record.bytes).with_context(|| describe(path, record.position))?;
             groups
                 .entry(key)
@@ -220,6 +237,7 @@ impl<K: Decode + Hash + Eq, V: Decode> WrittenLog<K, V> {
                 .values
                 .push(value);
         }
+        all_read(path, read, records)?;
         Ok(groups)
     }
 
@@ -250,6 +268,15 @@ fn merge_on_all_cores<K: Send, V: Send, R: Send>(
         .collect()
 }
 
+/// A file that ends where a record ends reads as fewer records, not as an error: the count
+/// written tells.
+fn all_read(path: &Path, read: u64, written: u64) -> Result<()> {
+    if read != written {
+        bail!("{}: {read} records read back, {written} were written", path.display());
+    }
+    Ok(())
+}
+
 fn decode_record<K: Decode, V: Decode>(bytes: &[u8]) -> Result<(K, V)> {
     let mut input = Input::new(bytes);
     let key = K::decode(&mut input).context("key")?;
@@ -271,11 +298,19 @@ fn segment_of<K: Hash>(key: &K, count: u64) -> usize {
 struct Segments {
     dir: PathBuf,
     paths: Vec<PathBuf>,
+    /// Records written to each.
+    records: Vec<u64>,
 }
 
 impl Segments {
-    fn remove(self) -> Result<()> {
-        fs::remove_dir_all(&self.dir).with_context(|| format!("removing {}", self.dir.display()))
+    /// Removes the segments after `outcome`; an error removing them is added to the outcome's.
+    fn remove_after(self, outcome: Result<()>) -> Result<()> {
+        let removed = fs::remove_dir_all(&self.dir).with_context(|| format!("removing {}", self.dir.display()));
+        match (outcome, removed) {
+            (Err(error), Err(also)) => Err(error.context(format!("then {also:#}"))),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
     }
 }
 
@@ -293,6 +328,8 @@ struct Record<'b> {
 /// Records read one at a time from a log or segment file.
 struct Records {
     path: PathBuf,
+    /// The file's size: no record is longer.
+    file_bytes: u64,
     input: BufReader<File>,
     buffer: Vec<u8>,
     /// Position of the next record of a log file (segment records carry theirs).
@@ -302,8 +339,10 @@ struct Records {
 impl Records {
     fn open(path: &Path) -> Result<Records> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let file_bytes = file.metadata().with_context(|| format!("reading {}", path.display()))?.len();
         Ok(Records {
             path: path.to_owned(),
+            file_bytes,
             input: BufReader::with_capacity(1 << 16, file),
             buffer: Vec::new(),
             next_position: 0,
@@ -322,6 +361,13 @@ impl Records {
         } else {
             (self.next_position, first)
         };
+        if length > self.file_bytes {
+            bail!(
+                "{}: a record of {length} bytes in a file of {}",
+                describe(&self.path, position),
+                self.file_bytes
+            );
+        }
         let length = usize::try_from(length).with_context(|| describe(&self.path, position))?;
         self.buffer.resize(length, 0);
         self.input
@@ -333,21 +379,20 @@ impl Records {
 
     /// A varint; None at the end of the file when `end_allowed`, an error otherwise.
     fn varint(&mut self, end_allowed: bool) -> Result<Option<u64>> {
-        let mut bytes = Vec::with_capacity(10);
-        loop {
-            let mut byte = [0u8];
-            match self.input.read_exact(&mut byte) {
+        let mut bytes = [0u8; 10];
+        for count in 1..=bytes.len() {
+            match self.input.read_exact(&mut bytes[count - 1..count]) {
                 Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::UnexpectedEof && bytes.is_empty() && end_allowed => return Ok(None),
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof && count == 1 && end_allowed => return Ok(None),
                 Err(error) => return Err(error).with_context(|| format!("reading {}", self.path.display())),
             }
-            bytes.push(byte[0]);
-            if byte[0] & 0x80 == 0 || bytes.len() == 10 {
-                return read_varint(&mut Input::new(&bytes))
+            if bytes[count - 1] & 0x80 == 0 || count == bytes.len() {
+                return read_varint(&mut Input::new(&bytes[..count]))
                     .map(Some)
                     .with_context(|| format!("reading {}", self.path.display()));
             }
         }
+        unreachable!("the loop returns at its last byte at the latest")
     }
 }
 
@@ -467,5 +512,28 @@ mod tests {
         }
         let left: Vec<_> = fs::read_dir(&dir.0).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(left, ["log.bin"], "a failed split removes its segment files");
+    }
+
+    #[test]
+    fn a_log_that_ends_where_a_record_ends_but_too_soon_is_an_error_not_fewer_records() {
+        let dir = TempDir::new("short");
+        let records = many_records();
+        let prefix = {
+            let mut log = KeyedLog::create(&dir.0.join("prefix.bin")).unwrap();
+            for (key, value) in &records[..1000] {
+                log.push(key, value).unwrap();
+            }
+            log.finish().unwrap().bytes()
+        };
+        let log = written(&dir, &records);
+        let path = dir.0.join("log.bin");
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..prefix as usize]).unwrap();
+        for segment_bytes in [u64::MAX, 64] {
+            let error = format!("{:#}", log.merge(segment_bytes, |_, values| values.len()).unwrap_err());
+            assert!(error.contains("1000 records read back, 5000 were written"), "{error}");
+        }
+        let error = format!("{:#}", log.for_each(|_, _| Ok(())).unwrap_err());
+        assert!(error.contains("1000 records read back, 5000 were written"), "{error}");
     }
 }

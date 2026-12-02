@@ -4,6 +4,11 @@
 //!   spill files use it).
 //! - [`log`]: values appended under a key, read back grouped by key one bounded segment at a
 //!   time, in the order the keys were first appended.
+//!
+//! Relations' ingest partitions as it writes, into a fixed number of files (`ingest/spill.rs`):
+//! it needs its partitions in a given order. A [`log`] is one file while written, which keeps the
+//! number of open files small however many logs there are, and is split when read, into as many
+//! segments as its size needs.
 
 pub mod codec;
 pub mod log;
