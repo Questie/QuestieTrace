@@ -11,6 +11,7 @@
 
 use super::observe::{CharacterView, EarlierVisit};
 use super::variants::VariantIndex;
+use super::views::ViewSet;
 use super::Params;
 use crate::eligibility::{class_allowed, race_allowed};
 use crate::model::{Evidence, GiverKind, GiverRef, PlayerContext, QuestCatalog, QuestEpisode, QuestEventKind, QuestId};
@@ -170,8 +171,8 @@ fn audience(player: &PlayerContext) -> Audience {
 /// it has variants, in an OR group (at most `max_contradictions` views that could take it lacked
 /// it). Both only grow, so a candidate that can do neither is dropped for good.
 struct Tracked {
-    /// The views (by index) that had the target at every sighting, ascending.
-    survived_in: Vec<u32>,
+    /// The views (by index) that had the target at every sighting.
+    survived_in: ViewSet,
     /// For targets with variants: the views that could take the target (race/class) but lacked it.
     lacking: Option<u32>,
     fresh: u32,
@@ -262,7 +263,7 @@ impl QuestFold {
                     continue;
                 }
                 let tracked = Tracked {
-                    survived_in: Vec::new(),
+                    survived_in: ViewSet::default(),
                     lacking,
                     fresh: 0,
                     immediate: 0,
@@ -297,13 +298,13 @@ impl QuestFold {
         let player = audience(view.player);
         let untracked = &mut self.untracked;
         self.tracked.retain(|&target, entry| {
-            if entry.survived_in.last() == Some(&index) {
+            if entry.survived_in.last() == Some(index) {
                 return true;
             }
             if let Some(lacking) = entry.lacking.as_mut() {
                 *lacking += u32::from(can_take(catalog, target, player));
             }
-            let contradictions = index + 1 - entry.survived_in.len() as u32;
+            let contradictions = index + 1 - entry.survived_in.len();
             let keep = contradictions <= max_contradictions || entry.lacking.is_some_and(|lacking| lacking <= max_contradictions);
             if !keep && entry.lacking.is_some() {
                 untracked.insert(target);
@@ -342,10 +343,10 @@ impl QuestFold {
             .tracked
             .into_iter()
             .map(|(target, tracked)| {
-                let support = tracked.survived_in.len() as u32;
+                let support = tracked.survived_in.len();
                 let pending = pending.get(&target).copied().unwrap_or(0);
                 // A view's pending targets are among its survivors.
-                let windows = tracked.survived_in.iter().filter(|&&view| in_window[view as usize]).count() as u32;
+                let windows = tracked.survived_in.iter().filter(|&view| in_window[view as usize]).count() as u32;
                 let stats = CandidateStats {
                     target,
                     support,
@@ -399,7 +400,7 @@ impl QuestFold {
 /// A tracked target's counts, with what OR groups read besides them.
 struct Candidate {
     stats: CandidateStats,
-    survived_in: Vec<u32>,
+    survived_in: ViewSet,
     lacking: Option<u32>,
 }
 
@@ -442,7 +443,7 @@ fn or_groups(
             continue;
         }
 
-        let mut supporting: Vec<u32> = members.iter().flat_map(|member| &candidates[member].survived_in).copied().collect();
+        let mut supporting: Vec<u32> = members.iter().flat_map(|member| candidates[member].survived_in.iter()).collect();
         supporting.sort_unstable();
         supporting.dedup();
         let support = supporting.len() as u32;
