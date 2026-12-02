@@ -11,9 +11,9 @@
     "backtest:requirements": "tsx src/backtest-requirements.ts"
   },
   "devDependencies": {
-    "@types/node": "^25.2.3",
-    "tsx": "^4.23.15",
-    "typescript": "^5.7.0",
+    "@types/node": "25.9.9",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
     "vitest": "5.0.1"
   },
   "dependencies": {
