@@ -26,8 +26,8 @@ mod handoff;
 mod offer_set;
 
 /// How many bytes of spilled records a signal reads back at a time, unless
-/// RELATIONS_SPILL_SEGMENT_BYTES says otherwise: memory follows it, at a few times as much.
-pub const SPILL_SEGMENT_BYTES: u64 = 256 << 20;
+/// RELATIONS_SPILL_SEGMENT_BYTES says otherwise.
+pub const SPILL_SEGMENT_BYTES: u64 = spill::log::SEGMENT_BYTES;
 
 /// Where a signal keeps what it collects beyond memory while it runs.
 pub struct Scratch {
@@ -123,7 +123,8 @@ impl spill::Decode for CharacterId {
     }
 }
 
-/// A scratch in a temporary directory of its own, removed when dropped.
+/// A scratch in a temporary directory of its own, which the signal that spills makes, and which is
+/// removed when dropped.
 #[cfg(test)]
 pub(crate) struct TestScratch(pub Scratch);
 
@@ -133,7 +134,6 @@ impl TestScratch {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("relations-scratch-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir_all(&dir).expect("a temporary directory");
         TestScratch(Scratch { dir, segment_bytes })
     }
 }

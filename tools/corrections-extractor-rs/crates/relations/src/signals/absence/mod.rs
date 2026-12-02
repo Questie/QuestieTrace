@@ -99,7 +99,11 @@ fn analyze(episodes: &dyn Episodes, catalog: &QuestCatalog, params: AbsenceParam
 
     let locality = Locality::new(&index, catalog);
     let finder = BlockedFinder::new(&index, &locality, catalog, params);
+    // The run's own directory: what a stopped run left in it goes.
     let dir = scratch.dir.join("absence");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+    }
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut moments = KeyedLog::create(&dir.join("moments.bin"))?;
     let mut blocked = Blocked::default();

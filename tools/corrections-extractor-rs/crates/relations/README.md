@@ -24,8 +24,10 @@ QUESTIEDB_DIR=~/path/to/QuestieDB scripts/relations.sh --twice    # two runs, co
 master's layout and its Lua, whether its imported trace modules already hold relations, free memory),
 builds and runs the pipeline. Trace-data defaults to the checkout next to QuestieTrace
 (`TRACE_DATA_DIR`). On the full archive of November 23 (200k submissions, 998k episodes) a run took
-14.5 minutes on 16 threads, most of it decoding submissions, and at most 4.3 GB of memory; memory no
-longer grows with the archive, only the time does.
+14.5 minutes on 16 threads, most of it decoding submissions, and at most 4.3 GB of memory. On that of
+December 1 (606k submissions, 3.1M episodes) it took 66 minutes on 12 threads and 18.7 GiB, of which
+absence held most: absence now keeps its blocked moments on disk (4.1 GiB on that archive), but the
+other signals still grow with the archive (handoff, offer-set and cooccurrence 7-10 GiB there).
 
 The binary itself takes everything from the environment:
 
@@ -36,6 +38,7 @@ export RELATIONS_TRACE_MODULES_DIR=...   # optional: a dump's own forever*Traces
 export RELATIONS_REQUIRE_FOREVER_VERSION=1
 export RELATIONS_DIR=.relations          # working files (default .relations)
 export RELATIONS_BUCKET_BYTES=1000000    # optional: smaller episode-store buckets (default 32 MB), for tests
+export RELATIONS_SPILL_SEGMENT_BYTES=...  # optional: how much of a signal's spilled records it reads back at a time (default 256 MiB)
 cargo run --release -p relations -- pipeline
 ```
 
@@ -68,8 +71,10 @@ No step holds every episode. Ingest works through spill files one partition at a
 episode store (`src/episode_store`): the episodes in a compact binary format, in buckets of whole
 characters (about 32 MB each, `RELATIONS_BUCKET_BYTES`), in ingest's order. The signals and combine
 read it one bucket at a time (`Episodes::for_each_bucket`), several passes where a signal needs them,
-and keep only what they add up across characters. `episodes.jsonl` is the same episodes as JSON lines,
-for people and the TypeScript tools.
+and keep only what they add up across characters. absence is the exception: its blocked moments grow
+faster than the episodes, so it writes them to `$RELATIONS_DIR/signal-scratch` and reads them back one
+segment of quests at a time (`RELATIONS_SPILL_SEGMENT_BYTES`). `episodes.jsonl` is the same episodes as
+JSON lines, for people and the TypeScript tools.
 
 ## How it is built
 
