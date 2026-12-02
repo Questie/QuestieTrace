@@ -686,8 +686,10 @@ mod tests {
             }
         });
         assert_eq!(merged, 100, "nothing is merged after the break");
-        // At most what was in flight or being distilled when the merge broke.
+        // At most what was merged, waiting in the channel, or, per worker, being distilled or
+        // waiting to be sent when the merge broke.
         let distilled = distilled.load(Ordering::Relaxed);
-        assert!(distilled < 100 + RESULTS_IN_FLIGHT + 256, "{distilled} of 20,000 submissions were distilled");
+        let bound = 100 + RESULTS_IN_FLIGHT + 2 * rayon::current_num_threads();
+        assert!(distilled <= bound, "{distilled} of 20,000 submissions were distilled, more than {bound}");
     }
 }
