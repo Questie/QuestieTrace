@@ -19,7 +19,7 @@ use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
-use std::ops::{AddAssign, Index};
+use std::ops::AddAssign;
 
 /// Quests first seen in the log this early in a session, without an accept, were held at its start.
 const LATE_LOG_SECONDS: SessionTime = 60.0;
@@ -143,25 +143,37 @@ impl CharacterHistory {
     }
 }
 
-/// A stamp per quest, by ascending quest. Built once per character and only read after, so a
-/// sorted slice rather than a hash map: every character's stamps are kept at once, and a hash map
-/// takes about half as much again.
-pub struct Stamps(Box<[(QuestId, Stamp)]>);
+/// A stamp per quest, by ascending quest. Built once per character and only read after, and every
+/// character's are kept at once (117 million stamps on the archive of December 1): so sorted
+/// slices rather than a hash map, the quests apart from their stamps, and each stamp packed into
+/// 24 bytes instead of 40 ([`PackedStamp`]).
+pub struct Stamps {
+    quests: Box<[QuestId]>,
+    stamps: Box<[PackedStamp]>,
+}
 
 impl Stamps {
     fn new(stamps: FxHashMap<QuestId, Stamp>) -> Stamps {
         let mut stamps: Vec<(QuestId, Stamp)> = stamps.into_iter().collect();
         stamps.sort_unstable_by_key(|&(quest_id, _)| quest_id);
-        Stamps(stamps.into())
+        Stamps {
+            quests: stamps.iter().map(|&(quest_id, _)| quest_id).collect(),
+            stamps: stamps.iter().map(|&(_, stamp)| PackedStamp::of(stamp)).collect(),
+        }
     }
 
     /// The quest's position among the quests, ascending.
     fn position(&self, quest_id: QuestId) -> Option<usize> {
-        self.0.binary_search_by_key(&quest_id, |&(id, _)| id).ok()
+        self.quests.binary_search(&quest_id).ok()
     }
 
-    pub fn get(&self, quest_id: &QuestId) -> Option<&Stamp> {
-        self.position(*quest_id).map(|position| &self.0[position].1)
+    pub fn get(&self, quest_id: &QuestId) -> Option<Stamp> {
+        self.position(*quest_id).map(|position| self.stamps[position].unpack())
+    }
+
+    /// The quest's stamp, which it must have.
+    pub fn at(&self, quest_id: &QuestId) -> Stamp {
+        self.get(quest_id).unwrap_or_else(|| panic!("no stamp for quest {quest_id}"))
     }
 
     pub fn contains_key(&self, quest_id: &QuestId) -> bool {
@@ -170,23 +182,65 @@ impl Stamps {
 
     /// The quests, ascending.
     pub fn keys(&self) -> impl Iterator<Item = &QuestId> {
-        self.0.iter().map(|(quest_id, _)| quest_id)
+        self.quests.iter()
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.quests.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.quests.is_empty()
     }
 }
 
-impl Index<&QuestId> for Stamps {
-    type Output = Stamp;
+/// A [`Stamp`] as [`Stamps`] keeps it: the same values, both times to the bit, in 24 bytes.
+#[derive(Clone, Copy)]
+struct PackedStamp {
+    /// [`When::During`]'s time; 0 for [`When::AtStart`].
+    t: f64,
+    /// [`Stamp::flagged`]'s time; 0 without one.
+    flagged: f64,
+    session: u32,
+    /// [`DURING`], [`EXACT`] and [`FLAGGED`].
+    kind: u8,
+}
 
-    fn index(&self, quest_id: &QuestId) -> &Stamp {
-        self.get(quest_id).unwrap_or_else(|| panic!("no stamp for quest {quest_id}"))
+const DURING: u8 = 1;
+const EXACT: u8 = 2;
+const FLAGGED: u8 = 4;
+
+impl PackedStamp {
+    fn of(stamp: Stamp) -> PackedStamp {
+        let Stamp { session, when, flagged } = stamp;
+        let (mut kind, t) = match when {
+            When::AtStart => (0, 0.0),
+            When::During { t, exact } => (DURING | if exact { EXACT } else { 0 }, t),
+        };
+        if flagged.is_some() {
+            kind |= FLAGGED;
+        }
+        PackedStamp {
+            t,
+            flagged: flagged.unwrap_or(0.0),
+            session: u32::try_from(session).expect("a character has fewer than 4 billion sessions"),
+            kind,
+        }
+    }
+
+    fn unpack(self) -> Stamp {
+        Stamp {
+            session: self.session as usize,
+            when: if self.kind & DURING == 0 {
+                When::AtStart
+            } else {
+                When::During {
+                    t: self.t,
+                    exact: self.kind & EXACT != 0,
+                }
+            },
+            flagged: (self.kind & FLAGGED != 0).then_some(self.flagged),
+        }
     }
 }
 
@@ -304,7 +358,7 @@ impl HeldTogether {
             }
         }
         HeldTogether {
-            logged: rows.keys().map(|&bit| taken.0[bit].0).collect(),
+            logged: rows.keys().map(|&bit| taken.quests[bit]).collect(),
             rows: rows.into_values().flatten().collect(),
         }
     }
@@ -640,6 +694,47 @@ mod tests {
 
     const PARAMS: HistoryParams = HistoryParams { max_initial_loss: 0.1 };
 
+    #[test]
+    fn a_stamp_packs_and_unpacks_to_itself_whatever_its_kind() {
+        let stamps = [
+            Stamp {
+                session: 0,
+                when: When::AtStart,
+                flagged: None,
+            },
+            Stamp {
+                session: 7,
+                when: When::During {
+                    t: 3601.004999999999,
+                    exact: true,
+                },
+                flagged: Some(3601.5),
+            },
+            Stamp {
+                session: 1 << 20,
+                when: When::During { t: -0.0, exact: false },
+                flagged: Some(0.0),
+            },
+            Stamp {
+                session: 3,
+                when: When::AtStart,
+                flagged: Some(12.25),
+            },
+        ];
+        for stamp in stamps {
+            let back = PackedStamp::of(stamp).unpack();
+            assert_eq!(back, stamp);
+            let time_bits = |stamp: Stamp| match stamp.when {
+                When::During { t, .. } => Some(t.to_bits()),
+                When::AtStart => None,
+            };
+            assert_eq!(
+                (time_bits(back), back.flagged.map(f64::to_bits)),
+                (time_bits(stamp), stamp.flagged.map(f64::to_bits))
+            );
+        }
+    }
+
     fn at(t: SessionTime, exact: bool) -> Stamp {
         Stamp {
             session: 0,
@@ -683,7 +778,7 @@ mod tests {
 
         let keys: Vec<&str> = history.sessions.iter().map(|session| session.key.as_str()).collect();
         assert_eq!(keys, [earlier.key.as_str(), later.key.as_str()]);
-        assert_eq!(order(&history.done[&2], &history.taken[&3], 10.0), Order::Before);
+        assert_eq!(order(&history.done.at(&2), &history.taken.at(&3), 10.0), Order::Before);
     }
 
     #[test]
@@ -704,7 +799,7 @@ mod tests {
         late_log.quest_events = vec![event(2.0, QuestEventKind::TurnedIn, 2, None)];
         let (histories, _) = build_histories(&[&late_log], &PARAMS, &FxHashSet::default());
 
-        assert_eq!(order(&histories[0].done[&2], &histories[0].taken[&3], 10.0), Order::After);
+        assert_eq!(order(&histories[0].done.at(&2), &histories[0].taken.at(&3), 10.0), Order::After);
     }
 
     #[test]
