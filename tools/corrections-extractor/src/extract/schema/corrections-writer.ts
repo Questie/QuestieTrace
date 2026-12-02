@@ -201,6 +201,10 @@ function renderRecords(
           return `{${(p as number[]).map((id) => renderId(i, id)).join(",")}}`;
         });
         rendered = `{${renderedPositions.join(",")}}`;
+      } else if (fieldName === "requiredRaces" && typeof value === "number") {
+        rendered = renderMask(value, "raceIDs", RACE_NAMES, RACE_GROUPS);
+      } else if (fieldName === "requiredClasses" && typeof value === "number") {
+        rendered = renderMask(value, "classIDs", CLASS_NAMES, { 0: "NONE" });
       } else {
         rendered = luaValue(value);
       }
@@ -211,6 +215,52 @@ function renderRecords(
   }
 
   return lines;
+}
+
+// QuestieDB.raceKeys and classKeys of Forever (src/corrections/enum/expansions.lua), by mask bit.
+const RACE_NAMES: Array<[bit: number, name: string]> = [
+  [1, "HUMAN"],
+  [2, "ORC"],
+  [4, "DWARF"],
+  [8, "NIGHT_ELF"],
+  [16, "UNDEAD"],
+  [32, "TAUREN"],
+  [64, "GNOME"],
+  [128, "TROLL"],
+  [256, "GOBLIN"],
+  [4294967296, "SKYBORNE_ALLIANCE"],
+  [8589934592, "SKYBORNE_HORDE"],
+];
+const RACE_GROUPS: Record<number, string> = { 0: "NONE", [1 + 4 + 8 + 64 + 4294967296]: "ALL_ALLIANCE", [2 + 16 + 32 + 128 + 8589934592]: "ALL_HORDE" };
+const CLASS_NAMES: Array<[bit: number, name: string]> = [
+  [1, "WARRIOR"],
+  [2, "PALADIN"],
+  [4, "HUNTER"],
+  [8, "ROGUE"],
+  [16, "PRIEST"],
+  [32, "DEATH_KNIGHT"],
+  [64, "SHAMAN"],
+  [128, "MAGE"],
+  [256, "WARLOCK"],
+  [512, "MONK"],
+  [1024, "DRUID"],
+];
+
+/**
+ * A race or class mask as a sum of QuestieDB's names ("raceIDs.SKYBORNE_ALLIANCE + raceIDs.SKYBORNE_HORDE"),
+ * as manual corrections write them; bits without a name stay a number in the sum.
+ */
+function renderMask(mask: number, tableName: string, names: Array<[number, string]>, groups: Record<number, string>): string {
+  if (groups[mask] !== undefined) return `${tableName}.${groups[mask]}`;
+  const parts: string[] = [];
+  let rest = mask;
+  for (const [bit, name] of names) {
+    if (Math.floor(rest / bit) % 2 !== 1) continue;
+    parts.push(`${tableName}.${name}`);
+    rest -= bit;
+  }
+  if (rest > 0) parts.push(String(rest));
+  return parts.join(" + ");
 }
 
 /**
@@ -236,6 +286,7 @@ export function writeQuestieCorrectionsLua(
     ...generatedHeader(header),
     `function ${moduleName}:Load()`,
     `    local ${keysLocalName} = QuestieDB.${keysLocalName}`,
+    ...(keysLocalName === "questKeys" ? ["    local raceIDs = QuestieDB.raceKeys", "    local classIDs = QuestieDB.classKeys"] : []),
     "",
     "    return {",
   ];

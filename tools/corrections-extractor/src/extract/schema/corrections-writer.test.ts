@@ -273,6 +273,38 @@ describe("writeQuestieCorrectionsLua", () => {
   });
 });
 
+describe("required races and classes", () => {
+  const render = (requiredRaces: number, requiredClasses: number) =>
+    writeQuestieCorrectionsLua("ForeverQuestTraces", "questKeys", new Map([[1, { requiredRaces, requiredClasses }]]), header);
+
+  it("should declare raceIDs and classIDs in quest modules", () => {
+    expect(render(0, 0)).toContain("    local questKeys = QuestieDB.questKeys\n    local raceIDs = QuestieDB.raceKeys\n    local classIDs = QuestieDB.classKeys\n");
+  });
+
+  it("should not declare raceIDs and classIDs in other modules", () => {
+    expect(writeQuestieCorrectionsLua("ForeverNpcTraces", "npcKeys", new Map([[1, { name: "X" }]]), header)).not.toContain("raceIDs");
+  });
+
+  it.each([
+    [0, "raceIDs.NONE"],
+    [1 + 4 + 8 + 64 + 4294967296, "raceIDs.ALL_ALLIANCE"],
+    [2 + 16 + 32 + 128 + 8589934592, "raceIDs.ALL_HORDE"],
+    [4294967296 + 8589934592, "raceIDs.SKYBORNE_ALLIANCE + raceIDs.SKYBORNE_HORDE"],
+    [16 + 1024, "raceIDs.UNDEAD + 1024"],
+  ])("should render race mask %d as %s", (mask, expected) => {
+    expect(render(mask, 0)).toContain(`[questKeys.requiredRaces] = ${expected},`);
+  });
+
+  it.each([
+    [0, "classIDs.NONE"],
+    [2, "classIDs.PALADIN"],
+    [1 + 128 + 1024, "classIDs.WARRIOR + classIDs.MAGE + classIDs.DRUID"],
+    [128 + 4096, "classIDs.MAGE + 4096"],
+  ])("should render class mask %d as %s", (mask, expected) => {
+    expect(render(0, mask)).toContain(`[questKeys.requiredClasses] = ${expected},`);
+  });
+});
+
 describe("writeQuestieDynamicCorrectionsLua", () => {
   it("should name each quest in a comment, as manual corrections do", () => {
     const lua = writeQuestieDynamicCorrectionsLua(
