@@ -81,7 +81,7 @@ function mergeForPlayerFaction(observations: Observation<ReputationTurnInValue>[
     // Another amount that is no bonus contradicts the base when seen in enough sessions of its own
     // (sessions can see both, when they turned the quest in more than once).
     const contradicted = counted.some(
-      ([amount, sessions]) => amount !== base && sessions.size >= MIN_SESSIONS && sessions.size > countedSessions * (1 - MIN_AMOUNT_SHARE),
+      ([amount, sessions]) => amount !== base && sessions.size >= MIN_SESSIONS && countedSessions - sessions.size < countedSessions * MIN_AMOUNT_SHARE,
     );
     if (contradicted) continue;
     rewards.push([factionID, base]);
