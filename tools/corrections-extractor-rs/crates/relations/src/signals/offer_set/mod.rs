@@ -19,6 +19,7 @@ mod infer;
 mod observe;
 mod score;
 mod variants;
+mod views;
 
 use super::{to_json, Findings, Signal, SignalInput};
 use crate::model::{QuestId, RelationCandidate};
