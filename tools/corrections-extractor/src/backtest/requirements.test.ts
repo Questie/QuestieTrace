@@ -1,31 +1,48 @@
 import { describe, expect, it } from "vitest";
 import { scoreRequirements } from "./requirements";
 
-const ALLIANCE_FOREVER = 77 + 4294967296;
+const [HUMAN, ORC, UNDEAD, TAUREN] = [1, 2, 5, 6];
+const [WARRIOR, PALADIN, MAGE] = [1, 2, 8];
+const ALL_HORDE = 2 + 16 + 32 + 128 + 8589934592;
+/** The race/class combinations characters play. */
+const PLAYED: Array<[number, number]> = [
+  [HUMAN, WARRIOR],
+  [HUMAN, MAGE],
+  [ORC, WARRIOR],
+  [UNDEAD, MAGE],
+  [TAUREN, WARRIOR],
+];
 const score = (requiredRaces: number | undefined, requiredClasses: number | undefined, races: number, classes: number) =>
-  scoreRequirements(new Map([[1, { requiredRaces, requiredClasses }]]), new Map([[1, { races, classes }]]));
+  scoreRequirements(new Map([[1, { requiredRaces, requiredClasses }]]), new Map([[1, { races, classes }]]), PLAYED);
 
 describe("scoreRequirements", () => {
-  it("should count matching masks as correct, ignoring the Skyborne bits Classic has no race for", () => {
-    expect(score(ALLIANCE_FOREVER, 128, 77, 128)).toMatchObject({ decided: 1, races: { correct: 1 }, classes: { correct: 1 } });
-    expect(score(0, 0, 0, 1503)).toMatchObject({ races: { correct: 1 }, classes: { correct: 1 } });
+  it("should count a quest whose masks hide no combination Classic allows as correct", () => {
+    expect(score(ALL_HORDE, 2 ** (WARRIOR - 1), 32, 0)).toMatchObject({ decided: 1, hiding: 0 });
   });
 
-  it("should tell a faction narrowing of an unrestricted quest from a wrong exclusion", () => {
-    expect(score(ALLIANCE_FOREVER, 0, 0, 0).races).toMatchObject({ factionNarrowed: 1, wrongExclusion: 0 });
-    expect(score(77 - 64, 0, 0, 0).races).toMatchObject({ factionNarrowed: 0, wrongExclusion: 1 });
-    expect(score(ALLIANCE_FOREVER - 64, 0, 77, 0).races).toMatchObject({ wrongExclusion: 1 });
+  it("should count a quest hiding a race Classic allows", () => {
+    expect(score(ALL_HORDE, 0, 0, 0)).toMatchObject({ hiding: 1, hidingByRace: 1, hidingByClass: 0, hidingIds: [1] });
   });
 
-  it("should count races and classes allowed that Classic restricts as missed", () => {
-    expect(score(0, 0, 77, 128)).toMatchObject({ races: { missed: 1 }, classes: { missed: 1 } });
+  it("should count a quest hiding a class Classic allows to a race it allows", () => {
+    expect(score(0, 2 ** (WARRIOR - 1), 0, 0)).toMatchObject({ hiding: 1, hidingByRace: 0, hidingByClass: 1 });
   });
 
-  it("should count classes excluded that Classic allows as wrong exclusions", () => {
-    expect(score(undefined, 128, 0, 0)).toMatchObject({ decided: 1, races: { correct: 0 }, classes: { wrongExclusion: 1 } });
+  it("should ignore a class no allowed race plays", () => {
+    // A Tauren quest: Tauren play no Mages, so leaving Mages out hides nothing.
+    expect(score(ALL_HORDE, 2 ** (WARRIOR - 1), 32, 0)).toMatchObject({ hiding: 0 });
+  });
+
+  it("should count a quest allowing a combination Classic excludes as too wide", () => {
+    expect(score(0, 0, 1, 0)).toMatchObject({ tooWide: 1 });
+  });
+
+  it("should count class quests restricted to exactly Classic's classes", () => {
+    expect(score(0, 2 ** (MAGE - 1), 0, 2 ** (MAGE - 1))).toMatchObject({ classRestricted: 1 });
   });
 
   it("should skip quests nothing was decided for or that Classic does not know", () => {
-    expect(scoreRequirements(new Map([[1, { requiredRaces: undefined, requiredClasses: undefined }], [2, { requiredRaces: 0, requiredClasses: 0 }]]), new Map([[1, { races: 0, classes: 0 }]])).decided).toBe(0);
+    expect(score(undefined, undefined, 0, 0)).toMatchObject({ decided: 0 });
+    expect(scoreRequirements(new Map([[2, { requiredRaces: 0, requiredClasses: 0 }]]), new Map(), PLAYED)).toMatchObject({ decided: 0 });
   });
 });
