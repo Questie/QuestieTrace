@@ -445,8 +445,8 @@ impl<'p, 'c> ImplicationFinder<'p, 'c> {
             implication.cells.push(*cell);
             for &character in members {
                 implication.takers += 1;
-                let taken = character.history.taken[&quest.id];
-                let done = character.history.done[&prereq];
+                let taken = character.history.taken.at(&quest.id);
+                let done = character.history.done.at(&prereq);
                 match order(&done, &taken, self.params.order_tolerance_seconds) {
                     Order::After => return None,
                     Order::Unordered => {

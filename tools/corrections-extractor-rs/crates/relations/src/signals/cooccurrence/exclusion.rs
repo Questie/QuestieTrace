@@ -405,7 +405,7 @@ fn evidence_for(population: &Population, pair: &PairStats) -> Vec<Evidence> {
                 let history = &character.history;
                 let player = &history.player;
                 Evidence {
-                    reference: history.episode_key(&history.done[&completed]).to_owned(),
+                    reference: history.episode_key(&history.done.at(&completed)).to_owned(),
                     t: None,
                     text: format!(
                         "character {} (race {}, class {}, level {}): completed {completed}, never took {other}",

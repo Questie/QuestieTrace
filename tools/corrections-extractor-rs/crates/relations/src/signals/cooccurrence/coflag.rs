@@ -118,7 +118,7 @@ pub fn infer_co_flags(population: &Population, params: &CoFlagParams) -> CoFlagR
         .filter(|(quest, completers)| {
             let seen_landing = completers
                 .iter()
-                .filter(|&&character| !population.characters[character].history.done[&quest.id].is_at_start())
+                .filter(|&&character| !population.characters[character].history.done.at(&quest.id).is_at_start())
                 .count();
             seen_landing >= params.min_observations
         })
@@ -166,7 +166,7 @@ fn observations_of(character: &Character, population: &Population, window_second
     // Per session, the completions seen landing in it (quest index, completed-set time).
     let mut by_session: BTreeMap<usize, Vec<(usize, SessionTime)>> = BTreeMap::new();
     for &index in &character.done {
-        let stamp = &history.done[&population.quests[index].id];
+        let stamp = &history.done.at(&population.quests[index].id);
         if let Some(t) = stamp.flagged_time() {
             by_session.entry(stamp.session).or_default().push((index, t));
         }
@@ -225,7 +225,7 @@ fn check_pair(population: &Population, index_a: usize, index_b: usize, window_se
         let history = &population.characters[character].history;
         match (history.done.get(&a), history.done.get(&b)) {
             (Some(done_a), Some(done_b)) if done_a.is_at_start() && done_b.is_at_start() && done_a.session == done_b.session => check.unordered += 1,
-            (Some(done_a), Some(done_b)) if same_moment(done_a, done_b, window_seconds) => {}
+            (Some(done_a), Some(done_b)) if same_moment(&done_a, &done_b, window_seconds) => {}
             _ => check.contradict += 1,
         }
     }
