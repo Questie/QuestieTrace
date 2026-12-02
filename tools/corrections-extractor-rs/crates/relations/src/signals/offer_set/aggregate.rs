@@ -9,7 +9,7 @@
 //! [`QuestFold::finish`] applies once every view is in (without a catalog level, the gate is the
 //! lowest level any character first saw the quest at).
 
-use super::observe::{CharacterView, EarlierVisit};
+use super::observe::CharacterView;
 use super::variants::VariantIndex;
 use super::views::ViewSet;
 use super::Params;
@@ -85,9 +85,11 @@ pub struct QuestAssessment {
     /// Characters that first saw the quest right after reaching its required level: for them the
     /// quest may have unlocked by levelling, so whatever they completed just before proves little.
     pub level_unlocked: u32,
-    /// Per character whose last complete list from the giver (before first seeing the quest) came
-    /// at a level that allowed it: the survivors not completed yet at that list. The list did not
-    /// offer the quest, so at least one of them (or something untracked) was still required.
+    /// The distinct survivor lists of the characters whose last complete list from the giver
+    /// (before first seeing the quest) came at a level that allowed it: the survivors not
+    /// completed yet at that list, ascending lists. The list did not offer the quest, so at least
+    /// one of them (or something untracked) was still required. Only ever asked whether some list
+    /// holds one quest and not another, so a list many characters shared is here once.
     pub blocked_lists: Vec<Vec<QuestId>>,
     /// Candidates with at most `max_contradictions` contradictions, by ascending target.
     pub alive: Vec<CandidateStats>,
@@ -190,10 +192,15 @@ pub struct QuestFold {
     min_level: Option<i64>,
     /// The level of each view that first saw the quest within `fresh_seconds` of a level-up.
     level_ups: Vec<Option<i64>>,
-    /// The last complete lists from the giver that lacked some survivors.
-    last_lists: Vec<EarlierVisit>,
-    /// The views (by index) that reached the giver before first seeing the quest there.
-    arrivals: Vec<(u32, EarlierVisit)>,
+    /// The last complete lists from the giver that lacked some survivors, by their level (none
+    /// counts as 0): the distinct ones (see [`QuestAssessment::blocked_lists`]).
+    last_lists: FxHashSet<(i64, Box<[QuestId]>)>,
+    /// The views (by index) that reached the giver before first seeing the quest there, and the
+    /// level they arrived at (none counts as 0).
+    arrivals: Vec<(u32, i64)>,
+    /// Per survivor, how many of those arrivals had it not completed yet, by arrival level: what
+    /// the arrivals' survivor lists add up to once the level gate is known (at [`Self::finish`]).
+    pending_by_level: FxHashMap<QuestId, Vec<(i64, u32)>>,
     /// How many views each audience had, to count the earlier views that could take a target.
     audiences: BTreeMap<Audience, u32>,
     /// In the order targets were first met: OR groups resolve ties in that order.
@@ -210,8 +217,9 @@ impl QuestFold {
             seen_givers: FxHashSet::default(),
             min_level: None,
             level_ups: Vec::new(),
-            last_lists: Vec::new(),
+            last_lists: FxHashSet::default(),
             arrivals: Vec::new(),
+            pending_by_level: FxHashMap::default(),
             audiences: BTreeMap::new(),
             tracked: IndexMap::default(),
             untracked: FxHashSet::default(),
@@ -232,10 +240,18 @@ impl QuestFold {
             self.level_ups.push(view.level);
         }
         if let Some(list) = view.last_list.as_ref().filter(|list| !list.not_completed.is_empty()) {
-            self.last_lists.push(list.clone());
+            self.last_lists.insert((list.level.unwrap_or(0), list.not_completed.as_slice().into()));
         }
         if let Some(arrival) = &view.arrival {
-            self.arrivals.push((index, arrival.clone()));
+            let level = arrival.level.unwrap_or(0);
+            self.arrivals.push((index, level));
+            for &target in &arrival.not_completed {
+                let by_level = self.pending_by_level.entry(target).or_default();
+                match by_level.iter_mut().find(|(counted, _)| *counted == level) {
+                    Some((_, count)) => *count += 1,
+                    None => by_level.push((level, 1)),
+                }
+            }
         }
 
         let latest_gap = view.completion_gaps.values().copied().fold(f64::INFINITY, f64::min);
@@ -321,23 +337,31 @@ impl QuestFold {
         let max_contradictions = params.max_contradictions;
         let level_gate = catalog.quest(quest_id).and_then(|quest| quest.required_level).or(self.min_level).unwrap_or(0);
         let level_unlocked = self.level_ups.iter().filter(|&&level| level == Some(level_gate)).count() as u32;
-        let blocked_lists = self
+        let mut blocked_lists: Vec<Vec<QuestId>> = self
             .last_lists
             .into_iter()
-            .filter(|list| list.level.unwrap_or(0) >= level_gate)
-            .map(|list| list.not_completed)
+            .filter(|(level, _)| *level >= level_gate)
+            .map(|(_, list)| list.into_vec())
             .collect();
+        blocked_lists.sort_unstable();
+        blocked_lists.dedup();
 
         // A window only says something when the level already allowed the quest at arrival:
         // otherwise the quest may simply have unlocked by levelling up.
         let mut in_window = vec![false; characters as usize];
-        let mut pending: FxHashMap<QuestId, u32> = FxHashMap::default();
-        for (view, arrival) in self.arrivals.iter().filter(|(_, arrival)| arrival.level.unwrap_or(0) >= level_gate) {
-            in_window[*view as usize] = true;
-            for &target in &arrival.not_completed {
-                *pending.entry(target).or_default() += 1;
-            }
+        for &(view, _) in self.arrivals.iter().filter(|&&(_, level)| level >= level_gate) {
+            in_window[view as usize] = true;
         }
+        let pending: FxHashMap<QuestId, u32> = self
+            .pending_by_level
+            .into_iter()
+            .map(|(target, by_level)| {
+                (
+                    target,
+                    by_level.iter().filter(|&&(level, _)| level >= level_gate).map(|&(_, count)| count).sum(),
+                )
+            })
+            .collect();
 
         let candidates: IndexMap<QuestId, Candidate, FxBuildHasher> = self
             .tracked
