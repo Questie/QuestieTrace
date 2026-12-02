@@ -5,7 +5,7 @@ use relations::combine::CombineInput;
 use relations::config::Config;
 use relations::episode_store::EpisodeStore;
 use relations::model::{CandidateFile, GroundTruth, QuestCatalog};
-use relations::signals::{self, SignalInput};
+use relations::signals::{self, Scratch, SignalInput};
 use relations::{catalog, combine, ingest, io, score};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -88,12 +88,15 @@ fn run(config: &Config, args: &[String]) -> Result<()> {
             Some(signal) => timed(other, || {
                 let catalog: QuestCatalog = io::read_json(&config.catalog(), "catalog")?;
                 let episodes = EpisodeStore::open(&config.episode_store())?;
+                let scratch = config.scratch()?;
                 let input = SignalInput {
                     episodes: &episodes,
                     catalog: &catalog,
                     generated_at: &config.generated_at,
+                    scratch: &scratch,
                 };
-                signals::run_one(signal, &input)?.write(config)
+                signals::run_one(signal, &input)?.write(config)?;
+                remove_scratch(&scratch)
             }),
             None => bail!("unknown command {other:?}\n\n{}", usage()),
         },
@@ -141,10 +144,12 @@ fn pipeline(config: &Config) -> Result<()> {
     // Combine gets the candidate files this run produced, not whatever candidates/ holds: a file an
     // earlier run left there must not count.
     let mut candidate_files = Vec::new();
+    let scratch = config.scratch()?;
     let input = SignalInput {
         episodes: &episodes,
         catalog: &cataloged.catalog,
         generated_at: &config.generated_at,
+        scratch: &scratch,
     };
     // Each signal's result is written before the next one runs; only its candidates are kept.
     signals::run_all(&input, |output| {
@@ -152,6 +157,7 @@ fn pipeline(config: &Config) -> Result<()> {
         candidate_files.push(output.candidates);
         Ok(())
     })?;
+    remove_scratch(&scratch)?;
     done("signals");
 
     let input = CombineInput {
@@ -164,4 +170,12 @@ fn pipeline(config: &Config) -> Result<()> {
     done("combine");
     eprintln!("== pipeline done in {:.1}s", started.elapsed().as_secs_f64());
     Ok(())
+}
+
+/// Each signal removes what it spilled; the scratch directory then holds nothing, and goes too.
+fn remove_scratch(scratch: &Scratch) -> Result<()> {
+    match std::fs::remove_dir(&scratch.dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed.with_context(|| format!("removing {}", scratch.dir.display())),
+    }
 }

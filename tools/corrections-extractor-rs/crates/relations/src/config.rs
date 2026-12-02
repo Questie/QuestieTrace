@@ -22,6 +22,9 @@ pub struct Config {
     /// RELATIONS_BUCKET_BYTES: where the episode store ends a bucket (see
     /// [`Config::bucket_bytes`]); small values make tests cross many bucket boundaries.
     pub bucket_bytes: Option<String>,
+    /// RELATIONS_SPILL_SEGMENT_BYTES: how much of what a signal spilled it reads back at a time
+    /// (see [`Config::scratch`]); small values make tests cross many segments.
+    pub spill_segment_bytes: Option<String>,
     /// When this run started (ISO 8601), written as `generatedAt` everywhere.
     pub generated_at: String,
 }
@@ -41,6 +44,7 @@ impl Config {
             relations_dir,
             require_forever_version: std::env::var("RELATIONS_REQUIRE_FOREVER_VERSION").is_ok_and(|v| v == "1"),
             bucket_bytes: std::env::var("RELATIONS_BUCKET_BYTES").ok().filter(|value| !value.is_empty()),
+            spill_segment_bytes: std::env::var("RELATIONS_SPILL_SEGMENT_BYTES").ok().filter(|value| !value.is_empty()),
             generated_at,
         }
     }
@@ -55,6 +59,22 @@ impl Config {
                 .filter(|&bytes| bytes > 0)
                 .with_context(|| format!("RELATIONS_BUCKET_BYTES={value:?} is not a positive number of bytes")),
         }
+    }
+
+    /// Where signals spill what does not fit in memory: `<relations dir>/signal-scratch`.
+    pub fn scratch(&self) -> Result<crate::signals::Scratch> {
+        let segment_bytes = match &self.spill_segment_bytes {
+            None => crate::signals::SPILL_SEGMENT_BYTES,
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|&bytes| bytes > 0)
+                .with_context(|| format!("RELATIONS_SPILL_SEGMENT_BYTES={value:?} is not a positive number of bytes"))?,
+        };
+        Ok(crate::signals::Scratch {
+            dir: self.relations_dir.join("signal-scratch"),
+            segment_bytes,
+        })
     }
 
     pub fn trace_data_dir(&self) -> Result<&Path> {
