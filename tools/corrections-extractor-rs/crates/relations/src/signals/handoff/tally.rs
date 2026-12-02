@@ -39,8 +39,12 @@ pub struct PairStats {
     pub alternative: Characters,
     /// Per other observed prerequisite of X; tells ALL-of groups from ANY-of lists.
     pub companions: FxHashMap<QuestId, CompanionStates>,
-    /// Supporting examples in the order they were met; lower priority is shown first.
+    /// Supporting examples in the order they were met, the first [`MAX_EVIDENCE`] of each
+    /// priority: lower priority is shown first and at most that many are shown, so a later one
+    /// never is. Keeping every one took 6 GB on 606k submissions.
     evidence: Vec<(EvidencePriority, Evidence)>,
+    /// Counter-examples in the order they were met, the first [`MAX_COUNTER_EVIDENCE`]: the
+    /// only ones shown.
     counter_evidence: Vec<Evidence>,
 }
 
@@ -148,12 +152,14 @@ impl HandoffTally {
         if !bucket.insert(character) {
             return;
         }
-        let evidence = Evidence {
-            reference: episode_key.to_owned(),
-            t: Some(observation.turn_in_at),
-            text: describe_handoff(observation),
-        };
-        stats.evidence.push((priority, evidence));
+        if stats.evidence.iter().filter(|(kept, _)| *kept == priority).count() < MAX_EVIDENCE {
+            let evidence = Evidence {
+                reference: episode_key.to_owned(),
+                t: Some(observation.turn_in_at),
+                text: describe_handoff(observation),
+            };
+            stats.evidence.push((priority, evidence));
+        }
     }
 
     /// Records, for each of `states`' quests, whether it was completed when the character turned
@@ -177,7 +183,7 @@ impl HandoffTally {
         if !bucket.insert(character) {
             return;
         }
-        if observation.kind != CounterKind::Alternative {
+        if observation.kind != CounterKind::Alternative && stats.counter_evidence.len() < MAX_COUNTER_EVIDENCE {
             stats.counter_evidence.push(Evidence {
                 reference: episode_key.to_owned(),
                 t: Some(observation.t),
@@ -280,6 +286,30 @@ mod tests {
             ]
         );
         assert_eq!(stats.counts_note(), "pop 1+1?, list 1+1?, against 1 not started / 1 in log, 1 via alternatives");
+    }
+
+    #[test]
+    fn lists_met_before_any_pop_still_leave_the_pops_first_and_the_first_counter_examples() {
+        // Eight characters only list 2, then two pop it, then three are counter-examples: the
+        // pops come first, then the first lists, then the first two counter-examples, as when
+        // every example was kept.
+        let episodes: Vec<QuestEpisode> = (0..13).map(|_| make_episode()).collect();
+        let list = HandoffKind::List { previous_list_at: 4.0 };
+        let mut tally = HandoffTally::default();
+        for episode in &episodes[..8] {
+            tally.add_handoff(character_id(episode), &episode.key, &observation(list, vec![]));
+        }
+        for episode in &episodes[8..10] {
+            tally.add_handoff(character_id(episode), &episode.key, &observation(HandoffKind::Pop, vec![]));
+        }
+        for (episode, kind) in episodes[10..].iter().zip([CounterKind::InLog, CounterKind::NotStarted, CounterKind::InLog]) {
+            tally.add_counter(character_id(episode), &episode.key, &counter(kind));
+        }
+        let stats = tally.get(Pair { prerequisite: 1, quest: 2 }).unwrap();
+        let references: Vec<String> = stats.pick_evidence().into_iter().map(|e| e.reference).collect();
+        let expected: Vec<String> = [8, 9, 0, 10, 11].iter().map(|&i| episodes[i].key.clone()).collect();
+        assert_eq!(references, expected);
+        assert_eq!(stats.counts_note(), "pop 2+0?, list 8+0?, against 1 not started / 2 in log, 0 via alternatives");
     }
 
     #[test]
