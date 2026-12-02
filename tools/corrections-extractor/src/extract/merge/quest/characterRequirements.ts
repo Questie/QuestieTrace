@@ -11,8 +11,8 @@ export type CharacterCounts = Map<string, number>;
 
 // QuestieDB ALL_ALLIANCE / ALL_HORDE for Forever (raceMaskById, src/corrections/enum/expansions.lua).
 // Added, not OR-ed: JavaScript's bitwise operators truncate to 32 bits, and Skyborne uses bits 32 and 33.
-const ALLIANCE = { races: new Set([1, 3, 4, 7, 95]), mask: 1 + 4 + 8 + 64 + 4294967296 };
-const HORDE = { races: new Set([2, 5, 6, 8, 96]), mask: 2 + 16 + 32 + 128 + 8589934592 };
+export const ALLIANCE = { races: new Set([1, 3, 4, 7, 95]), mask: 1 + 4 + 8 + 64 + 4294967296 };
+export const HORDE = { races: new Set([2, 5, 6, 8, 96]), mask: 2 + 16 + 32 + 128 + 8589934592 };
 
 export interface CharacterRequirements {
   /** 0 for every race, a faction's mask, or undefined to keep the base data. */

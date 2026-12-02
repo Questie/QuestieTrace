@@ -12,6 +12,8 @@
 // The emitted Lua module name and filename follow the pattern `Forever{Entity}Traces`
 // / `forever{Entity}Traces.lua` (e.g. `ForeverItemTraces` / `foreverItemTraces.lua`).
 
+import { ALLIANCE, HORDE } from "../merge/quest/characterRequirements";
+
 export interface CorrectionsWriterHeader {
   sourceFileNames: string[];
   sessionCount: number;
@@ -231,7 +233,7 @@ const RACE_NAMES: Array<[bit: number, name: string]> = [
   [4294967296, "SKYBORNE_ALLIANCE"],
   [8589934592, "SKYBORNE_HORDE"],
 ];
-const RACE_GROUPS: Record<number, string> = { 0: "NONE", [1 + 4 + 8 + 64 + 4294967296]: "ALL_ALLIANCE", [2 + 16 + 32 + 128 + 8589934592]: "ALL_HORDE" };
+const RACE_GROUPS: Record<number, string> = { 0: "NONE", [ALLIANCE.mask]: "ALL_ALLIANCE", [HORDE.mask]: "ALL_HORDE" };
 const CLASS_NAMES: Array<[bit: number, name: string]> = [
   [1, "WARRIOR"],
   [2, "PALADIN"],
@@ -245,6 +247,11 @@ const CLASS_NAMES: Array<[bit: number, name: string]> = [
   [512, "MONK"],
   [1024, "DRUID"],
 ];
+
+/** The locals quest modules write required races and classes with. */
+function maskTableLocals(keysLocalName: string): string[] {
+  return keysLocalName === "questKeys" ? ["    local raceIDs = QuestieDB.raceKeys", "    local classIDs = QuestieDB.classKeys"] : [];
+}
 
 /**
  * A race or class mask as a sum of QuestieDB's names ("raceIDs.SKYBORNE_ALLIANCE + raceIDs.SKYBORNE_HORDE"),
@@ -286,7 +293,7 @@ export function writeQuestieCorrectionsLua(
     ...generatedHeader(header),
     `function ${moduleName}:Load()`,
     `    local ${keysLocalName} = QuestieDB.${keysLocalName}`,
-    ...(keysLocalName === "questKeys" ? ["    local raceIDs = QuestieDB.raceKeys", "    local classIDs = QuestieDB.classKeys"] : []),
+    ...maskTableLocals(keysLocalName),
     "",
     "    return {",
   ];
@@ -334,6 +341,7 @@ export function writeQuestieDynamicCorrectionsLua(
     "-- Dynamic Corrections: the values of the player's faction, where Alliance and Horde differ.",
     `function ${moduleName}:LoadDynamic()`,
     `    local ${keysLocalName} = QuestieDB.${keysLocalName}`,
+    ...maskTableLocals(keysLocalName),
     "",
     "    local questFixesHorde = {",
     ...renderRecords(records.horde, keysLocalName, plainFieldName, undefined, names),
