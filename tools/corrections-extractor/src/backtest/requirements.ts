@@ -32,7 +32,7 @@ export interface RequirementScore {
 const CLASSIC_RACE_BITS: Record<number, number> = { 1: 1, 2: 2, 3: 4, 4: 8, 5: 16, 6: 32, 7: 64, 8: 128 };
 const CLASSIC_CLASSES = 1503;
 
-const allows = (mask: number | undefined, bit: number) => mask === undefined || mask === 0 || Math.floor(mask / bit) % 2 === 1;
+const allows = (mask: number, bit: number) => mask === 0 || Math.floor(mask / bit) % 2 === 1;
 
 /**
  * @param played the race/class combinations characters play
@@ -55,11 +55,12 @@ export function scoreRequirements(
       if (raceBit === undefined) continue;
       const classBit = 2 ** (classId - 1);
       const classic = allows(known.races, raceBit) && allows(known.classes, classBit);
-      const oursRace = allows(result.requiredRaces, raceBit);
-      const oursClass = allows(result.requiredClasses, classBit);
+      // A field left undefined keeps the base data, which is Classic's mask here.
+      const oursRace = allows(result.requiredRaces ?? known.races, raceBit);
+      const oursClass = allows(result.requiredClasses ?? known.classes, classBit);
       if (classic && !oursRace) byRace = true;
-      else if (classic && !oursClass) byClass = true;
-      else if (!classic && oursRace && oursClass) tooWide = true;
+      if (classic && !oursClass) byClass = true;
+      if (!classic && oursRace && oursClass) tooWide = true;
     }
     if (byRace || byClass) {
       score.hiding++;
