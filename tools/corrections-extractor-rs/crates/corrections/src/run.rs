@@ -13,6 +13,7 @@ use crate::observe::{observe_session, StagedSession};
 use crate::pipeline::process_in_order;
 use serde::Serialize;
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,6 +30,11 @@ pub struct Options {
     pub threads: usize,
     /// Log approximately how much memory the fold holds per field.
     pub stats: bool,
+    /// Where the fold's observations are written while the run lasts: a directory that does not
+    /// exist or is empty, removed when the run ends.
+    pub spill_dir: PathBuf,
+    /// Bytes of a field's observations merged at a time ([`crate::spilled::SEGMENT_BYTES`]).
+    pub segment_bytes: u64,
 }
 
 /// meta.json: what a run read. Field names and order are those of the TS tool.
@@ -127,10 +133,10 @@ struct Tally {
     duplicates: usize,
 }
 
-fn fold(submission: ObservedSubmission, acc: &mut Accumulator, tally: &mut Tally, used: &RwLock<HashSet<SessionKey>>) {
+fn fold(submission: ObservedSubmission, acc: &mut Accumulator, tally: &mut Tally, used: &RwLock<HashSet<SessionKey>>) -> spill::Result<()> {
     if let Some(error) = submission.error {
         tally.skipped_files.push(SkippedFile { name: submission.key, error });
-        return;
+        return Ok(());
     }
     tally.submission_count += 1;
     tally.export_count += submission.export_count;
@@ -152,9 +158,10 @@ fn fold(submission: ObservedSubmission, acc: &mut Accumulator, tally: &mut Tally
             continue;
         }
         if let Some(staged) = session.staged {
-            acc.add(staged);
+            acc.add(staged)?;
         }
     }
+    Ok(())
 }
 
 /// Submissions each worker may observe past the fold: enough that a large submission rarely
@@ -173,25 +180,50 @@ pub fn run(options: &Options, log: &dyn Fn(&str)) -> Result<Meta, String> {
     }
     log(&format!("{} submission(s) to read", files.len()));
 
-    let mut acc = Accumulator::default();
+    let spill = SpillDir::create(&options.spill_dir)?;
+    let written = extract(options, &files, &spill.path, log).and_then(|(bundle, meta)| {
+        write_outputs(&options.output, &bundle, &meta).map_err(|e| format!("Writing {} failed: {e}", options.output.display()))?;
+        Ok(meta)
+    });
+    // What the run wrote is complete either way; the spill directory only held its observations.
+    if let Err(error) = spill.remove() {
+        log(&format!("WARNING: {error}. Remove it before the next run."));
+    }
+    written
+}
+
+/// Observes every submission and folds it, then merges and renders the output. The fold's
+/// observations go to logs in `spill_dir`.
+fn extract(options: &Options, files: &[StoredSubmission], spill_dir: &Path, log: &dyn Fn(&str)) -> Result<(Bundle, Meta), String> {
+    let spill_failed = |error: spill::Error| format!("The observations in {} could not be written or read back: {error:#}", spill_dir.display());
+    let mut acc = Accumulator::create(spill_dir, options.segment_bytes).map_err(spill_failed)?;
     let mut tally = Tally::default();
     let used = RwLock::new(HashSet::new());
     let started = std::time::Instant::now();
     let mut folding = std::time::Duration::ZERO;
+    let mut fold_error = None;
     let threads = options.threads.max(1);
     let observed = process_in_order(
-        &files,
+        files,
         threads,
         threads * AHEAD_PER_THREAD,
         || (Inflater::new(), Arena::new()),
         |(inflater, arena), file| observe_submission(file, inflater, arena, &used),
         |index, observed| {
             let fold_started = std::time::Instant::now();
-            fold(observed, &mut acc, &mut tally, &used);
+            let folded = fold(observed, &mut acc, &mut tally, &used);
             folding += fold_started.elapsed();
             let done = index + 1;
             if done % PROGRESS_EVERY == 0 || done == files.len() {
                 log(&format!("[{done}/{}] submissions observed", files.len()));
+            }
+            match folded {
+                Ok(()) => ControlFlow::Continue(()),
+                // A disk that is full stays full: the run stops here and fails below.
+                Err(error) => {
+                    fold_error = Some(error);
+                    ControlFlow::Break(())
+                }
             }
         },
     );
@@ -202,16 +234,25 @@ pub fn run(options: &Options, log: &dyn Fn(&str)) -> Result<Meta, String> {
             files[index].key
         ));
     }
+    if let Some(error) = fold_error {
+        return Err(spill_failed(error));
+    }
     log(&format!("Folding took {:.1}s of that", folding.as_secs_f64()));
     log(&format!("Observed and folded in {:.1}s", started.elapsed().as_secs_f64()));
     if tally.submission_count == 0 {
         return Err("No submission could be loaded; keeping the previous output".into());
     }
     if options.stats {
-        let report = acc.memory_report();
-        let total: usize = report.iter().map(|line| line.bytes).sum();
-        log(&format!("Fold holds about {} MB:", total / 1_000_000));
-        for line in report.iter().filter(|line| line.bytes > 0) {
+        let memory = acc.memory_report();
+        let total: usize = memory.iter().map(|line| line.bytes).sum();
+        log(&format!("Fold holds about {} MB in memory:", total / 1_000_000));
+        for line in memory.iter().filter(|line| line.bytes > 0) {
+            log(&format!("  {:>8} MB {:>12} rows  {}", line.bytes / 1_000_000, line.rows, line.field));
+        }
+        let disk = acc.disk_report();
+        let total: usize = disk.iter().map(|line| line.bytes).sum();
+        log(&format!("and {} MB of observations on disk:", total / 1_000_000));
+        for line in disk.iter().filter(|line| line.bytes > 0) {
             log(&format!("  {:>8} MB {:>12} rows  {}", line.bytes / 1_000_000, line.rows, line.field));
         }
     }
@@ -219,10 +260,11 @@ pub fn run(options: &Options, log: &dyn Fn(&str)) -> Result<Meta, String> {
     let millis = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default();
     let generated_at = iso_timestamp(millis);
     let finalize_started = std::time::Instant::now();
-    let bundle = finalize(&acc, tally.submission_count, &generated_at);
+    let session_count = acc.session_count();
+    let bundle = finalize(acc, tally.submission_count, &generated_at).map_err(spill_failed)?;
     log(&format!("Finalized in {:.1}s", finalize_started.elapsed().as_secs_f64()));
     let meta = Meta {
-        session_count: acc.session_count(),
+        session_count,
         submission_count: tally.submission_count,
         export_count: tally.export_count,
         skipped_files: tally.skipped_files,
@@ -230,8 +272,71 @@ pub fn run(options: &Options, log: &dyn Fn(&str)) -> Result<Meta, String> {
         duplicate_sessions_skipped: tally.duplicates,
         generated_at,
     };
-    write_outputs(&options.output, &bundle, &meta).map_err(|e| format!("Writing {} failed: {e}", options.output.display()))?;
-    Ok(meta)
+    Ok((bundle, meta))
+}
+
+/// Marks a spill directory as the extractor's: what is in it is only ever its own observations.
+const SPILL_MARKER: &str = ".corrections-extractor-spill";
+
+/// The directory the fold's logs go to while a run lasts. Its contents are removed when the run
+/// ends, and the directory too if the run made it.
+struct SpillDir {
+    path: PathBuf,
+    made: bool,
+}
+
+impl SpillDir {
+    /// Takes an empty directory, makes a missing one, and clears one a stopped run left (it holds
+    /// [`SPILL_MARKER`]). Anything else in it is not the extractor's to delete: refused.
+    fn create(path: &Path) -> Result<SpillDir, String> {
+        let made = match std::fs::read_dir(path) {
+            Ok(entries) => {
+                let names: Vec<std::ffi::OsString> = entries
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<std::io::Result<_>>()
+                    .map_err(|error| format!("Reading {} failed: {error}", path.display()))?;
+                if !names.is_empty() && !names.iter().any(|name| name == SPILL_MARKER) {
+                    return Err(format!(
+                        "{} holds files that are not the extractor's: choose another --spill-dir, or empty it",
+                        path.display()
+                    ));
+                }
+                clear(path)?;
+                false
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(path).map_err(|error| format!("Creating {} failed: {error}", path.display()))?;
+                true
+            }
+            Err(error) => return Err(format!("Reading {} failed: {error}", path.display())),
+        };
+        let marker = path.join(SPILL_MARKER);
+        std::fs::write(&marker, "The corrections extractor's observations while a run lasts; removed when it ends.\n")
+            .map_err(|error| format!("Writing {} failed: {error}", marker.display()))?;
+        Ok(SpillDir { path: path.to_owned(), made })
+    }
+
+    fn remove(self) -> Result<(), String> {
+        clear(&self.path)?;
+        if self.made {
+            std::fs::remove_dir(&self.path).map_err(|error| format!("Removing {} failed: {error}", self.path.display()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Removes everything in `dir`, but not `dir` itself (it may be a mount point).
+fn clear(dir: &Path) -> Result<(), String> {
+    let failed = |error: std::io::Error| format!("Clearing {} failed: {error}", dir.display());
+    for entry in std::fs::read_dir(dir).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        if path.is_dir() && !path.is_symlink() {
+            std::fs::remove_dir_all(&path).map_err(failed)?;
+        } else {
+            std::fs::remove_file(&path).map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 /// WoW locale names; anything else from trace data could leave the output directory.
@@ -328,6 +433,8 @@ mod tests {
                 sample_percent: None,
                 threads,
                 stats: false,
+                spill_dir: self.dir.0.join("spill"),
+                segment_bytes: crate::spilled::SEGMENT_BYTES,
             };
             run(&options, &|_| {})
         }
@@ -400,6 +507,8 @@ mod tests {
             sample_percent: None,
             threads: 2,
             stats: false,
+            spill_dir: packed.0.join("spill"),
+            segment_bytes: crate::spilled::SEGMENT_BYTES,
         };
         let packed_meta = run(&options, &|_| {}).unwrap();
 
@@ -511,6 +620,52 @@ mod tests {
         let quests = read(&output.0.join("foreverQuestTraces.lua"));
         assert!(quests.contains("[96659] = {\n            [questKeys.name] = \"New\","), "{quests}");
         assert!(!quests.contains("[25] = {"), "{quests}");
+    }
+
+    #[test]
+    fn a_run_removes_its_spill_directory_whether_it_succeeds_or_not() {
+        let checkout = Checkout::new();
+        checkout.submission("2026-10/2026-10-01_000100Z_a.json", &export_string(&[titled_session(100.0, 96659, "A Title")]));
+        let output = TempDir::new("output");
+        checkout.run(&output.0, 2).unwrap();
+        assert!(!checkout.dir.0.join("spill").exists(), "removed after a run that wrote its output");
+
+        checkout.submission("2026-10/2026-10-01_000000Z_broken.json", "!QuestieTrace:1!abc$def!End:QuestieTrace:1!");
+        std::fs::remove_file(checkout.dir.0.join("submissions/2026-10/2026-10-01_000100Z_a.json")).unwrap();
+        checkout.run(&output.0, 2).unwrap_err();
+        assert!(!checkout.dir.0.join("spill").exists(), "removed after a run that failed");
+    }
+
+    #[test]
+    fn a_spill_directory_that_holds_anything_is_refused_and_left_as_it_is() {
+        let checkout = Checkout::new();
+        checkout.submission("2026-10/2026-10-01_000100Z_a.json", &export_string(&[titled_session(100.0, 96659, "A Title")]));
+        let kept = checkout.dir.0.join("spill/someone's.txt");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "not the extractor's").unwrap();
+        let output = TempDir::new("output");
+
+        let error = checkout.run(&output.0, 2).unwrap_err();
+
+        assert!(error.contains("not the extractor's") && error.contains("--spill-dir"), "{error}");
+        assert_eq!(read(&kept), "not the extractor's");
+        assert!(!output.0.join("meta.json").exists(), "no output from a refused run");
+    }
+
+    #[test]
+    fn a_spill_directory_a_stopped_run_left_is_cleared_and_used() {
+        let checkout = Checkout::new();
+        checkout.submission("2026-10/2026-10-01_000100Z_a.json", &export_string(&[titled_session(100.0, 96659, "A Title")]));
+        let spill = checkout.dir.0.join("spill");
+        std::fs::create_dir_all(spill.join("npcSpawns.segments")).unwrap();
+        std::fs::write(spill.join(SPILL_MARKER), "").unwrap();
+        std::fs::write(spill.join("npcSpawns.bin"), "half a log").unwrap();
+        let output = TempDir::new("output");
+
+        checkout.run(&output.0, 2).unwrap();
+
+        assert!(output.0.join("meta.json").exists());
+        assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 0, "emptied, and kept: the run did not make it");
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! comes.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex};
@@ -52,14 +53,15 @@ impl Drop for StopOnDrop<'_> {
 
 /// Runs `work` over `items` on `threads` workers (each with its own `init` state) and hands each
 /// result to `fold` on this thread, in the order of `items`. Err holds the index of the item
-/// whose work panicked; the items before it were folded, none after it.
+/// whose work panicked; the items before it were folded, none after it. A fold that breaks stops
+/// the run after that item: Ok, the items after it not folded.
 pub fn process_in_order<I, S, R>(
     items: &[I],
     threads: usize,
     ahead: usize,
     init: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, &I) -> R + Sync,
-    mut fold: impl FnMut(usize, R),
+    mut fold: impl FnMut(usize, R) -> ControlFlow<()>,
 ) -> Result<(), usize>
 where
     I: Sync,
@@ -103,9 +105,12 @@ where
             pending.insert(index, result);
             while let Some(result) = pending.remove(&expected) {
                 let Some(result) = result else { return Err(expected) };
-                fold(expected, result);
+                let flow = fold(expected, result);
                 expected += 1;
                 progress.set_folded(expected);
+                if flow.is_break() {
+                    return Ok(());
+                }
             }
             if expected == items.len() {
                 break;
@@ -130,7 +135,18 @@ mod tests {
             std::thread::sleep(Duration::from_micros((7 - item % 7) * 200));
             item * 10
         };
-        process_in_order(&items, 4, 16, || (), work, |index, result| folded.push((index, result))).unwrap();
+        process_in_order(
+            &items,
+            4,
+            16,
+            || (),
+            work,
+            |index, result| {
+                folded.push((index, result));
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
         let expected: Vec<(usize, u64)> = items.iter().map(|&i| (i as usize, i * 10)).collect();
         assert_eq!(folded, expected);
     }
@@ -154,6 +170,7 @@ mod tests {
                 // A slow fold makes the workers wait.
                 std::thread::sleep(Duration::from_micros(50));
                 folded.store(index + 1, Ordering::SeqCst);
+                ControlFlow::Continue(())
             },
         )
         .unwrap();
@@ -177,7 +194,10 @@ mod tests {
                 assert_ne!(item, 37, "the work fails on item 37");
                 item
             },
-            |index, _| folded.push(index),
+            |index, _| {
+                folded.push(index);
+                ControlFlow::Continue(())
+            },
         );
         assert_eq!(result, Err(37));
         assert_eq!(folded, (0..37).collect::<Vec<_>>(), "everything before the failure is folded, nothing after it");
@@ -196,7 +216,10 @@ mod tests {
                 *seen += 1;
                 *seen
             },
-            |_, seen| total += usize::from(seen == 1),
+            |_, seen| {
+                total += usize::from(seen == 1);
+                ControlFlow::Continue(())
+            },
         )
         .unwrap();
         assert!((1..=3).contains(&total), "one first item per worker that got work, got {total}");
@@ -205,8 +228,59 @@ mod tests {
     #[test]
     fn no_items_and_one_thread_work() {
         let mut calls = 0;
-        process_in_order(&[] as &[u8], 4, 4, || (), |_, _| (), |_, ()| calls += 1).unwrap();
-        process_in_order(&[1u8, 2, 3], 1, 1, || (), |_, &i| i, |_, i| calls += i as usize).unwrap();
+        process_in_order(
+            &[] as &[u8],
+            4,
+            4,
+            || (),
+            |_, _| (),
+            |_, ()| {
+                calls += 1;
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        process_in_order(
+            &[1u8, 2, 3],
+            1,
+            1,
+            || (),
+            |_, &i| i,
+            |_, i| {
+                calls += i as usize;
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
         assert_eq!(calls, 6);
+    }
+
+    #[test]
+    fn a_fold_that_breaks_stops_the_run_there_and_the_workers_soon_after() {
+        let items: Vec<usize> = (0..10_000).collect();
+        let worked = AtomicUsize::new(0);
+        let mut folded = Vec::new();
+        let result = process_in_order(
+            &items,
+            4,
+            8,
+            || (),
+            |_, &item| {
+                worked.fetch_add(1, Ordering::SeqCst);
+                item
+            },
+            |index, _| {
+                folded.push(index);
+                if index == 99 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(folded, (0..100).collect::<Vec<_>>(), "everything up to the break is folded, nothing after it");
+        // Workers stay within `ahead` items of the fold, and stop when it does.
+        assert!(worked.load(Ordering::SeqCst) < 200, "{} items were worked on", worked.load(Ordering::SeqCst));
     }
 }

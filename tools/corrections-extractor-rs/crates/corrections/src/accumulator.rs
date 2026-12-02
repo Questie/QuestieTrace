@@ -1,8 +1,9 @@
 //! What the fold collects from observed sessions, in fold order: per-value summaries of the
-//! scalar and translation fields, and every observation of the fields with a custom merge.
+//! scalar and translation fields in memory, and every observation of the fields with a custom
+//! merge in a log on disk ([`crate::spilled`]).
 //! (Which session copies are folded at all is decided in run.rs.)
 
-use crate::aggregate::{Num, ObservationsByEntity, ScalarSummary, SessionScalars};
+use crate::aggregate::{Num, ScalarSummary, SessionScalars};
 use crate::memory::FieldMemory;
 use crate::observation::{Localized, Observation, SessionId, Sessions};
 use crate::observe::{StagedLookups, StagedSession};
@@ -18,10 +19,12 @@ use crate::observers::quest::trigger_end::QuestTriggerEndValue;
 use crate::observers::quest::turn_in_poi::TurnInPoiValue;
 use crate::observers::spawn::SpawnObservation;
 use crate::probes::Faction;
+use crate::spilled::ObservationLog;
 use indexmap::IndexMap;
+use spill::Result;
 use std::hash::Hash;
+use std::path::Path;
 
-#[derive(Default)]
 pub struct Accumulator {
     pub sessions: Sessions,
 
@@ -35,23 +38,23 @@ pub struct Accumulator {
     pub item_name: ScalarSummary<String>,
     pub object_name: ScalarSummary<String>,
 
-    pub required_level: ObservationsByEntity<f64>,
-    pub objectives: ObservationsByEntity<Vec<ObjectiveSlot>>,
-    pub trigger_end: ObservationsByEntity<QuestTriggerEndValue>,
-    pub started_by: ObservationsByEntity<StartedByStarter>,
-    pub finished_by: ObservationsByEntity<FinishedByFinisher>,
-    pub reputation_reward: ObservationsByEntity<ReputationTurnInValue>,
-    pub quest_xp: ObservationsByEntity<QuestXpValue>,
-    pub quest_factions: ObservationsByEntity<Faction>,
+    pub required_level: ObservationLog<f64>,
+    pub objectives: ObservationLog<Vec<ObjectiveSlot>>,
+    pub trigger_end: ObservationLog<QuestTriggerEndValue>,
+    pub started_by: ObservationLog<StartedByStarter>,
+    pub finished_by: ObservationLog<FinishedByFinisher>,
+    pub reputation_reward: ObservationLog<ReputationTurnInValue>,
+    pub quest_xp: ObservationLog<QuestXpValue>,
+    pub quest_factions: ObservationLog<Faction>,
     /// In fold order across quests: turn-in spawns join their finisher's spawns in this order.
-    pub turn_in_poi: Vec<Observation<TurnInPoiValue>>,
-    pub npc_spawns: ObservationsByEntity<SpawnObservation>,
-    pub npc_level: ObservationsByEntity<f64>,
-    pub npc_friendly_to_faction: ObservationsByEntity<FactionReactionValue>,
-    pub npc_rank: ObservationsByEntity<i64>,
-    pub npc_drops: ObservationsByEntity<NpcDrop>,
-    pub object_drops: ObservationsByEntity<ObjectDrop>,
-    pub object_spawns: ObservationsByEntity<SpawnObservation>,
+    pub turn_in_poi: ObservationLog<TurnInPoiValue>,
+    pub npc_spawns: ObservationLog<SpawnObservation>,
+    pub npc_level: ObservationLog<f64>,
+    pub npc_friendly_to_faction: ObservationLog<FactionReactionValue>,
+    pub npc_rank: ObservationLog<i64>,
+    pub npc_drops: ObservationLog<NpcDrop>,
+    pub object_drops: ObservationLog<ObjectDrop>,
+    pub object_spawns: ObservationLog<SpawnObservation>,
 
     pub lookups: LookupAccumulator,
 }
@@ -97,6 +100,39 @@ impl LookupAccumulator {
 }
 
 impl Accumulator {
+    /// An empty accumulator whose logs are files in `dir`, read back `segment_bytes` at a time.
+    pub fn create(dir: &Path, segment_bytes: u64) -> Result<Accumulator> {
+        Ok(Accumulator {
+            sessions: Sessions::default(),
+            zone_or_sort: ScalarSummary::default(),
+            quest_name: ScalarSummary::default(),
+            quest_level: ScalarSummary::default(),
+            objectives_text: ScalarSummary::default(),
+            objective_count: ScalarSummary::default(),
+            npc_name: ScalarSummary::default(),
+            npc_sub_name: ScalarSummary::default(),
+            item_name: ScalarSummary::default(),
+            object_name: ScalarSummary::default(),
+            required_level: ObservationLog::create(dir, "requiredLevel", segment_bytes)?,
+            objectives: ObservationLog::create(dir, "objectives", segment_bytes)?,
+            trigger_end: ObservationLog::create(dir, "triggerEnd", segment_bytes)?,
+            started_by: ObservationLog::create(dir, "startedBy", segment_bytes)?,
+            finished_by: ObservationLog::create(dir, "finishedBy", segment_bytes)?,
+            reputation_reward: ObservationLog::create(dir, "reputationReward", segment_bytes)?,
+            quest_xp: ObservationLog::create(dir, "questXp", segment_bytes)?,
+            quest_factions: ObservationLog::create(dir, "questFactions", segment_bytes)?,
+            turn_in_poi: ObservationLog::create(dir, "turnInPoi", segment_bytes)?,
+            npc_spawns: ObservationLog::create(dir, "npcSpawns", segment_bytes)?,
+            npc_level: ObservationLog::create(dir, "npcLevel", segment_bytes)?,
+            npc_friendly_to_faction: ObservationLog::create(dir, "npcFriendlyToFaction", segment_bytes)?,
+            npc_rank: ObservationLog::create(dir, "npcRank", segment_bytes)?,
+            npc_drops: ObservationLog::create(dir, "npcDrops", segment_bytes)?,
+            object_drops: ObservationLog::create(dir, "objectDrops", segment_bytes)?,
+            object_spawns: ObservationLog::create(dir, "objectSpawns", segment_bytes)?,
+            lookups: LookupAccumulator::default(),
+        })
+    }
+
     /// Folded sessions so far.
     pub fn session_count(&self) -> usize {
         self.sessions.len()
@@ -104,7 +140,7 @@ impl Accumulator {
 
     /// Adds one observed session; sessions must come in fold order. Every staged field is named
     /// here, so a field added to StagedSession and not collected is a compile error.
-    pub fn add(&mut self, staged: StagedSession) {
+    pub fn add(&mut self, staged: StagedSession) -> Result<()> {
         let StagedSession {
             server_time,
             zone_or_sort,
@@ -146,29 +182,30 @@ impl Accumulator {
         self.item_name.add_session(item_name, s, sessions);
         self.object_name.add_session(object_name, s, sessions);
 
-        self.required_level.add(assign(required_level, s));
-        self.objectives.add(assign(objectives, s));
-        self.trigger_end.add(assign(trigger_end, s));
-        self.started_by.add(assign(started_by, s));
-        self.finished_by.add(assign(finished_by, s));
-        self.reputation_reward.add(assign(reputation_reward, s));
-        self.quest_xp.add(assign(quest_xp, s));
-        self.quest_factions.add(assign(quest_factions, s));
-        self.turn_in_poi.extend(assign(turn_in_poi, s));
-        self.npc_spawns.add(assign(npc_spawns, s));
-        self.npc_level.add(assign(npc_level, s));
-        self.npc_friendly_to_faction.add(assign(npc_friendly_to_faction, s));
-        self.npc_rank.add(assign(npc_rank, s));
-        self.npc_drops.add(assign(npc_drops, s));
-        self.object_drops.add(assign(object_drops, s));
-        self.object_spawns.add(assign(object_spawns, s));
-
         self.lookups.add(lookups, s, sessions);
+
+        self.required_level.add(assign(required_level, s))?;
+        self.objectives.add(assign(objectives, s))?;
+        self.trigger_end.add(assign(trigger_end, s))?;
+        self.started_by.add(assign(started_by, s))?;
+        self.finished_by.add(assign(finished_by, s))?;
+        self.reputation_reward.add(assign(reputation_reward, s))?;
+        self.quest_xp.add(assign(quest_xp, s))?;
+        self.quest_factions.add(assign(quest_factions, s))?;
+        self.turn_in_poi.add(assign(turn_in_poi, s))?;
+        self.npc_spawns.add(assign(npc_spawns, s))?;
+        self.npc_level.add(assign(npc_level, s))?;
+        self.npc_friendly_to_faction.add(assign(npc_friendly_to_faction, s))?;
+        self.npc_rank.add(assign(npc_rank, s))?;
+        self.npc_drops.add(assign(npc_drops, s))?;
+        self.object_drops.add(assign(object_drops, s))?;
+        self.object_spawns.add(assign(object_spawns, s))?;
+        Ok(())
     }
 }
 
 impl Accumulator {
-    /// Approximate memory per field, largest first (`--stats`).
+    /// Approximate memory per in-memory field, largest first (`--stats`).
     pub fn memory_report(&self) -> Vec<FieldMemory> {
         let mut report = Vec::new();
         let mut add = |field: &'static str, (rows, bytes): (usize, usize)| report.push(FieldMemory { field, rows, bytes });
@@ -181,23 +218,6 @@ impl Accumulator {
         add("npcSubName (scalar)", self.npc_sub_name.memory());
         add("itemName (scalar)", self.item_name.memory());
         add("objectName (scalar)", self.object_name.memory());
-        add("requiredLevel", self.required_level.memory());
-        add("objectives", self.objectives.memory());
-        add("triggerEnd", self.trigger_end.memory());
-        add("startedBy", self.started_by.memory());
-        add("finishedBy", self.finished_by.memory());
-        add("reputationReward", self.reputation_reward.memory());
-        add("questXp", self.quest_xp.memory());
-        add("questFactions", self.quest_factions.memory());
-        let poi = self.turn_in_poi.capacity() * std::mem::size_of::<Observation<TurnInPoiValue>>();
-        add("turnInPoi", (self.turn_in_poi.len(), poi));
-        add("npcSpawns", self.npc_spawns.memory());
-        add("npcLevel", self.npc_level.memory());
-        add("npcFriendlyToFaction", self.npc_friendly_to_faction.memory());
-        add("npcRank", self.npc_rank.memory());
-        add("npcDrops", self.npc_drops.memory());
-        add("objectDrops", self.object_drops.memory());
-        add("objectSpawns", self.object_spawns.memory());
         let lookups = [
             ("lookup npcName", sum_locales(&self.lookups.npc_name)),
             ("lookup npcSubName", sum_locales(&self.lookups.npc_sub_name)),
@@ -209,6 +229,36 @@ impl Accumulator {
         for (field, memory) in lookups {
             add(field, memory);
         }
+        report.sort_by_key(|line| std::cmp::Reverse(line.bytes));
+        report
+    }
+
+    /// Observations and bytes per log on disk, largest first (`--stats`).
+    pub fn disk_report(&self) -> Vec<FieldMemory> {
+        let mut report = Vec::new();
+        let mut add = |field: &'static str, (rows, bytes): (u64, u64)| {
+            report.push(FieldMemory {
+                field,
+                rows: rows as usize,
+                bytes: bytes as usize,
+            })
+        };
+        add("requiredLevel", self.required_level.size());
+        add("objectives", self.objectives.size());
+        add("triggerEnd", self.trigger_end.size());
+        add("startedBy", self.started_by.size());
+        add("finishedBy", self.finished_by.size());
+        add("reputationReward", self.reputation_reward.size());
+        add("questXp", self.quest_xp.size());
+        add("questFactions", self.quest_factions.size());
+        add("turnInPoi", self.turn_in_poi.size());
+        add("npcSpawns", self.npc_spawns.size());
+        add("npcLevel", self.npc_level.size());
+        add("npcFriendlyToFaction", self.npc_friendly_to_faction.size());
+        add("npcRank", self.npc_rank.size());
+        add("npcDrops", self.npc_drops.size());
+        add("objectDrops", self.object_drops.size());
+        add("objectSpawns", self.object_spawns.size());
         report.sort_by_key(|line| std::cmp::Reverse(line.bytes));
         report
     }

@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 trace-data.workspace = true
 trace-pack.workspace = true
+spill.workspace = true
 indexmap.workspace = true
 mimalloc.workspace = true
 libmimalloc-sys.workspace = true
