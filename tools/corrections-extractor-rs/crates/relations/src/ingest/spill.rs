@@ -12,9 +12,10 @@
 //! is a varint byte length, then the record. They live in a directory removed when ingest ends.
 
 use super::distill::{DistillStats, DistilledSession, EpisodeDraft, PendingGreeting, TitleObservation};
-use crate::episode_store::codec::{codec_struct, read_varint, write_varint, Decode, Encode, Input};
+use crate::episode_store::codec::{read_varint, write_varint, Decode, Encode, Input};
 use anyhow::{bail, Context, Result};
 use rustc_hash::FxHasher;
+use spill::codec_struct;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::hash::Hasher;
