@@ -46,3 +46,6 @@ To port the TypeScript tool's newer changes, follow [PARITY.md](PARITY.md).
 cargo test
 cargo clippy --all-targets
 ```
+
+To see where a run holds its memory, `scripts/measure-memory.sh OUTDIR -- <command>` records the
+peak and, every 2 seconds, the memory next to the step the command was at.
