@@ -1061,6 +1061,7 @@ mod tests {
             outcome: Outcome::Accepted,
             because: None,
             status: None,
+            copy_of: None,
             claims,
             contributions: &[],
         }

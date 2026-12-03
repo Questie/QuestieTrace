@@ -345,6 +345,7 @@ mod tests {
             input_count: 0,
             params: serde_json::Value::Null,
             covered_quest_ids: vec![],
+            copies: None,
             candidates: candidates
                 .iter()
                 .map(|&(quest_id, field, target, score)| RelationCandidate {

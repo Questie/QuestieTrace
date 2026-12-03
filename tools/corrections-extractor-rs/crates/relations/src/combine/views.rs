@@ -2,17 +2,20 @@
 //! breadcrumb is breadcrumbForQuestId on one side and breadcrumbs on the other), with its status
 //! against the quest's reference data. relations.json and the review both render these.
 
+use super::copies::Copies;
 use super::crossval::{Contribution, ScoredEdge};
 use super::edges::{Claim, Domain, EdgeKey, EdgeKind, QuestDomains, Reference, Truth};
 use super::resolve::{Outcome, Resolution};
 use crate::model::{QuestCatalog, QuestId, RelationField, RelationSet};
+use crate::race_masks::Audiences;
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
 /// Against the quest's reference relations (authored for Forever-new quests, inherited for
 /// Classic):
-/// - agree: the reference has this target in this field.
+/// - agree: the reference has this target in this field, or a copy of it that works the same in
+///   game ([`stands_in_for`]).
 /// - new: the reference has nothing in this field (prerequisites: in either list; always the case
 ///   without reference data).
 /// - conflict: the reference has other targets in this field.
@@ -45,6 +48,8 @@ pub struct EdgeView<'s> {
     pub because: Option<EdgeKey>,
     /// Only for edges written to the RelationSet.
     pub status: Option<Status>,
+    /// When the edge agrees through a copy: the reference's target it is a copy of.
+    pub copy_of: Option<QuestId>,
     pub claims: &'s [Claim<'s>],
     pub contributions: &'s [Contribution<'s>],
 }
@@ -134,15 +139,38 @@ fn perspectives(key: EdgeKey, relations: &std::collections::BTreeMap<QuestId, Re
     }
 }
 
-fn status_of(field: RelationField, target: QuestId, reference: Option<&RelationSet>) -> Status {
+/// What decides whether a written copy stands in for the reference's target.
+struct CopyRules<'s> {
+    copies: &'s Copies,
+    audiences: &'s Audiences<'s>,
+}
+
+/// Whether `quest`'s `field` set to `written` works in game as it would set to `reference`, a copy
+/// of it (see [`Copies`]: the server completes the two together). Prerequisites only ask whether a
+/// quest is completed, so a copy always does. Questie hides a quest while an exclusiveTo target is
+/// in the log too, which a copy is not: there it only does when no one who can take `quest` can take
+/// `written` (Forever's faction and race copies). Every other field is compared exactly.
+fn stands_in_for(rules: &CopyRules, quest: QuestId, field: RelationField, written: QuestId, reference: QuestId) -> bool {
+    rules.copies.are_copies(written, reference)
+        && match field {
+            RelationField::PreQuestSingle | RelationField::PreQuestGroup => true,
+            RelationField::ExclusiveTo => rules.audiences.are_disjoint(quest, written),
+            _ => false,
+        }
+}
+
+/// The status, and for an agreement through a copy, the reference's target it is a copy of.
+fn status_of(quest: QuestId, field: RelationField, target: QuestId, reference: Option<&RelationSet>, rules: &CopyRules) -> (Status, Option<QuestId>) {
     let values = |name: &RelationField| reference.and_then(|set| set.get(name)).map_or(&[][..], Vec::as_slice);
     // The same target under the other prerequisite list kind is a conflict, not agreement.
     if slot(field).iter().all(|name| values(name).is_empty()) {
-        Status::New
+        (Status::New, None)
     } else if values(&field).contains(&target) {
-        Status::Agree
+        (Status::Agree, None)
+    } else if let Some(&copy_of) = values(&field).iter().find(|&&value| stands_in_for(rules, quest, field, target, value)) {
+        (Status::Agree, Some(copy_of))
     } else {
-        Status::Conflict
+        (Status::Conflict, None)
     }
 }
 
@@ -161,6 +189,7 @@ pub struct ViewSources<'s> {
     pub truth: &'s Truth<'s>,
     pub domains: &'s QuestDomains,
     pub catalog: &'s QuestCatalog,
+    pub copies: &'s Copies,
 }
 
 /// One view per quest an edge at or above `min_shown` (or a written one) touches, and per authored
@@ -172,7 +201,10 @@ pub fn build_quest_views<'s>(sources: &ViewSources<'s>, min_shown: f64) -> Index
         truth,
         domains,
         catalog,
+        copies,
     } = *sources;
+    let audiences = Audiences::new(catalog);
+    let rules = CopyRules { copies, audiences: &audiences };
     let mut views: IndexMap<QuestId, QuestView<'s>> = IndexMap::new();
     let view_of = |views: &mut IndexMap<QuestId, QuestView<'s>>, quest_id: QuestId| -> usize {
         let entry = views.entry(quest_id);
@@ -220,6 +252,10 @@ pub fn build_quest_views<'s>(sources: &ViewSources<'s>, min_shown: f64) -> Index
         };
         for (quest_id, field, target) in perspectives(edge.key, &resolution.relations) {
             let index = view_of(&mut views, quest_id);
+            let (status, copy_of) = match written.then(|| status_of(quest_id, field, target, truth.get(&quest_id).copied(), &rules)) {
+                Some((status, copy_of)) => (Some(status), copy_of),
+                None => (None, None),
+            };
             views[index].edges.push(EdgeView {
                 key: edge.key,
                 field,
@@ -228,7 +264,8 @@ pub fn build_quest_views<'s>(sources: &ViewSources<'s>, min_shown: f64) -> Index
                 held_out: edge.held_out,
                 outcome: decision.outcome,
                 because: decision.because,
-                status: written.then(|| status_of(field, target, truth.get(&quest_id).copied())),
+                status,
+                copy_of,
                 claims: edge.claims,
                 contributions: edge.contributions,
             });
@@ -244,8 +281,11 @@ pub fn build_quest_views<'s>(sources: &ViewSources<'s>, min_shown: f64) -> Index
         let Some(reference) = truth.get(&view.quest_id) else { continue };
         for (&field, targets) in reference.iter() {
             let written: FxHashSet<QuestId> = slot(field).iter().flat_map(|&name| view.relation(name).iter().copied()).collect();
+            // A copy written in its place counts where it does for the status.
+            let is_written =
+                |target: &QuestId| written.contains(target) || written.iter().any(|&other| stands_in_for(&rules, view.quest_id, field, other, *target));
             view.reference_only
-                .extend(targets.iter().filter(|target| !written.contains(target)).map(|&target| (field, target)));
+                .extend(targets.iter().filter(|target| !is_written(target)).map(|&target| (field, target)));
         }
     }
     views
@@ -270,6 +310,107 @@ mod tests {
             held_out: true,
             contributions: vec![],
         }
+    }
+
+    #[test]
+    fn a_target_agrees_with_the_reference_target_it_is_a_copy_of_where_copies_work_the_same_in_game() {
+        use crate::model::CatalogQuest;
+        use crate::test_support::{catalog, catalog_quest};
+        use RelationField::{ExclusiveTo, NextQuestInChain, PreQuestGroup, PreQuestSingle};
+        const ALLIANCE: u64 = 4_294_967_373;
+        const HORDE: u64 = 8_589_934_770;
+        // Each quest is authored with one target and gets a copy of it (8 is no copy of 7):
+        // - 30, 40: prerequisites, which only ask for completion; 45 gets its copy in the other list.
+        // - 50 (Alliance) is exclusive to 51 and gets 52, 51's Horde copy, which no one who can take
+        //   50 can hold; 60 gets 62, an Alliance copy that a character could hold while offered 60.
+        // - 70 chains into 71 and gets 72: Questie also looks for the next quest in the log.
+        let truth = GroundTruth {
+            tiers: GroundTruthTiers {
+                authored_forever: BTreeMap::from([
+                    (30, RelationSet::from([(PreQuestSingle, vec![5])])),
+                    (40, RelationSet::from([(PreQuestSingle, vec![7])])),
+                    (45, RelationSet::from([(PreQuestGroup, vec![9])])),
+                    (50, RelationSet::from([(ExclusiveTo, vec![51])])),
+                    (60, RelationSet::from([(ExclusiveTo, vec![61])])),
+                    (70, RelationSet::from([(NextQuestInChain, vec![71])])),
+                ]),
+                inherited_classic: BTreeMap::new(),
+            },
+            ..GroundTruth::default()
+        };
+        let scored = vec![
+            scored(EdgeKind::Prerequisite, 30, 6, 0.97),
+            scored(EdgeKind::Prerequisite, 40, 8, 0.97),
+            scored(EdgeKind::Prerequisite, 45, 10, 0.97),
+            scored(EdgeKind::Exclusive, 50, 52, 0.97),
+            scored(EdgeKind::Exclusive, 60, 62, 0.97),
+            scored(EdgeKind::Next, 70, 72, 0.97),
+        ];
+        let resolvable: Vec<ResolvableEdge> = scored
+            .iter()
+            .map(|edge| ResolvableEdge {
+                key: edge.key(),
+                probability: edge.probability,
+                claims: &edge.edge.claims,
+            })
+            .collect();
+        let resolution = resolve_relations(
+            &resolvable,
+            &ResolveOptions {
+                min_score: 0.9,
+                clique_min_score: 0.5,
+                and_min_score: 0.5,
+                known_quest: &|_| true,
+                family_of: &|quest_id| quest_id,
+                are_copies: &|_, _| false,
+                trusts_and: &|_, _| false,
+            },
+        );
+        let masked = |id: QuestId, races: u64| CatalogQuest {
+            required_races: Some(races),
+            ..catalog_quest(id)
+        };
+        let catalog = catalog([
+            masked(50, ALLIANCE),
+            masked(51, ALLIANCE),
+            masked(52, HORDE),
+            masked(60, ALLIANCE),
+            masked(61, ALLIANCE),
+            masked(62, ALLIANCE),
+        ]);
+        let (truth_lookup, domains) = (truth_lookup(&truth), QuestDomains::new(&truth));
+        let copies = Copies::new([(5, 6), (9, 10), (51, 52), (61, 62), (71, 72)]);
+        let views = build_quest_views(
+            &ViewSources {
+                scored: &scored,
+                resolution: &resolution,
+                truth: &truth_lookup,
+                domains: &domains,
+                catalog: &catalog,
+                copies: &copies,
+            },
+            0.5,
+        );
+
+        let status = |quest_id: QuestId| -> Vec<_> { views[&quest_id].edges.iter().map(|edge| (edge.target, edge.status, edge.copy_of)).collect() };
+        assert_eq!(status(30), [(6, Some(Status::Agree), Some(5))]);
+        assert_eq!(status(40), [(8, Some(Status::Conflict), None)]);
+        assert_eq!(
+            status(45),
+            [(10, Some(Status::Conflict), None)],
+            "the other prerequisite list, as for the same target"
+        );
+        assert_eq!(status(50), [(52, Some(Status::Agree), Some(51))]);
+        assert_eq!(status(52), [(50, Some(Status::New), None)], "52 has no reference data");
+        assert_eq!(status(60), [(62, Some(Status::Conflict), None)]);
+        assert_eq!(status(70), [(72, Some(Status::Conflict), None)]);
+        // An authored target is not missing from the output where a copy stands in for it.
+        for quest_id in [30, 45, 50] {
+            assert!(views[&quest_id].reference_only.is_empty(), "{quest_id}");
+        }
+        assert_eq!(views[&40].reference_only, [(PreQuestSingle, 7)]);
+        assert_eq!(views[&60].reference_only, [(ExclusiveTo, 61)]);
+        assert_eq!(views[&70].reference_only, [(NextQuestInChain, 71)]);
     }
 
     #[test]
@@ -311,18 +452,21 @@ mod tests {
                 clique_min_score: 0.5,
                 and_min_score: 0.5,
                 known_quest: &|_| true,
-                family_of: &|quest_id| quest_id.to_string(),
+                family_of: &|quest_id| quest_id,
+                are_copies: &|_, _| false,
                 trusts_and: &|_, _| false,
             },
         );
         let (truth_lookup, domains) = (truth_lookup(&truth), QuestDomains::new(&truth));
         let catalog = QuestCatalog::default();
+        let copies = Copies::default();
         let sources = ViewSources {
             scored: &scored,
             resolution: &resolution,
             truth: &truth_lookup,
             domains: &domains,
             catalog: &catalog,
+            copies: &copies,
         };
 
         let views = build_quest_views(&sources, 0.5);

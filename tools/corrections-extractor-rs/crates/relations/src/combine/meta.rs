@@ -150,6 +150,7 @@ mod tests {
             outcome,
             because: None,
             status,
+            copy_of: None,
             claims: &[],
             contributions: &[],
         };

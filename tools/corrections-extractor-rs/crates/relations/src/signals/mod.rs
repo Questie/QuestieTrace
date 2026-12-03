@@ -57,6 +57,9 @@ pub struct Findings {
     pub params: serde_json::Value,
     /// Every quest the signal could judge, with or without a candidate: recall depends on it.
     pub covered_quest_ids: Vec<QuestId>,
+    /// Pairs of quests the signal found to be copies of one quest (see [`CandidateFile::copies`]):
+    /// Some, possibly empty, exactly when [`Signal::lists_copies`].
+    pub copies: Option<Vec<(QuestId, QuestId)>>,
     pub candidates: Vec<RelationCandidate>,
     /// Written to `reports/<name>.json`, e.g. ("handoff-timing", {...}).
     pub reports: Vec<(&'static str, serde_json::Value)>,
@@ -86,6 +89,11 @@ pub trait Signal: Sync {
     /// What the signal found; [`run_one`] makes its files of it. Fails when the episodes cannot
     /// be read.
     fn run(&self, input: &SignalInput) -> Result<Findings>;
+    /// Whether the signal lists copies ([`Findings::copies`]). Combine refuses its candidates file
+    /// without them: one left from a run before it did.
+    fn lists_copies(&self) -> bool {
+        false
+    }
 }
 
 /// Every signal, in the order the pipeline lists them.
@@ -182,6 +190,7 @@ pub fn run_one(signal: &dyn Signal, input: &SignalInput) -> Result<SignalOutput>
         input_count,
         params,
         covered_quest_ids,
+        copies,
         candidates,
         reports,
     } = signal.run(input)?;
@@ -202,6 +211,7 @@ pub fn run_one(signal: &dyn Signal, input: &SignalInput) -> Result<SignalOutput>
             input_count,
             params,
             covered_quest_ids,
+            copies,
             candidates,
         },
         reports,
@@ -246,6 +256,7 @@ mod tests {
                 input_count: 0,
                 params: serde_json::Value::Null,
                 covered_quest_ids: vec![10],
+                copies: None,
                 candidates: vec![RelationCandidate {
                     quest_id: 10,
                     field: RelationField::PreQuestSingle,

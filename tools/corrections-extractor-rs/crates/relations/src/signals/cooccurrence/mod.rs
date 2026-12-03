@@ -83,10 +83,15 @@ impl Signal for Cooccurrence {
         "completion histories across characters -> implication/exclusion"
     }
 
+    fn lists_copies(&self) -> bool {
+        true
+    }
+
     fn run(&self, input: &SignalInput) -> Result<Findings> {
         let Analysis {
             candidates,
             covered,
+            copies,
             mut report,
             input_count,
             episodes_read,
@@ -101,6 +106,7 @@ impl Signal for Cooccurrence {
             input_count,
             params: to_json(&params),
             covered_quest_ids: covered,
+            copies: Some(copies),
             candidates,
             reports: vec![("cooccurrence-summary", report)],
         })
@@ -113,6 +119,9 @@ pub struct Analysis {
     pub candidates: Vec<RelationCandidate>,
     /// Only quests judged for both fields, so neither field's recall counts quests it never saw.
     pub covered: Vec<QuestId>,
+    /// The co-flagged pairs that are copies of one quest ([`CoFlagEdge::is_copy`]), lower id first,
+    /// ascending.
+    pub copies: Vec<(QuestId, QuestId)>,
     /// reports/cooccurrence-summary.json, less `episodesRead`.
     pub report: serde_json::Value,
     /// The Forever episodes the histories were built from.
@@ -179,6 +188,7 @@ pub fn analyze(episodes: &dyn Episodes, catalog: &QuestCatalog, params: &Params)
     Ok(Analysis {
         candidates,
         covered,
+        copies: coflags.edges.iter().filter(|edge| edge.is_copy()).map(|edge| (edge.a, edge.b)).collect(),
         report,
         input_count,
         episodes_read,
@@ -437,5 +447,26 @@ mod tests {
         );
         // 8 was only ever completed before capture, so co-flagging never judged it.
         assert_eq!(analysis.covered, [41, 42]);
+    }
+
+    #[test]
+    fn lists_as_copies_only_co_flagged_pairs_each_turned_in_by_someone() {
+        // 41 and 42 each flag the other when turned in; 43 is only ever flagged by turning in 44.
+        let flagging = |keys: &[&str], turned_in: QuestId, flagged: QuestId| {
+            characters(keys, || SessionSpec {
+                initial: vec![8],
+                turn_ins: vec![(100.0, turned_in)],
+                flags: vec![(100.5, flagged)],
+                ..SessionSpec::default()
+            })
+        };
+        let mut episodes = flagging(&["a", "b"], 41, 42);
+        episodes.extend(flagging(&["c", "d"], 42, 41));
+        episodes.extend(flagging(&["e", "f", "g"], 44, 43));
+        let analysis = analyze(&InMemory(&episodes), &catalog_of([8, 41, 42, 43, 44]), &PARAMS).unwrap();
+
+        let claimed: Vec<(QuestId, QuestId)> = analysis.candidates.iter().map(|candidate| (candidate.quest_id, candidate.target)).collect();
+        assert_eq!(claimed, [(41, 42), (42, 41), (43, 44), (44, 43)], "both are claimed exclusive");
+        assert_eq!(analysis.copies, [(41, 42)]);
     }
 }

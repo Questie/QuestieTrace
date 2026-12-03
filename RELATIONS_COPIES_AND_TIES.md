@@ -51,29 +51,57 @@ treats a group of them as one prerequisite step ("any of them will do", `prerequ
    None of these changes anything in game: listing either copy is satisfied the same way. But they bury the real
    findings, and they invited a wrong reading.
 
-**The fix.**
+**The fix** (done).
 
-1. **One definition of a copy, used everywhere.** Cooccurrence's co-flag set is the authority: completed in the same
-   change, each turned in by different characters. Combine already reads `candidates/cooccurrence.json`, where these
-   pairs are the `exclusiveTo` candidates with `kind=coflag`. Build a `Copies` index from them once in combine (union
-   of co-flagged pairs above the signal's own threshold), plus the existing same-name rule.
-2. **Families are copy groups.** `family_of` in `choose_group_kind` returns the copy group (co-flagged ∪ same name),
-   not the name. Then a family with several copies stays OR, as the rule already intends: 98362 and 98397 become
-   `preQuestSingle` with the blessings as alternatives, which is what QuestieDB has.
-3. **Compare modulo copies.** In `status_of`, a target whose copy group meets the authored list is `agree` (shown as
-   "agree, copy of X" in the review), not `conflict`. An `exclusiveTo` between copies whose audiences cannot overlap
-   (disjoint race/class masks) is redundant: neither a conflict nor worth writing to the Lua.
-4. **offer-set** may keep `co_completed` for listing copies as alternatives, but should take copies from the same
-   definition instead of names, so the two signals agree.
+1. **One definition of a copy.** Cooccurrence's co-flag set is the authority: completed in the same change, each
+   turned in by different characters. Cooccurrence lists the co-flagged pairs turned in from both sides as `copies` in
+   its candidates file (a typed list, not the `kind=coflag` note text; 1,252 of 2,308 co-flags on December 2: a pair
+   only ever flagged one way can be a breadcrumb its target's turn-in flags), and combine builds one `Copies` index
+   from them (`combine/copies.rs`; copies of a copy are copies). Combine refuses a cooccurrence file without the list:
+   one left from an older run would quietly bring the old readings back.
+2. **Families for AND and OR.** Resolution's `family_of` (`choose_group_kind`, and the breadcrumb rule's copies) is a
+   `Families` group: copies, plus quests of the same name, as before. Copies alone are one prerequisite, an OR list:
+   98362 and 98397 become `preQuestSingle` with the blessings as alternatives, which is what QuestieDB has. Next to
+   another prerequisite, an AND list may name every copy, since completing one completes them all (only same-name
+   copies that complete separately keep a list OR). Cross-validation groups keep starting from same-name families: co-flagged copies are exclusive
+   pairs, which already join their groups, so the folds stay as they were.
+3. **Compare modulo copies, where copies work the same in game.** In `status_of`, a target that is a copy of the
+   reference's target is `agree`, shown as "agree, copy of X" in the review (`copyOf` in relations.json), not
+   `conflict`, and the reference's target does not count as missing. Prerequisites only ask whether a quest is
+   completed, so a copy always does; Questie also hides a quest while an exclusiveTo target is in the log, so there a
+   copy only does when no one who can take the quest can take the copy (the faction and race copies; the audience
+   check moved from offer-set's `VariantIndex` to `race_masks::Audiences`, so both use one). Other fields are
+   compared exactly. Only co-flags make copies here, not names: Call of
+   Earth's three steps share one name (1516, 1517 and 1518 are steps 1, 2 and 3), and co-flags keep them apart
+   ({1516, 1519, 92466, 94373} are step 1's copies, {1517, 1520, 92467, 94374} step 2's).
 
-**Tests.** Each fails today and passes after the fix:
+What changed from the first version of this plan, and why:
 
-- Two co-flagged copies with *different* names, both completed by every taker of X, both with offer-set
-  `preQuestGroup` evidence: X gets `preQuestSingle {both}`, never `preQuestGroup`. This is the differently named twin of
-  `keeps_same_name_copies_of_one_prerequisite_as_an_or_list_even_with_and_evidence`.
-- The authored data names copy A; the traces name copy B, co-flagged with A: status `agree`.
-- Alliance and Horde copies co-flagged with disjoint race masks: their `exclusiveTo` is not a conflict and is not
-  written.
+- **No "redundant" outcome for exclusiveTo between copies with disjoint audiences.** The plan wanted such pairs
+  neither counted nor written. On the run of December 2, 502 of the 1,364 written exclusive pairs are co-flagged
+  copies with disjoint race or class masks, 435 of them on quests with reference data, and QuestieDB lists 339 of
+  those itself: its authors do write cross-faction copies into `exclusiveTo`. Dropping them would contradict that
+  and cost recall. Comparing modulo copies already makes Darkspear's 18 agree.
+- **offer-set is unchanged.** Signals are independent of each other by design (`signals/mod.rs`), so offer-set
+  cannot take its copies from cooccurrence's. Its `co_completed` stays a stricter rule of its own (same name and
+  identical observations), and combine reconciles the two: 98362's AND claims from offer-set now fall into one family.
+
+**Result on the archive of December 1** (signals and combine re-run on the stored episodes): conflicts with the
+authored data 36 → 4 (94490, 94493, 96322 twice). 32 relations went from conflict to agree as copies: the 28 above and
+4 on Classic quests (1462, 1516, 1519, 7670). The only relations written differently are 98362's and 98397's, now
+OR lists. Held-out metrics: authored preQuestSingle TP 1114 → 1118, authored preQuestGroup FP 6 → 2, nothing else
+moved. Every other signal's file is unchanged. A replayed session shows a tauren druid turn in 98739 and the completed
+set gain all three blessings in one change, 98362 offered a moment later.
+
+**Tests.** Each failed before the fix and passes after it:
+
+- Two co-flagged copies with *different* names, each with a trusted `preQuestGroup` claim: `preQuestSingle {both}`;
+  with a third prerequisite, `preQuestGroup` of all three (`reads_co_flagged_copies_with_different_names_as_one_prerequisite`).
+- The authored data names copy A; the traces name copy B: agree for prerequisites and for an exclusiveTo across
+  audiences, conflict for an exclusiveTo within one audience, in the other prerequisite list, or for nextQuestInChain
+  (`a_target_agrees_with_the_reference_target_it_is_a_copy_of_where_copies_work_the_same_in_game`).
+- `Copies` and `Families`: copies of copies; two steps of one name are no copies but one family; cooccurrence lists only
+  pairs turned in from both sides; combine reads `copies` and refuses a cooccurrence file without them.
 
 ## Problem 2: prerequisites the recordings cannot separate are ranked anyway
 

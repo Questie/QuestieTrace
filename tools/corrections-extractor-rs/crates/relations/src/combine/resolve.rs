@@ -6,7 +6,7 @@
 //!      the catalog does not know are never written: Questie has no such quest, and a prerequisite
 //!      on one would hide the quest for good if it cannot be completed in Forever.
 //!   2. breadcrumbs: one target per breadcrumb; a breadcrumb B -> T replaces any "T needs B" and
-//!      any exclusivity between B and T, and between their same-name copies, and implies
+//!      any exclusivity between B and T, and between their copies (`family_of`), and implies
 //!      nextQuestInChain(B) = T (every breadcrumbForQuestId in Questie's Classic and Forever data
 //!      agrees, 214 of 215). Copies are parallel variants with the same structure, so a copy of B
 //!      is a breadcrumb for T's copies too, never their prerequisite. Where Forever completes all
@@ -65,8 +65,11 @@ pub struct ResolveOptions<'o> {
     pub and_min_score: f64,
     /// Whether the catalog (Questie's Forever data) knows the quest.
     pub known_quest: &'o dyn Fn(QuestId) -> bool,
-    /// Same-name copies share a family; a list of copies of one quest is always an OR list.
-    pub family_of: &'o dyn Fn(QuestId) -> String,
+    /// Copies of one quest share a family (see `super::copies::Families`), named by any one of its
+    /// quests; a list of copies of one quest is always an OR list.
+    pub family_of: &'o dyn Fn(QuestId) -> QuestId,
+    /// Whether two quests are copies the server completes together (`super::copies::Copies`).
+    pub are_copies: &'o dyn Fn(QuestId, QuestId) -> bool,
     /// Whether a claim from this source counts as evidence that the quest's prerequisites are ALL
     /// required.
     pub trusts_and: &'o dyn Fn(QuestId, &Claim) -> bool,
@@ -359,7 +362,7 @@ pub fn resolve_relations(input: &[ResolvableEdge], options: &ResolveOptions) -> 
 
     // 2. breadcrumbs
     let family_of = options.family_of;
-    let mut between_families: FxHashMap<(EdgeKind, String, String), Vec<Id>> = FxHashMap::default();
+    let mut between_families: FxHashMap<(EdgeKind, QuestId, QuestId), Vec<Id>> = FxHashMap::default();
     for id in input_ids.clone() {
         let EdgeKey { kind, quest, target } = r.edges[id].key;
         between_families.entry((kind, family_of(quest), family_of(target))).or_default().push(id);
@@ -387,15 +390,15 @@ pub fn resolve_relations(input: &[ResolvableEdge], options: &ResolveOptions) -> 
         for rival in rivals {
             r.drop_edge(rival, Outcome::RunnerUp, breadcrumb);
         }
-        // Some chains reuse one name for every step, so copies only count when the two names differ.
-        let same_name = family_of(b) == family_of(t);
+        // Some chains reuse one name for every step, so copies only count between two families.
+        let same_family = family_of(b) == family_of(t);
         let explained = [
             (EdgeKind::Prerequisite, t, b, EdgeKey::new(EdgeKind::Prerequisite, t, b)),
             (EdgeKind::Exclusive, b, t, EdgeKey::new(EdgeKind::Exclusive, b.min(t), b.max(t))),
         ];
         for (kind, from, to, exact) in explained {
             let mut replaced: Vec<Id> = r.by_key.get(&exact).copied().into_iter().collect();
-            if !same_name {
+            if !same_family {
                 replaced.extend(between_families.get(&(kind, family_of(from), family_of(to))).into_iter().flatten());
             }
             for id in replaced {
@@ -512,7 +515,7 @@ pub fn resolve_relations(input: &[ResolvableEdge], options: &ResolveOptions) -> 
         let quest_id = r.edges[id].key.quest;
         // Rule 8 must read the completed list as AND, or the edge would land in an OR list.
         let members: Vec<ResolvableEdge> = listed_prerequisites[&quest_id].iter().chain([&id]).map(|&member| r.edges[member]).collect();
-        let (kind, _) = choose_group_kind(&members, family_of, &|claim| (options.trusts_and)(quest_id, claim));
+        let (kind, _) = choose_group_kind(&members, family_of, options.are_copies, &|claim| (options.trusts_and)(quest_id, claim));
         if kind != RelationField::PreQuestGroup {
             continue;
         }
@@ -580,7 +583,7 @@ pub fn resolve_relations(input: &[ResolvableEdge], options: &ResolveOptions) -> 
     let mut notes = BTreeMap::new();
     for (&quest_id, ids) in &prerequisites_of {
         let list: Vec<ResolvableEdge> = ids.iter().map(|&id| r.edges[id]).collect();
-        let (field, note) = choose_group_kind(&list, options.family_of, &|claim| (options.trusts_and)(quest_id, claim));
+        let (field, note) = choose_group_kind(&list, options.family_of, options.are_copies, &|claim| (options.trusts_and)(quest_id, claim));
         if let Some(note) = note {
             notes.insert(quest_id, note);
         }
@@ -624,20 +627,23 @@ pub fn resolve_relations(input: &[ResolvableEdge], options: &ResolveOptions) -> 
     }
 }
 
-/// Prerequisites are an OR list (preQuestSingle) unless every distinct prerequisite (counting
-/// same-name copies as one) has a preQuestGroup claim from a source trusted for AND. Measured on
+/// Prerequisites are an OR list (preQuestSingle) unless every distinct prerequisite (counting the
+/// copies of one quest as one, see [`ResolveOptions::family_of`]) has a preQuestGroup claim from a
+/// source trusted for AND. Measured on
 /// the 11 judged quests with two or more accepted prerequisite families (2026-10): this rule got
 /// all 11 right, "always OR" 4, "always AND" 7. OR is also the safer mistake: it shows a quest
 /// early instead of hiding it.
 ///
-/// AND over a family with several copies is kept as OR: preQuestGroup would demand every copy,
-/// and the copies are usually faction variants nobody can all complete.
+/// AND over a family with several copies is kept as OR, unless the server completes them together:
+/// preQuestGroup would demand every copy, and copies that complete separately are usually faction
+/// variants nobody can all complete. Copies that complete together are all done once one is.
 pub fn choose_group_kind(
     prerequisites: &[ResolvableEdge],
-    family_of: &dyn Fn(QuestId) -> String,
+    family_of: &dyn Fn(QuestId) -> QuestId,
+    are_copies: &dyn Fn(QuestId, QuestId) -> bool,
     trusts_and: &dyn Fn(&Claim) -> bool,
 ) -> (RelationField, Option<String>) {
-    let mut families: IndexMap<String, Vec<&ResolvableEdge>> = IndexMap::new();
+    let mut families: IndexMap<QuestId, Vec<&ResolvableEdge>> = IndexMap::new();
     for edge in prerequisites {
         families.entry(family_of(edge.key.target)).or_default().push(edge);
     }
@@ -653,7 +659,8 @@ pub fn choose_group_kind(
         let note = format!("{} distinct prerequisites without AND evidence for each: kept as OR", families.len());
         return (RelationField::PreQuestSingle, Some(note));
     }
-    if families.values().any(|members| members.len() > 1) {
+    let complete_together = |members: &[&ResolvableEdge]| members[1..].iter().all(|edge| are_copies(members[0].key.target, edge.key.target));
+    if families.values().any(|members| !complete_together(members)) {
         return (
             RelationField::PreQuestSingle,
             Some("AND evidence, but a prerequisite has same-name copies: kept as OR".to_owned()),
@@ -760,8 +767,9 @@ mod tests {
             clique_min_score: 0.5,
             and_min_score: 0.5,
             known_quest: &|quest_id| quest_id != 404,
-            // Quests 1-99 are distinct; 100+ share a name with quest - 100 (same-name copies).
-            family_of: &|quest_id| format!("family-{}", quest_id % 100),
+            // Quests 1-99 are distinct; 100+ are copies of quest - 100.
+            family_of: &|quest_id| quest_id % 100,
+            are_copies: &|_, _| false,
             trusts_and: &|_, claim| claim.source == AND_SOURCE,
         };
         resolve_relations(edges, &options)
@@ -852,6 +860,50 @@ mod tests {
 
         assert_eq!(copies.relations[&10], set(&[(PreQuestSingle, &[1, 101])]));
         assert_eq!(copies_and_other.relations[&10], set(&[(PreQuestSingle, &[1, 2, 101])]));
+    }
+
+    /// 98362's case: everyone who took it had both blessings, so a signal claims each as an AND
+    /// member. They are copies the server completes together, with different names: one
+    /// prerequisite, so an OR list. With another prerequisite next to them, AND can list every copy,
+    /// since completing one completes all.
+    #[test]
+    fn reads_co_flagged_copies_with_different_names_as_one_prerequisite() {
+        use crate::combine::copies::{Copies, Families};
+        use crate::model::CatalogQuest;
+        use crate::test_support::{catalog, catalog_quest};
+        let named = |id: QuestId, name: &str| CatalogQuest {
+            name: Some(name.into()),
+            ..catalog_quest(id)
+        };
+        let quests = catalog([
+            named(7, "Another Prerequisite"),
+            named(98738, "Blessings of the Great Windborne Cat Spirit"),
+            named(98739, "Blessings of the Great Cat Spirit"),
+        ]);
+        let copies = Copies::new([(98738, 98739)]);
+        let families = Families::new(&quests, &copies);
+        let options = ResolveOptions {
+            min_score: 0.9,
+            clique_min_score: 0.5,
+            and_min_score: 0.5,
+            known_quest: &|_| true,
+            family_of: &|quest_id| families.of(quest_id),
+            are_copies: &|a, b| copies.are_copies(a, b),
+            trusts_and: &|_, claim| claim.source == AND_SOURCE,
+        };
+        let result = resolve_relations(
+            &[
+                and_edge(98362, 98738),
+                and_edge(98362, 98739),
+                and_edge(20, 7),
+                and_edge(20, 98738),
+                and_edge(20, 98739),
+            ],
+            &options,
+        );
+
+        assert_eq!(result.relations[&98362], set(&[(PreQuestSingle, &[98738, 98739])]));
+        assert_eq!(result.relations[&20], set(&[(PreQuestGroup, &[7, 98738, 98739])]));
     }
 
     #[test]
