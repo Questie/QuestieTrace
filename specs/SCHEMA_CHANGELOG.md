@@ -15,6 +15,10 @@ Streams are listed with their exact names in [SCHEMA_SPEC.md](./SCHEMA_SPEC.md).
 
 Releases and their version: 9 = v1.0.0, v1.0.1 · 10 = v1.1.0, v1.1.1 · 11 = v1.2.0 · 12 = v1.3.0, v1.4.0 · 13 = v1.5.0, v1.6.0 · 14 = v1.6.1 · 15 = v1.7.0 · 16 = v1.8.0 to v1.9.1 · 17 = v1.9.2 · 18 = v1.10.0 to v1.12.0 · 19 = v1.13.0, v1.13.1 · 20 = v1.13.2 · 21 = v1.14.0. For later releases, `git show <tag>:QuestieTrace.lua` has the number, so this list does not have to be kept up to date.
 
+## 23
+
+- **Changed** `C_Map.GetPlayerMapPosition["player"]` is thinned. Where the player moves in a straight line at constant speed, only the ends of the run are kept: a sample is dropped when it lies within 0.0001 (one step of the recorded precision), per axis, of the line between the samples kept around it, at its time. Turns, stops and changes of speed keep their samples, and so does the position in effect when anything else is recorded (an event or any other stream's entry, also one at the same `t`). Values are rounded as before, and "no position" is still a nil entry. Measured offline on recent traces, about a third of the samples remain. **Consumers**: the position at or before the `t` of any event or entry is the same as before. Between two samples, interpolate linearly in `t` to place the player, instead of holding the earlier sample; the heading of two consecutive samples is that of the whole run between them. A lookup at other times, such as the nearest sample within a window, can find a sample further away than before. Below 23 there is a sample on nearly every 0.2 s tick the player moves.
+
 ## 22
 
 - **Added** `PlayerKnownSpells` through `C_SpellBook` and `C_SkillInfo.GetSkillLineInfoByID` on Forever, where neither spells nor skills were recorded before. Skills are keyed by skill ID, also those under a collapsed header.
