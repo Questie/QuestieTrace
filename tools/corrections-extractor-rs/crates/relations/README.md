@@ -25,9 +25,10 @@ master's layout and its Lua, whether its imported trace modules already hold rel
 builds and runs the pipeline. Trace-data defaults to the checkout next to QuestieTrace
 (`TRACE_DATA_DIR`). On the full archive of November 23 (200k submissions, 998k episodes) a run took
 14.5 minutes on 16 threads, most of it decoding submissions, and at most 4.3 GB of memory. On that of
-December 1 (606k submissions, 3.1M episodes) it took 66 minutes on 12 threads and 18.7 GiB, of which
-absence held most: absence now keeps its blocked moments on disk (4.1 GiB on that archive), but the
-other signals still grow with the archive (handoff, offer-set and cooccurrence 7-10 GiB there).
+December 1 (606k submissions, 3.1M episodes) it takes 67 minutes on 12 threads and at most 8.6 GiB
+(18.7 GiB before December 3): ingest 2.3, handoff 1.8, offer-set 3.4, absence 4.2 (its blocked moments
+on disk), cooccurrence 8.6. cooccurrence keeps every character's history at once, so its memory still
+grows with the number of characters; `scripts/measure-memory.sh` shows each step's peak.
 
 The binary itself takes everything from the environment:
 
