@@ -273,6 +273,9 @@ but most samples lie on straight runs at constant speed. From schema 23 the trac
   (section 4). A new map records a `C_Map.GetBestMapForUnit` entry, which keeps the last sample on the old map, and a
   line never goes on from one map onto another. Each start and stop in `IsPlayerMoving` is such a record too, so the
   position where the player stopped is kept.
+- **Every sample taken while `IsPlayerMoving` is false.** Momentum after a stop (a jump, a fall, a knockback) moves
+  the player for up to about half a second after the game says they stopped, and consumers read a gap while not
+  moving as standing still. On a client without `IsPlayerMoving` the tracker thins as if moving.
 - The samples around "no position" (a nil entry).
 
 `IsPlayerMoving` is sampled with the position (at once on `PLAYER_STARTED_MOVING` and `PLAYER_STOPPED_MOVING`, and on

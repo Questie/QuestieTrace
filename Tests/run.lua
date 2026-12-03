@@ -4812,10 +4812,18 @@ do
       "The next capture starts its own stream and thins it from the start")
   end
 
-  function PositionThinning.RecordsWhenThePlayerStartsAndStopsMoving()
-    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+  --- Give the runtime an IsPlayerMoving that answers true until told otherwise.
+  ---@param runtime TestRuntime
+  ---@return fun(moving: boolean) setMoving
+  local function MockMoving(runtime)
     local moving = true
     runtime.env.IsPlayerMoving = function() return moving end
+    return function(value) moving = value end
+  end
+
+  function PositionThinning.RecordsWhenThePlayerStartsAndStopsMoving()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    local setMoving = MockMoving(runtime)
     -- East at constant speed, a stop of 0.02 s at 1.1 s, on at the same speed, and a stop at 2.08 s
     MockPlayerPath(runtime, function(t)
       if t <= 1.1 then return 0.4 + 0.005 * t, 0.5 end
@@ -4823,13 +4831,13 @@ do
     end)
     runtime.core.StartCapture("moving")
     AdvanceTo(runtime, 1.1)
-    moving = false
+    setMoving(false)
     SendEvent(runtime, "PLAYER_STOPPED_MOVING")
     AdvanceTo(runtime, 1.12)
-    moving = true
+    setMoving(true)
     SendEvent(runtime, "PLAYER_STARTED_MOVING")
     AdvanceTo(runtime, 2.08)
-    moving = false
+    setMoving(false)
     SendEvent(runtime, "PLAYER_STOPPED_MOVING")
     AdvanceTo(runtime, 3)
 
@@ -4853,6 +4861,42 @@ do
     AdvanceTo(runtime, 2)
     assert(Session(runtime).functions.IsPlayerMoving == nil and #PositionStream(Session(runtime)) == 2,
       "A client without IsPlayerMoving records no moving state, and positions as before")
+  end
+
+  function PositionThinning.KeepsEverySampleWhileNotMoving()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    local setMoving = MockMoving(runtime)
+    -- East at constant speed until 2 s, but the client says the player stopped at 1.1 s: momentum, as after letting go
+    -- of the keys mid-jump. The drift stays on the run's line, so thinning alone would drop all of it.
+    MockPlayerPath(runtime, function(t) return 0.4 + 0.005 * math.min(t, 2), 0.5 end)
+    runtime.core.StartCapture("momentum")
+    AdvanceTo(runtime, 1.1)
+    setMoving(false)
+    SendEvent(runtime, "PLAYER_STOPPED_MOVING")
+    AdvanceTo(runtime, 3)
+
+    -- While not moving a gap reads as standing still, so every change of position is kept
+    AssertPositions(PositionStream(Session(runtime)), {
+      { 0, 0.4, 0.5 }, { 1.1, 0.4055, 0.5 }, { 1.2, 0.406, 0.5 }, { 1.4, 0.407, 0.5 },
+      { 1.6, 0.408, 0.5 }, { 1.8, 0.409, 0.5 }, { 2, 0.41, 0.5 },
+    }, "Every sample taken while not moving is kept")
+
+    runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    setMoving = MockMoving(runtime)
+    -- The same drift, but the player moves on at 1.5 s, still on the same line
+    MockPlayerPath(runtime, function(t) return 0.4 + 0.005 * math.min(t, 3), 0.5 end)
+    runtime.core.StartCapture("momentum, then moving on")
+    AdvanceTo(runtime, 1.1)
+    setMoving(false)
+    SendEvent(runtime, "PLAYER_STOPPED_MOVING")
+    AdvanceTo(runtime, 1.5)
+    setMoving(true)
+    SendEvent(runtime, "PLAYER_STARTED_MOVING")
+    AdvanceTo(runtime, 3.5)
+    AssertPositions(PositionStream(Session(runtime)), {
+      { 0, 0.4, 0.5 }, { 1.1, 0.4055, 0.5 }, { 1.2, 0.406, 0.5 }, { 1.4, 0.407, 0.5 }, { 1.5, 0.4075, 0.5 },
+      { 3, 0.415, 0.5 },
+    }, "Moving on never replaces the last sample taken while not moving")
   end
 
   function PositionThinning.NeverHoldsBackTheNewestSample()
@@ -5922,6 +5966,7 @@ local tests = {
   { name = "position ends its line without a position and on another map", run = PositionThinning.EndsItsLineWithoutPositionAndOnAnotherMap },
   { name = "position thins a restarted capture", run = PositionThinning.ThinsARestartedCapture },
   { name = "position records when the player starts and stops moving", run = PositionThinning.RecordsWhenThePlayerStartsAndStopsMoving },
+  { name = "position keeps every sample while not moving", run = PositionThinning.KeepsEverySampleWhileNotMoving },
   { name = "position never holds back the newest sample", run = PositionThinning.NeverHoldsBackTheNewestSample },
   { name = "reset time records realm calendar time", run = TestResetTimeRecordsCalendarTime },
   { name = "player progress records experience, rested bonus and money", run = TestPlayerProgressRecordsExperienceAndMoney },
