@@ -438,7 +438,14 @@ All tuple-returning functions MUST have `n` on every stored value.
 | `UnitSex` | scalar (number) | |
 | `UnitFactionGroup` | tuple (n=2) | englishFaction, localizedFaction |
 | `C_Map.GetBestMapForUnit` | scalar (number) | map ID |
-| `C_Map.GetPlayerMapPosition` | object ({x, y})/nil | *(derived compatibility)* current-map coordinates rounded to 4 decimals; nil when map/position is unavailable, including when no position API call was possible |
+| `C_Map.GetPlayerMapPosition` | object ({x, y})/nil | *(derived compatibility)* current-map coordinates rounded to 4 decimals; nil when map/position is unavailable, including when no position API call was possible. Schema 23+: thinned to the ends of straight, constant-speed runs, corners and the position in effect at every other recorded entry (see below) |
+
+**Thinned position (schema 23+).** The Position tracker samples every 0.2 s and on movement, but keeps a sample only where it is needed:
+
+- where the direction or the speed changes, and around a stop or "no position";
+- the sample in effect at the `t` of anything else recorded in the session (an event, or an entry of any other stream).
+
+Every dropped sample lies within 0.0001 per axis of the line between the samples kept around it, at its time. Reading "the position at or before `t`" for the `t` of a recorded entry therefore gives the same answer as from an unthinned stream. To place the player at any other time, interpolate linearly in `t` between the samples around it (across a stop this spreads the first step of moving on over the stop, as no sample was taken while standing).
 
 ### Parameterized by questId
 
