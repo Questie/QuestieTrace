@@ -83,6 +83,7 @@ impl Signal for Absence {
             covered_quest_ids,
             copies: None,
             covered_pairs: Some(covered_pairs),
+            ties: None,
             candidates,
             reports: vec![("absence-summary", to_json(&summary))],
         })

@@ -242,7 +242,8 @@ pub fn build_quest_views<'s>(sources: &ViewSources<'s>, min_shown: f64) -> Index
     for edge in shown {
         let Some(decision) = resolution.decisions.get(&edge.key) else { continue };
         let written = decision.outcome.is_written();
-        if !written && edge.probability < min_shown {
+        // An undecided tie is shown whatever its probability: the quest's note names it.
+        if !written && decision.outcome != Outcome::Undecided && edge.probability < min_shown {
             continue;
         }
         // A chain implied by a breadcrumb is as certain as the breadcrumb, whatever its own evidence says.
@@ -364,6 +365,7 @@ mod tests {
                 family_of: &|quest_id| quest_id,
                 are_copies: &|_, _| false,
                 trusts_and: &|_, _| false,
+                ties: &[],
             },
         );
         let masked = |id: QuestId, races: u64| CatalogQuest {
@@ -455,6 +457,7 @@ mod tests {
                 family_of: &|quest_id| quest_id,
                 are_copies: &|_, _| false,
                 trusts_and: &|_, _| false,
+                ties: &[],
             },
         );
         let (truth_lookup, domains) = (truth_lookup(&truth), QuestDomains::new(&truth));

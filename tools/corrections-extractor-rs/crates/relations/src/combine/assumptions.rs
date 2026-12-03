@@ -123,6 +123,9 @@ fn reason(edge: &EdgeView, quest_id: QuestId, other: &str) -> String {
     if edge.outcome == Outcome::AndGroup {
         text.push_str(", kept below the min score to complete its accepted AND list");
     }
+    if edge.outcome == Outcome::TieGroup {
+        text.push_str(", kept below the min score: no signal could tell it apart from the other prerequisites, and each has AND evidence of its own");
+    }
     text
 }
 

@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::eligibility::is_forever_interface;
 use crate::episode_store::Episodes;
 use crate::io;
-use crate::model::{CandidateFile, QuestCatalog, QuestEpisode, QuestId, RelationCandidate};
+use crate::model::{CandidateFile, QuestCatalog, QuestEpisode, QuestId, RelationCandidate, Tie};
 use anyhow::{bail, Result};
 use std::path::PathBuf;
 
@@ -63,6 +63,9 @@ pub struct Findings {
     /// The pairs of covered quests the signal could claim a two-sided relation between (see
     /// [`CandidateFile::covered_pairs`]): Some exactly when [`Signal::lists_covered_pairs`].
     pub covered_pairs: Option<Vec<(QuestId, QuestId)>>,
+    /// Prerequisites the signal could not tell apart ([`Tie`]): Some exactly when
+    /// [`Signal::lists_ties`].
+    pub ties: Option<Vec<Tie>>,
     pub candidates: Vec<RelationCandidate>,
     /// Written to `reports/<name>.json`, e.g. ("handoff-timing", {...}).
     pub reports: Vec<(&'static str, serde_json::Value)>,
@@ -100,6 +103,11 @@ pub trait Signal: Sync {
     /// Whether the signal lists the pairs it covers ([`Findings::covered_pairs`]). Combine refuses
     /// its candidates file without them, as for copies.
     fn lists_covered_pairs(&self) -> bool {
+        false
+    }
+    /// Whether the signal lists the prerequisites it could not tell apart ([`Findings::ties`]).
+    /// Combine refuses its candidates file without them, as for copies.
+    fn lists_ties(&self) -> bool {
         false
     }
 }
@@ -200,13 +208,14 @@ pub fn run_one(signal: &dyn Signal, input: &SignalInput) -> Result<SignalOutput>
         covered_quest_ids,
         copies,
         covered_pairs,
+        ties,
         candidates,
         reports,
     } = signal.run(input)?;
     // Combine tells a file from an older run by the lists missing from it.
-    if signal.lists_copies() != copies.is_some() || signal.lists_covered_pairs() != covered_pairs.is_some() {
+    if signal.lists_copies() != copies.is_some() || signal.lists_covered_pairs() != covered_pairs.is_some() || signal.lists_ties() != ties.is_some() {
         bail!(
-            "signal {} wrote other lists than it declares (lists_copies, lists_covered_pairs)",
+            "signal {} wrote other lists than it declares (lists_copies, lists_covered_pairs, lists_ties)",
             signal.name()
         );
     }
@@ -229,6 +238,7 @@ pub fn run_one(signal: &dyn Signal, input: &SignalInput) -> Result<SignalOutput>
             covered_quest_ids,
             copies,
             covered_pairs,
+            ties,
             candidates,
         },
         reports,
@@ -275,6 +285,7 @@ mod tests {
                 covered_quest_ids: vec![10],
                 copies: None,
                 covered_pairs: None,
+                ties: None,
                 candidates: vec![RelationCandidate {
                     quest_id: 10,
                     field: RelationField::PreQuestSingle,

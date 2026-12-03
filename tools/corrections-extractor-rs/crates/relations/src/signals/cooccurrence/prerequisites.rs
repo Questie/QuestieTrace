@@ -38,6 +38,9 @@ pub struct PrerequisiteParams {
     pub order_tolerance_seconds: SessionTime,
     /// Took X at most this long after completing P, in the same session: a hand-off.
     pub handoff_seconds: SessionTime,
+    /// The first step is the prerequisite only when its hand-off rate is at least this many times
+    /// the next step's (see [`tied_steps`]).
+    pub min_lead: f64,
 }
 
 /// P survived the implication test for X.
@@ -106,6 +109,9 @@ pub struct PrerequisiteEdge {
     pub handoffs: usize,
     /// 1 = the step taken soonest after completion; see [`rank_steps`].
     pub rank: usize,
+    /// How many steps, this one among them, no clear lead tells apart (see [`tied_steps`]); 0
+    /// when the edge is not in such a tie.
+    pub tied: usize,
 }
 
 pub struct PrerequisiteResult {
@@ -181,6 +187,7 @@ fn judge(finder: &ImplicationFinder, quest_index: usize, co_flagged: &CoFlagged)
             siblings: 0,
             handoffs: implication.gaps.iter().filter(|&&gap| gap <= params.handoff_seconds).count(),
             rank: 0,
+            tied: 0,
         });
     }
 
@@ -231,9 +238,13 @@ fn judge(finder: &ImplicationFinder, quest_index: usize, co_flagged: &CoFlagged)
     // variants as alternatives). Further steps that do not imply each other would make an AND
     // group; they are emitted as preQuestGroup, but are mostly zone-mates and score low.
     let siblings = emitted.len();
+    let ranked = rank_steps(emitted);
+    let tied = tied_steps(&ranked, params.min_lead);
     let mut edges = Vec::new();
-    for (index, mut step) in rank_steps(emitted).into_iter().enumerate() {
-        let field = if index == 0 {
+    for (index, mut step) in ranked.into_iter().enumerate() {
+        // Steps no clear lead tells apart are all emitted as group members: which of them, or
+        // whether all, X needs is more than the recordings say.
+        let field = if index == 0 && tied < 2 {
             RelationField::PreQuestSingle
         } else {
             RelationField::PreQuestGroup
@@ -243,6 +254,7 @@ fn judge(finder: &ImplicationFinder, quest_index: usize, co_flagged: &CoFlagged)
             field,
             siblings,
             rank: index + 1,
+            tied: if tied >= 2 && index < tied { tied } else { 0 },
             ..edge
         }));
     }
@@ -269,13 +281,36 @@ fn group_co_flagged(edges: Vec<PrerequisiteEdge>, co_flagged: &CoFlagged) -> Vec
     groups
 }
 
+fn handoff_rate(edge: &PrerequisiteEdge) -> f64 {
+    edge.handoffs as f64 / edge.implication.takers as f64
+}
+
+/// A step's hand-off rate: its best member's.
+fn step_rate(step: &[PrerequisiteEdge]) -> f64 {
+    step.iter().map(handoff_rate).fold(0.0, f64::max)
+}
+
+/// How many of the ranked steps, from the first, no clear lead tells apart: those whose hand-off
+/// rate is more than the first's divided by `min_lead`. 1 when the first leads clearly; 0 when it
+/// was never handed off from at all (the ranking then rests on lead times, and scores low anyway).
+///
+/// Ranking by hand-offs is what picks a direct prerequisite out of steps every taker completed, and
+/// it only works with a clear lead. On the archive of December 1, 219 quests with reference data
+/// had two or more ranked steps (a quest's own copies and race variants are one step). Where the
+/// first led the second by less than twice the rate, a single prerequisite was right for 2 of 93
+/// (the reference was "all of them" for 83); the 7 written as preQuestSingle were right 2.5 times
+/// (4 conflicted with an AND list, 94490 among them). From twice the rate on, every one written as
+/// preQuestSingle was right (9 of 9). There is no minimum count: the 3 ties whose first step had
+/// fewer than five hand-offs were right neither as one prerequisite nor as all.
+fn tied_steps(ranked: &[Vec<PrerequisiteEdge>], min_lead: f64) -> usize {
+    let Some(first) = ranked.first().map(|step| step_rate(step)) else { return 0 };
+    ranked.iter().take_while(|step| step_rate(step) * min_lead > first).count()
+}
+
 /// Orders steps so the likeliest direct prerequisite comes first, by each step's best member: most
 /// hand-offs per taker, then the shortest median lead time, then the most ordered observations. A
 /// zone-mate every taker happened to finish earlier has long, scattered lead times.
 fn rank_steps(mut steps: Vec<Vec<PrerequisiteEdge>>) -> Vec<Vec<PrerequisiteEdge>> {
-    fn handoff_rate(edge: &PrerequisiteEdge) -> f64 {
-        edge.handoffs as f64 / edge.implication.takers as f64
-    }
     /// The upper median; infinite without any gap.
     fn median(values: &[SessionTime]) -> SessionTime {
         let mut sorted = values.to_vec();
@@ -527,6 +562,7 @@ mod tests {
         max_null_probability: 0.05,
         order_tolerance_seconds: 10.0,
         handoff_seconds: 30.0,
+        min_lead: 2.0,
     };
 
     /// The edges for `quest_id` as (prereq, field, rank, shape).

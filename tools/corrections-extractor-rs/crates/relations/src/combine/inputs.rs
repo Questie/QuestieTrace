@@ -4,7 +4,7 @@
 use super::copies::{Copies, Families};
 use super::edges::{truth_lookup, QuestDomains, Truth};
 use super::features::{Coverage, SignalCoverage};
-use crate::model::{CandidateFile, GroundTruth, QuestCatalog, QuestId};
+use crate::model::{CandidateFile, GroundTruth, QuestCatalog, QuestId, Tie};
 use crate::signals::registry;
 use crate::text::js_trim;
 use anyhow::{bail, Result};
@@ -20,6 +20,8 @@ pub struct Inputs<'a> {
     pub copies: Copies,
     /// Copies and same-name quests, for resolution.
     pub families: Families,
+    /// Every file's ties, by quest.
+    pub ties: Vec<Tie>,
 }
 
 impl Inputs<'_> {
@@ -51,6 +53,8 @@ pub fn prepare_inputs<'a>(all_files: &'a [CandidateFile], catalog: &'a QuestCata
             Some("copies")
         } else if signal.lists_covered_pairs() && file.covered_pairs.is_none() {
             Some("covered pairs")
+        } else if signal.lists_ties() && file.ties.is_none() {
+            Some("ties")
         } else {
             None
         };
@@ -75,6 +79,11 @@ pub fn prepare_inputs<'a>(all_files: &'a [CandidateFile], catalog: &'a QuestCata
         coverage: files.iter().map(|file| (file.signal.as_str(), SignalCoverage::of(file))).collect(),
         families: Families::new(catalog, &copies),
         copies,
+        ties: {
+            let mut ties: Vec<Tie> = files.iter().flat_map(|file| file.ties.iter().flatten().cloned()).collect();
+            ties.sort_by_key(|tie| tie.quest_id);
+            ties
+        },
         files,
         catalog,
         truth: truth_lookup(ground_truth),
@@ -107,6 +116,7 @@ mod tests {
                 .iter()
                 .any(|known| known.name() == signal && known.lists_covered_pairs())
                 .then(Vec::new),
+            ties: registry().iter().any(|known| known.name() == signal && known.lists_ties()).then(Vec::new),
             candidates: vec![],
         }
     }
@@ -120,7 +130,7 @@ mod tests {
     fn reads_copies_from_the_files_that_list_them() {
         let files = [
             parse(
-                r#"{"signal": "cooccurrence", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "copies": [[98738, 98731]], "candidates": []}"#,
+                r#"{"signal": "cooccurrence", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "copies": [[98738, 98731]], "ties": [], "candidates": []}"#,
             ),
             parse(r#"{"signal": "handoff", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "candidates": []}"#),
         ];
@@ -149,9 +159,14 @@ mod tests {
         let older =
             |signal: &str| format!(r#"{{"signal": "{signal}", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "candidates": []}}"#);
         assert!(refused(&older("cooccurrence")).contains("no copies"));
+        let without_ties =
+            r#"{"signal": "cooccurrence", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "copies": [], "candidates": []}"#;
+        assert!(refused(without_ties).contains("no ties"));
         assert!(refused(&older("absence")).contains("no covered pairs"));
         let none_found = [
-            parse(r#"{"signal": "cooccurrence", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "copies": [], "candidates": []}"#),
+            parse(
+                r#"{"signal": "cooccurrence", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "copies": [], "ties": [], "candidates": []}"#,
+            ),
             parse(r#"{"signal": "absence", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "coveredPairs": [], "candidates": []}"#),
         ];
         assert!(prepare_inputs(&none_found, &QuestCatalog::default(), &GroundTruth::default()).is_ok());
