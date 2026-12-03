@@ -58,7 +58,8 @@ export function scoreRequirements(
       // A field left undefined keeps the base data, which is Classic's mask here.
       const oursRace = allows(result.requiredRaces ?? known.races, raceBit);
       const oursClass = allows(result.requiredClasses ?? known.classes, classBit);
-      if (classic && !oursRace) byRace = true;
+      // A race left out only where our class mask hides the combination anyway hides it from no one more.
+      if (classic && !oursRace && oursClass) byRace = true;
       if (classic && !oursClass) byClass = true;
       if (!classic && oursRace && oursClass) tooWide = true;
     }
