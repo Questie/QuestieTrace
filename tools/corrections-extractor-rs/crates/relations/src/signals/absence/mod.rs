@@ -76,6 +76,7 @@ impl Signal for Absence {
             input_count: index.episodes,
             params: to_json(&params),
             covered_quest_ids,
+            copies: None,
             candidates,
             reports: vec![("absence-summary", to_json(&summary))],
         })

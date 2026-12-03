@@ -75,6 +75,7 @@ impl Signal for Breadcrumbs {
                 min_coverage_characters: MIN_COVERAGE_CHARACTERS,
             }),
             covered_quest_ids: result.covered_quest_ids,
+            copies: None,
             candidates: result.candidates,
             reports: vec![("breadcrumbs-pairs", report)],
         })

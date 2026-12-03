@@ -97,6 +97,12 @@ QuestieDB --catalog--> catalog ---+--signals--> candidates --combine--> Lua, rev
   titles, spilling the sessions kept to a partition by contributor; each of those, in order, is
   grouped into characters and streamed to the episode store (see `ingest/spill.rs`). Sessions
   from the beta are left out and logged (`ingest/origin.rs`).
+- Copies: many Forever quests exist in several copies (faction or race versions) that the server
+  marks completed together. cooccurrence finds them (co-flags) and lists them as `copies` in its
+  candidates file; combine takes them as its one definition of a copy (`combine/copies.rs`). A
+  written target that is a copy of the reference's target agrees with it, and copies are one
+  prerequisite, never an AND list. A shared name only ever makes a prerequisite list OR: some chains
+  reuse one name for every step.
 - Signals never read the ground truth; combine uses it to calibrate a logistic model per relation
   kind and to measure itself. It reads the recordings once (`combine/recordings.rs`), to list those that
   contradict QuestieDB's prerequisites for a person. Wowhead's claims must not be added as evidence: Questie's own

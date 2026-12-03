@@ -49,6 +49,15 @@ pub struct CoFlagEdge {
     pub evidence: Vec<Evidence>,
 }
 
+impl CoFlagEdge {
+    /// Copies of one quest: each was turned in by some character, and that flagged the other. A
+    /// pair only ever flagged one way can be a quest the server marks completed with another (a
+    /// breadcrumb flagged by its target's turn-in, before anyone took it alone).
+    pub fn is_copy(&self) -> bool {
+        self.turned_in_a > 0 && self.turned_in_b > 0
+    }
+}
+
 pub struct CoFlagResult {
     pub edges: Vec<CoFlagEdge>,
     /// Quests completed during a recorded session by at least `min_observations` characters: had

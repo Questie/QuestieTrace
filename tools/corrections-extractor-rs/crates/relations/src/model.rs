@@ -555,6 +555,12 @@ pub struct CandidateFile {
     /// Quests the signal had enough data to judge, whether or not it produced candidates for
     /// them. Used for recall.
     pub covered_quest_ids: Vec<QuestId>,
+    /// Pairs of quests the signal found to be copies of one quest: Forever's faction and race
+    /// versions, which the server marks completed together. Only cooccurrence looks for them (its
+    /// co-flags); combine takes them as its one definition of a copy (`combine/copies.rs`). Absent
+    /// for the signals that do not look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<Vec<(QuestId, QuestId)>>,
     pub candidates: Vec<RelationCandidate>,
 }
 

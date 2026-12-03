@@ -168,6 +168,7 @@ impl Signal for OfferSet {
                 score: "calibrated lookup, see signals/offer-set/score.ts",
             }),
             covered_quest_ids: covered,
+            copies: None,
             candidates,
             reports: vec![("offer-set-summary", summary)],
         })

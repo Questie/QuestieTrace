@@ -12,6 +12,7 @@
 
 mod assumptions;
 mod contradicted;
+mod copies;
 mod crossval;
 mod edges;
 mod features;
@@ -132,6 +133,7 @@ pub fn run(config: &Config, input: CombineInput) -> Result<CombineOutput> {
             truth: &inputs.truth,
             domains: &inputs.domains,
             catalog: input.catalog,
+            copies: &inputs.copies,
         },
         REVIEW_SCORE,
     );
@@ -429,6 +431,9 @@ struct EdgeJson {
     because: Option<EdgeKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<Status>,
+    /// The reference's target this one agrees with as its copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy_of: Option<QuestId>,
     signals: Vec<ClaimJson>,
     /// Per signal, and "base" for the intercept; null for an uncalibrated kind's intercept.
     log_odds: IndexMap<String, f64>,
@@ -473,6 +478,7 @@ impl QuestJson {
                     outcome: edge.outcome,
                     because: edge.because,
                     status: edge.status,
+                    copy_of: edge.copy_of,
                     signals: ClaimJson::all(edge.claims),
                     log_odds: edge
                         .contributions

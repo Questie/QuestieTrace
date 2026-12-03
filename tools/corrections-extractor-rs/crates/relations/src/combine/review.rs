@@ -89,18 +89,21 @@ fn clip(text: &str, length: usize) -> String {
     format!("{kept}…")
 }
 
-fn status_name(status: Option<Status>) -> &'static str {
-    status.map_or("", Status::name)
+fn status_text(edge: &EdgeView) -> String {
+    match (edge.status, edge.copy_of) {
+        (Some(Status::Agree), Some(copy_of)) => format!("agree, copy of {copy_of}"),
+        (status, _) => status.map_or("", Status::name).to_owned(),
+    }
 }
 
 fn outcome_text(edge: &EdgeView) -> String {
     match edge.outcome {
-        Outcome::Accepted => status_name(edge.status).to_owned(),
-        Outcome::Clique => format!("{} · completes an accepted exclusive group", status_name(edge.status)),
-        Outcome::AndGroup => format!("{} · completes an accepted AND list", status_name(edge.status)),
+        Outcome::Accepted => status_text(edge),
+        Outcome::Clique => format!("{} · completes an accepted exclusive group", status_text(edge)),
+        Outcome::AndGroup => format!("{} · completes an accepted AND list", status_text(edge)),
         Outcome::Derived => {
             let because = edge.because.map(describe_key).unwrap_or_default();
-            format!("{} · implied by {because}", status_name(edge.status))
+            format!("{} · implied by {because}", status_text(edge))
         }
         Outcome::BelowThreshold => "near miss".to_owned(),
         outcome => match edge.because {
@@ -283,7 +286,8 @@ pub fn render_review(input: &ReviewInput) -> String {
          `silent` means the signal covered the quest but did not claim the relation."
             .into(),
         String::new(),
-        "Status against reference data: **agree**; **new** (the reference field is empty, so the output fills it); **conflict** \
+        "Status against reference data: **agree** (\"copy of\": the reference has a copy of this quest, which the server completes \
+         together with it); **new** (the reference field is empty, so the output fills it); **conflict** \
          (the reference has other values; for authored quests the authored value wins at load time)."
             .into(),
         String::new(),

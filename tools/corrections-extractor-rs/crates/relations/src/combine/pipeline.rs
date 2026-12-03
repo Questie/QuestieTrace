@@ -33,8 +33,8 @@ pub struct Combined<'a> {
 
 pub fn combine<'a>(inputs: &Inputs<'a>, min_score: f64, params: &ModelParams) -> Combined<'a> {
     let edges: Vec<Edge<'a>> = collect_edges(inputs.files.iter().copied()).into_values().collect();
-    let family_of = |quest_id: QuestId| inputs.family_of(quest_id);
-    let groups = CvGroups::new(edges.iter().map(|edge| edge.key), &family_of);
+    let name_family = |quest_id: QuestId| inputs.family_of(quest_id);
+    let groups = CvGroups::new(edges.iter().map(|edge| edge.key), &name_family);
     let context = FoldContext {
         truth: &inputs.truth,
         groups: &groups,
@@ -52,6 +52,8 @@ pub fn combine<'a>(inputs: &Inputs<'a>, min_score: f64, params: &ModelParams) ->
         })
         .collect();
     let known_quest = |quest_id: QuestId| inputs.catalog.quests.contains_key(&quest_id);
+    let family_of = |quest_id: QuestId| inputs.families.of(quest_id);
+    let are_copies = |a: QuestId, b: QuestId| inputs.copies.are_copies(a, b);
     let trusts_and = |quest_id: QuestId, claim: &Claim| and_sources.for_quest(quest_id).contains(&claim.source);
     let resolve = |threshold: f64| {
         let options = ResolveOptions {
@@ -60,6 +62,7 @@ pub fn combine<'a>(inputs: &Inputs<'a>, min_score: f64, params: &ModelParams) ->
             and_min_score: AND_MIN_SCORE,
             known_quest: &known_quest,
             family_of: &family_of,
+            are_copies: &are_copies,
             trusts_and: &trusts_and,
         };
         resolve_relations(&resolvable, &options)
@@ -92,6 +95,7 @@ mod tests {
             input_count: 1,
             params: serde_json::Value::Null,
             covered_quest_ids: covered.to_vec(),
+            copies: None,
             candidates: candidates
                 .into_iter()
                 .map(|(quest_id, field, target, score, support)| RelationCandidate {
