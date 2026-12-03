@@ -176,9 +176,9 @@ end
 ---------------------------------------------------------------------------
 
 ---@type number Session time `t` of the newest event or stream entry recorded, apart from the player's position.
---- Whatever appends to the session sets it to that entry's `t`, after the append. Consumers read the player's position
---- at or before the `t` of other recorded entries, and the Position tracker keeps every position sample this way read
---- (see Modules/Trackers/Position.lua). StartCapture sets it once for the samples the trackers take in Init.
+--- Whatever appends to the session sets it to that entry's `t`, which is always the current time. Consumers read the
+--- player's position at or before the `t` of other recorded entries, and the Position tracker keeps every position
+--- sample read this way (see Modules/Trackers/Position.lua). Tests/run.lua checks it after every event and timer.
 Core.lastRecordAt = 0
 
 ---------------------------------------------------------------------------

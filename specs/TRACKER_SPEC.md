@@ -118,7 +118,8 @@ Core.lastRecordAt = t
 Whatever appends an event or a stream entry sets `Core.lastRecordAt` to its `t`. Consumers read the player's
 position at or before the `t` of other entries, and the Position tracker keeps every sample read this way (see
 "Position thinning" in section 7). An entry recorded without it can find an older position than the one in effect.
-Entries recorded in `Init` need nothing: `StartCapture` sets it to 0 afterwards.
+The `t` must be the current time, never an earlier one. Entries recorded in `Init` need nothing: `StartCapture` sets it
+to 0 afterwards. `Tests/run.lua` checks after every event and timer a test drives that nothing newer was recorded.
 
 While recording, the session object built by trackers is the SessionRecord
 linked into SavedVariables as `currentSession`. On save it is encoded into an
@@ -265,12 +266,12 @@ but most samples lie on straight runs at constant speed. From schema 23 the trac
 
 - **Corners**: the samples where the direction or the speed changes. Each sample in between lies within 0.0001
   (one step of the 4-decimal precision) per axis of the line between the kept samples around it, at its time, so the
-  heading and the speed of two consecutive samples are those of the run between them. A stop keeps where it began and
-  where moving on began.
+  heading and the speed of two consecutive samples are, within that tolerance, those of the run between them. A stop
+  keeps where it began and the first sample after moving on.
 - **The sample in effect at every other record**: the last sample at or before the `t` of any event or stream entry,
   including one taken later in the same frame (same `t`). Trackers report each record through `Core.lastRecordAt`
-  (section 4). A new map records a `C_Map.GetBestMapForUnit` entry, so the last sample on the old map and the first on
-  the new one are kept.
+  (section 4). A new map records a `C_Map.GetBestMapForUnit` entry, which keeps the last sample on the old map, and a
+  line never goes on from one map onto another.
 - The samples around "no position" (a nil entry).
 
 The test of a sample is O(1): from the last kept sample (the line's start), each axis keeps the range of speeds whose
