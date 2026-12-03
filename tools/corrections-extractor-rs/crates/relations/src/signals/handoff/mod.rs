@@ -241,6 +241,7 @@ fn run(input: &SignalInput) -> Result<Findings> {
         covered_quest_ids: covered.into_iter().collect(),
         copies: None,
         covered_pairs: None,
+        ties: None,
         candidates,
         reports: vec![
             ("handoff-timing", to_json(&timing.report(input.generated_at, PARAMS))),

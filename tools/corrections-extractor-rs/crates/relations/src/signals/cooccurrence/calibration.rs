@@ -31,7 +31,8 @@ pub fn prerequisite_score(edge: &PrerequisiteEdge) -> f64 {
     if edge.shape == Shape::Variant {
         return if handoffs >= 5 { 0.7 } else { 0.01 };
     }
-    if edge.rank > 1 {
+    // A step in a tie is no more the prerequisite than the steps after the first.
+    if edge.rank > 1 || edge.tied >= 2 {
         return match handoffs {
             5.. => 0.5,
             1.. => 0.04,

@@ -542,6 +542,17 @@ impl RelationCandidate {
     }
 }
 
+/// Prerequisites of one quest a signal could not tell apart: every taker had completed all of them,
+/// and none led into the quest clearly more often than the others. Whether the quest needs all of
+/// them or any one is more than the recordings say.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tie {
+    pub quest_id: QuestId,
+    /// Ascending.
+    pub prerequisites: Vec<QuestId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateFile {
@@ -566,6 +577,10 @@ pub struct CandidateFile {
     /// Combine counts a signal silent on such an edge only where it could have claimed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covered_pairs: Option<Vec<(QuestId, QuestId)>>,
+    /// Prerequisites the signal could not tell apart (see [`Tie`]). Only cooccurrence finds them;
+    /// absent for the signals that do not look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ties: Option<Vec<Tie>>,
     pub candidates: Vec<RelationCandidate>,
 }
 

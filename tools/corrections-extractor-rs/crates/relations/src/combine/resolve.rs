@@ -32,6 +32,13 @@
 //!      (2026-11 data, ground truth before 545's authored AND list): 14 judged completions, all
 //!      in the reference AND list once 545 got its authored one; without an accepted AND partner
 //!      the same evidence was right 3 times in 8.
+//!
+//!      6c, ties: a signal may report prerequisites of a quest it cannot tell apart (a `Tie`:
+//!      every taker had done all of them, none led into the quest). When none of them was
+//!      accepted, they are still written as an AND list when each has its own trusted AND claim
+//!      and a probability of at least `and_min_score`, on the same terms as 6b. Otherwise a quest
+//!      left without any prerequisite ends with its tie members `undecided` and a note: it may need
+//!      all of them or any one.
 //!   7. transitive reduction: X needing P2 and P1, where P2 needs P1, keeps only P2, unless the
 //!      direct edge to P1 is the stronger one.
 //!   8. OR vs AND: see [`choose_group_kind`].
@@ -41,7 +48,7 @@
 //! which edge a rule keeps.
 
 use super::edges::{Claim, EdgeKey, EdgeKind};
-use crate::model::{QuestId, RelationField, RelationSet};
+use crate::model::{QuestId, RelationField, RelationSet, Tie};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -73,11 +80,15 @@ pub struct ResolveOptions<'o> {
     /// Whether a claim from this source counts as evidence that the quest's prerequisites are ALL
     /// required.
     pub trusts_and: &'o dyn Fn(QuestId, &Claim) -> bool,
+    /// Prerequisites the signals could not tell apart, per quest (rule 6c).
+    pub ties: &'o [Tie],
 }
 
-/// - accepted / clique / and-group / derived: written to the RelationSet (clique: rule 6;
-///   and-group: rule 6b; derived: implied by an accepted breadcrumb, see `because`).
+/// - accepted / clique / and-group / tie-group / derived: written to the RelationSet (clique: rule 6;
+///   and-group: rule 6b; tie-group: rule 6c; derived: implied by an accepted breadcrumb, see
+///   `because`).
 /// - below-threshold: not enough evidence.
+/// - undecided: a prerequisite in a tie that nothing decided (rule 6c).
 /// - unknown-quest: one side is missing from the catalog.
 /// - runner-up: a scalar field already took a stronger target (`because`).
 /// - breadcrumb: replaced by the breadcrumb `because`.
@@ -88,6 +99,7 @@ pub enum Outcome {
     Accepted,
     Clique,
     AndGroup,
+    TieGroup,
     Derived,
     BelowThreshold,
     UnknownQuest,
@@ -96,12 +108,16 @@ pub enum Outcome {
     Cycle,
     Conflict,
     Transitive,
+    Undecided,
 }
 
 impl Outcome {
     /// Written to the RelationSet, so relations.json and the Lua output (applied or commented out).
     pub fn is_written(self) -> bool {
-        matches!(self, Outcome::Accepted | Outcome::Clique | Outcome::AndGroup | Outcome::Derived)
+        matches!(
+            self,
+            Outcome::Accepted | Outcome::Clique | Outcome::AndGroup | Outcome::TieGroup | Outcome::Derived
+        )
     }
 
     pub fn name(self) -> &'static str {
@@ -109,6 +125,7 @@ impl Outcome {
             Outcome::Accepted => "accepted",
             Outcome::Clique => "clique",
             Outcome::AndGroup => "and-group",
+            Outcome::TieGroup => "tie-group",
             Outcome::Derived => "derived",
             Outcome::BelowThreshold => "below-threshold",
             Outcome::UnknownQuest => "unknown-quest",
@@ -117,6 +134,7 @@ impl Outcome {
             Outcome::Cycle => "cycle",
             Outcome::Conflict => "conflict",
             Outcome::Transitive => "transitive",
+            Outcome::Undecided => "undecided",
         }
     }
 }
@@ -495,6 +513,52 @@ pub fn resolve_relations(input: &[ResolvableEdge], options: &ResolveOptions) -> 
             .iter()
             .any(|claim| claim.field == RelationField::PreQuestGroup && claim.score >= options.and_min_score && (options.trusts_and)(edge.key.quest, claim))
     };
+    // 6c. ties, before the rest of 6b: an AND list a tie makes may take further members too.
+    let tie_edges = |r: &Resolver, tie: &Tie| -> Option<Vec<Id>> {
+        tie.prerequisites
+            .iter()
+            .map(|&prerequisite| r.by_key.get(&EdgeKey::new(EdgeKind::Prerequisite, tie.quest_id, prerequisite)).copied())
+            .collect()
+    };
+    for tie in options.ties {
+        let Some(ids) = tie_edges(&r, tie) else { continue };
+        let qualifies = |id: &Id| {
+            let edge = &r.edges[*id];
+            r.decisions[*id].outcome == Outcome::BelowThreshold && edge.probability >= options.and_min_score && has_and_evidence(edge)
+        };
+        if ids.len() < 2 || ids.iter().any(|&id| r.is_live(id)) || !ids.iter().all(qualifies) {
+            continue;
+        }
+        let quest_id = tie.quest_id;
+        let listed = listed_prerequisites.get(&quest_id).map_or(&[][..], Vec::as_slice);
+        let members: Vec<ResolvableEdge> = listed.iter().chain(&ids).map(|&member| r.edges[member]).collect();
+        let (kind, _) = choose_group_kind(&members, family_of, options.are_copies, &|claim| (options.trusts_and)(quest_id, claim));
+        if kind != RelationField::PreQuestGroup {
+            continue;
+        }
+        for &id in &ids {
+            r.decisions[id] = Decision {
+                outcome: Outcome::TieGroup,
+                because: None,
+            };
+        }
+        let ordering = r.ordering_graph();
+        let breaks_rules = r.find_cycle().is_some()
+            || r.live(&[EdgeKind::Exclusive])
+                .into_iter()
+                .any(|pair| r.path_between(r.edges[pair].key.quest, r.edges[pair].key.target, &ordering).is_some());
+        if breaks_rules {
+            for &id in &ids {
+                r.decisions[id] = Decision {
+                    outcome: Outcome::BelowThreshold,
+                    because: None,
+                };
+            }
+        } else {
+            listed_prerequisites.entry(quest_id).or_default().extend(&ids);
+        }
+    }
+
     let mut candidates: Vec<Id> = (0..input.len())
         .filter(|&id| {
             let edge = &r.edges[id];
@@ -610,6 +674,42 @@ pub fn resolve_relations(input: &[ResolvableEdge], options: &ResolveOptions) -> 
         for (field, values) in set {
             assert!(!field.is_scalar() || values.len() == 1, "resolve: scalar {field} of {quest_id} got {values:?}");
         }
+    }
+
+    // 6c, the rest: a quest left without any prerequisite, while it has a tie, is undecided. One
+    // whose prerequisite was found elsewhere simply does not need the tie's members.
+    for tie in options.ties {
+        let has_prerequisites = relations
+            .get(&tie.quest_id)
+            .is_some_and(|set| set.contains_key(&RelationField::PreQuestSingle) || set.contains_key(&RelationField::PreQuestGroup));
+        let ids: Vec<Id> = tie
+            .prerequisites
+            .iter()
+            .filter_map(|&prerequisite| r.by_key.get(&EdgeKey::new(EdgeKind::Prerequisite, tie.quest_id, prerequisite)).copied())
+            .collect();
+        if ids.is_empty() || has_prerequisites {
+            continue;
+        }
+        for &id in &ids {
+            if r.decisions[id].outcome == Outcome::BelowThreshold {
+                r.decisions[id] = Decision {
+                    outcome: Outcome::Undecided,
+                    because: None,
+                };
+            }
+        }
+        let listed: Vec<String> = tie.prerequisites.iter().map(ToString::to_string).collect();
+        let note = format!(
+            "undecided: every taker had done {}, and none led into it: it may need all of them or any one",
+            listed.join(", ")
+        );
+        notes
+            .entry(tie.quest_id)
+            .and_modify(|existing: &mut String| {
+                existing.push_str("; ");
+                existing.push_str(&note);
+            })
+            .or_insert(note);
     }
 
     let derived = (input.len()..r.edges.len())
@@ -771,6 +871,7 @@ mod tests {
             family_of: &|quest_id| quest_id % 100,
             are_copies: &|_, _| false,
             trusts_and: &|_, claim| claim.source == AND_SOURCE,
+            ties: &[],
         };
         resolve_relations(edges, &options)
     }
@@ -890,6 +991,7 @@ mod tests {
             family_of: &|quest_id| families.of(quest_id),
             are_copies: &|a, b| copies.are_copies(a, b),
             trusts_and: &|_, claim| claim.source == AND_SOURCE,
+            ties: &[],
         };
         let result = resolve_relations(
             &[
@@ -940,6 +1042,93 @@ mod tests {
             assert_eq!(result.relations[&quest], set(&[(PreQuestSingle, &[1])]), "quest {quest}");
         }
         assert_eq!(result.relations[&50], set(&[(PreQuestSingle, &[1]), (NextQuestInChain, &[3])]));
+    }
+
+    /// Quests 10 to 80 each have prerequisites a signal could not tell apart (1 and 2, and for the
+    /// first four 3 as well).
+    #[test]
+    fn writes_a_tie_as_an_and_list_only_with_and_evidence_for_each_and_leaves_it_undecided_otherwise() {
+        use crate::model::Tie;
+        let with_and = |quest: QuestId, target: QuestId, probability: f64| ResolvableEdge {
+            claims: &AND_CLAIM,
+            ..edge(Prerequisite, quest, target, probability)
+        };
+        let tie = |quest_id: QuestId, prerequisites: &[QuestId]| Tie {
+            quest_id,
+            prerequisites: prerequisites.to_vec(),
+        };
+        let ties = [10, 20, 30, 40].map(|quest_id| tie(quest_id, &[1, 2, 3]));
+        let ties: Vec<Tie> = ties.into_iter().chain([50, 60, 70, 80].map(|quest_id| tie(quest_id, &[1, 2]))).collect();
+        let options = ResolveOptions {
+            min_score: 0.9,
+            clique_min_score: 0.5,
+            and_min_score: 0.5,
+            known_quest: &|_| true,
+            family_of: &|quest_id| quest_id,
+            are_copies: &|_, _| false,
+            trusts_and: &|_, claim| claim.source == AND_SOURCE,
+            ties: &ties,
+        };
+        let result = resolve_relations(
+            &[
+                // 10: 6585's shape: each has trusted AND evidence, none was accepted on its own.
+                with_and(10, 1, 0.89),
+                with_and(10, 2, 0.88),
+                with_and(10, 3, 0.81),
+                // 20: 94490's shape: no AND evidence, none accepted.
+                edge(Prerequisite, 20, 1, 0.8),
+                edge(Prerequisite, 20, 2, 0.74),
+                edge(Prerequisite, 20, 3, 0.55),
+                // 30: other evidence carries 1 past the threshold on its own.
+                edge(Prerequisite, 30, 1, 0.95),
+                edge(Prerequisite, 30, 2, 0.74),
+                edge(Prerequisite, 30, 3, 0.55),
+                // 40: 92693's shape: its prerequisite is another quest, which the evidence picks.
+                edge(Prerequisite, 40, 9, 0.99),
+                edge(Prerequisite, 40, 1, 0.6),
+                edge(Prerequisite, 40, 2, 0.55),
+                // 50: AND evidence for one member only; 60: one member too improbable.
+                with_and(50, 1, 0.85),
+                edge(Prerequisite, 50, 2, 0.85),
+                with_and(60, 1, 0.85),
+                with_and(60, 2, 0.4),
+                // 70: 1 needs 70, so 70 needing 1 would close a cycle.
+                with_and(70, 1, 0.85),
+                with_and(70, 2, 0.85),
+                edge(Prerequisite, 1, 70, 0.99),
+                // 80: the tie and a further prerequisite with AND evidence of its own: one AND list.
+                with_and(80, 1, 0.85),
+                with_and(80, 2, 0.85),
+                with_and(80, 3, 0.85),
+            ],
+            &options,
+        );
+
+        assert_eq!(result.relations[&10], set(&[(PreQuestGroup, &[1, 2, 3])]));
+        assert_eq!(outcome(&result, Prerequisite, 10, 3), Outcome::TieGroup);
+        assert!(!result.relations.contains_key(&20));
+        for target in [1, 2, 3] {
+            assert_eq!(outcome(&result, Prerequisite, 20, target), Outcome::Undecided);
+        }
+        assert_eq!(
+            result.notes[&20],
+            "undecided: every taker had done 1, 2, 3, and none led into it: it may need all of them or any one"
+        );
+        assert_eq!(result.relations[&30], set(&[(PreQuestSingle, &[1])]));
+        assert_eq!(outcome(&result, Prerequisite, 30, 2), Outcome::BelowThreshold);
+        assert!(!result.notes.contains_key(&30));
+        assert_eq!(result.relations[&40], set(&[(PreQuestSingle, &[9])]));
+        assert_eq!(outcome(&result, Prerequisite, 40, 1), Outcome::BelowThreshold);
+        assert!(!result.notes.contains_key(&40));
+        for quest in [50, 60, 70] {
+            assert!(!result.relations.contains_key(&quest), "quest {quest}");
+            assert_eq!(outcome(&result, Prerequisite, quest, 1), Outcome::Undecided, "quest {quest}");
+        }
+        assert_eq!(result.relations[&80], set(&[(PreQuestGroup, &[1, 2, 3])]));
+        assert_eq!(
+            [1, 2, 3].map(|target| outcome(&result, Prerequisite, 80, target)),
+            [Outcome::TieGroup, Outcome::TieGroup, Outcome::AndGroup]
+        );
     }
 
     /// A preQuestGroup claim from a trusted source, scored like offer-set's play-order-only class.

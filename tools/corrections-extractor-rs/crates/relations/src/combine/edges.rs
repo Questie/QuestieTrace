@@ -347,6 +347,7 @@ mod tests {
             covered_quest_ids: vec![],
             copies: None,
             covered_pairs: None,
+            ties: None,
             candidates: candidates
                 .iter()
                 .map(|&(quest_id, field, target, score)| RelationCandidate {

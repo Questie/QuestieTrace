@@ -15,6 +15,13 @@ as 96255, confirmed in replayed sessions. The other 34 come from four flaws, all
 They make the output look less trustworthy than it is, and the same flaws are likely among the 837 relations of quests
 without authored data, where nothing flags them.
 
+**Outcome (December 3, branch `feat/relations-rs`).** Problems 1, 2 and 4 are fixed, each in its own commit, each
+section below saying what was done and what it changed on the archive of December 1. Conflicts with the authored data:
+36 → 4 (copies) → 3 (silence) → 2 (ties): only 96322's two remain, the real ones. Problem 3 was misdiagnosed: 94493 is
+done by every race, and the exclusion test already does what the fix asked; the false exclusion came from problem 4
+alone. Two parts of this plan were dropped on the data (no "redundant" outcome for cross-faction copies, offer-set left
+alone), and ties needed one more rule in combine than planned (6c). Each section says why.
+
 Code references are to `tools/corrections-extractor-rs/crates/relations/src` at `126613c`.
 
 ## Problem 1: copies of one quest are treated as different quests
@@ -138,6 +145,39 @@ confirm AND either (`allOfConfirmed=false`). Combine then accepted the single.
 - Three sibling prerequisites completed by every taker, with near-equal hand-off rates: no `preQuestSingle`; the
   review says undecided; authored `preQuestGroup {all three}` gives status consistent.
 - The same, but one step with a clearly higher hand-off rate: it stays `preQuestSingle`.
+
+**What was done.**
+
+- **The margin, calibrated:** on the archive of December 1, 219 quests with reference data had two or more ranked
+  steps. Below a lead of twice the next step's hand-off rate, rank 1 alone was right for 2 of 93 quests and the
+  reference was "all of them" for 83; the 7 written as `preQuestSingle` were right 2.5 times. From twice the rate on,
+  all 9 written singles were right. So `min_lead` is 2 (`prerequisites::tied_steps`); a first step with no hand-offs
+  at all keeps today's ranking (it scores 0.3 or less anyway). No minimum count of hand-offs: the 3 ties whose first
+  step had fewer than five were right neither as one prerequisite nor as all.
+- **cooccurrence:** steps without a clear lead are all emitted as `preQuestGroup`, scored like the steps that do not
+  lead (calibration.rs), with `tied=n` in the note, and listed as a typed `Tie` in its candidates file (`ties`).
+- **combine, rule 6c:** a tie none of whose members was accepted is still written as an AND list when each member has
+  its own trusted AND claim and a probability of at least 0.5, on 6b's terms (outcome `tie-group`, with its own wording
+  in the review and the Lua comment). It runs before the rest of 6b, so 6b can add a further prerequisite with AND
+  evidence of its own to the list a tie made (a reviewer's catch: run after, the list stayed incomplete). This turned out to be needed, not
+  optional: without it, the experiment lost 6585's and 7630's AND lists (correct, inherited), which had formed only
+  because rank 1's strong single claim got one member accepted. Otherwise, a quest left without any prerequisite marks
+  its tie members `undecided` (an outcome, not written), with a note in relations.json and the review; undecided
+  edges are shown with their evidence whatever their probability. A quest whose
+  prerequisite was found elsewhere (92693: its tie is two steps with hand-offs from 0.3% of takers) is not undecided.
+- **Status:** an undecided tie is not written, so it is neither agree nor conflict; no "consistent" status was needed.
+  Every undecided tie with reference data contains the reference's prerequisites (207, 94490, 99199: exactly its AND
+  list; 97404: its single), except 92727's, whose reference names another quest (nothing written before or after).
+
+**Result on the archive of December 1** (cooccurrence and combine re-run): conflicts with the authored data 3 → 2
+(96322 twice, the real ones). 94490 is undecided; so are 207, 8121, 92727, 97404, 99199 and four quests without
+reference data. Held-out metrics, against the run before: authored preQuestSingle TP 1118 → 1121 and FP 17 → 16,
+authored preQuestGroup recall 0.781 → 0.800, inherited preQuestGroup recall 0.897 → 0.910, inherited preQuestSingle
+TP 1654 → 1656; inherited "any prerequisite" one more FP (precision 0.9824 → 0.9819). Written relations 7713 → 7724:
+four no longer (207's and 94490's conflicting singles, 961's correct single at 0.898 now, 98223's single, no
+reference), fifteen new (7631's AND list through 6c; 93422's and 93444's, whose first member now crosses the threshold
+and 6b completes; and singles crossing it with the refit: 934, 8316, 8379, 8381, 90865, 98287). A replay of 94490's takers: each had all three done before accepting it,
+and which one came last varies by character.
 
 ## Problem 3: "never both completed" trusts race masks that are too wide
 

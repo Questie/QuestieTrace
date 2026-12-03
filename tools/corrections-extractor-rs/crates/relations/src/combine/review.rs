@@ -101,11 +101,16 @@ fn outcome_text(edge: &EdgeView) -> String {
         Outcome::Accepted => status_text(edge),
         Outcome::Clique => format!("{} · completes an accepted exclusive group", status_text(edge)),
         Outcome::AndGroup => format!("{} · completes an accepted AND list", status_text(edge)),
+        Outcome::TieGroup => format!(
+            "{} · AND list of prerequisites no signal could tell apart, each with AND evidence",
+            status_text(edge)
+        ),
         Outcome::Derived => {
             let because = edge.because.map(describe_key).unwrap_or_default();
             format!("{} · implied by {because}", status_text(edge))
         }
         Outcome::BelowThreshold => "near miss".to_owned(),
+        Outcome::Undecided => "undecided (see the note)".to_owned(),
         outcome => match edge.because {
             Some(because) => format!("dropped: {} ({})", outcome.name(), describe_key(because)),
             None => format!("dropped: {}", outcome.name()),
@@ -170,7 +175,8 @@ fn quest_block(view: &QuestView, edges: &[&EdgeView], input: &ReviewInput, refer
         lines.extend([format!("_{note}_"), String::new()]);
     }
     for edge in edges {
-        lines.extend(edge_block(edge, input, edge.is_written() || edge.outcome == Outcome::BelowThreshold));
+        let decided_by_people = matches!(edge.outcome, Outcome::BelowThreshold | Outcome::Undecided);
+        lines.extend(edge_block(edge, input, edge.is_written() || decided_by_people));
     }
     if reference_only && !view.reference_only.is_empty() {
         let listed: Vec<String> = view
@@ -248,6 +254,11 @@ pub fn render_review(input: &ReviewInput) -> String {
         .collect();
     classic_disagreeing.sort_by(by_descending(disagreement));
 
+    let undecided: Vec<&QuestView> = views
+        .iter()
+        .copied()
+        .filter(|view| view.edges.iter().any(|edge| edge.outcome == Outcome::Undecided))
+        .collect();
     let written_edges = |list: &[&QuestView]| list.iter().map(|view| written(view).count()).sum::<usize>();
     let count = |list: &[&QuestView], status: Status| {
         list.iter()
@@ -319,6 +330,11 @@ pub fn render_review(input: &ReviewInput) -> String {
         format!("- Inputs: {}.", inputs.join(", ")),
         format!("- AND (preQuestGroup) evidence trusted from: {}.", or_none(input.and_sources.join(", "))),
         format!("- Known prerequisites a few characters contradict (section 6): {}.", input.contradicted.len()),
+        format!(
+            "- Undecided: prerequisites no signal could tell apart, of which nothing was written (all of them, or any one, may be \
+             required): {}.",
+            ids(&undecided)
+        ),
         String::new(),
         "## 1. Forever-new quests without authored relations".into(),
         String::new(),

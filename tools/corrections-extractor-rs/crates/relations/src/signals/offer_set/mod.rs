@@ -170,6 +170,7 @@ impl Signal for OfferSet {
             covered_quest_ids: covered,
             copies: None,
             covered_pairs: None,
+            ties: None,
             candidates,
             reports: vec![("offer-set-summary", summary)],
         })

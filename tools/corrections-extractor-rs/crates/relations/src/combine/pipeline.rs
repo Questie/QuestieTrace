@@ -63,6 +63,7 @@ pub fn combine<'a>(inputs: &Inputs<'a>, min_score: f64, params: &ModelParams) ->
             known_quest: &known_quest,
             family_of: &family_of,
             are_copies: &are_copies,
+            ties: &inputs.ties,
             trusts_and: &trusts_and,
         };
         resolve_relations(&resolvable, &options)
@@ -97,6 +98,7 @@ mod tests {
             covered_quest_ids: covered.to_vec(),
             copies: None,
             covered_pairs: None,
+            ties: None,
             candidates: candidates
                 .into_iter()
                 .map(|(quest_id, field, target, score, support)| RelationCandidate {

@@ -103,6 +103,12 @@ QuestieDB --catalog--> catalog ---+--signals--> candidates --combine--> Lua, rev
   written target that is a copy of the reference's target agrees with it, and copies are one
   prerequisite, never an AND list. A shared name only ever makes a prerequisite list OR: some chains
   reuse one name for every step.
+- Ties: cooccurrence ranks the steps every taker of a quest completed by hand-offs, and takes the
+  first as the prerequisite only on a clear lead (twice the next one's rate). Otherwise it lists the
+  steps as a tie (`ties` in its candidates file): whether the quest needs all of them or any one is
+  more than the recordings say. Combine writes a tie as an AND list when each member has AND
+  evidence of its own (resolution rule 6c); a quest left without any prerequisite then shows its tie
+  as `undecided` in the review.
 - Signals never read the ground truth; combine uses it to calibrate a logistic model per relation
   kind and to measure itself. It reads the recordings once (`combine/recordings.rs`), to list those that
   contradict QuestieDB's prerequisites for a person. Wowhead's claims must not be added as evidence: Questie's own

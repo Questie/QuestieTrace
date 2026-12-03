@@ -26,7 +26,7 @@ use self::prerequisites::{infer_prerequisites, PrerequisiteEdge, PrerequisitePar
 use super::{forever_episodes, to_json, Findings, Signal, SignalInput};
 use crate::eligibility::is_forever_quest_id;
 use crate::episode_store::Episodes;
-use crate::model::{Evidence, QuestCatalog, QuestId, RelationCandidate, RelationField};
+use crate::model::{Evidence, QuestCatalog, QuestId, RelationCandidate, RelationField, Tie};
 use crate::text::{to_exponential, to_fixed};
 use anyhow::Result;
 use rustc_hash::FxHashSet;
@@ -49,6 +49,7 @@ pub const PARAMS: Params = Params {
         max_null_probability: 0.05,
         order_tolerance_seconds: 10.0,
         handoff_seconds: 300.0,
+        min_lead: 2.0,
     },
     coflag: CoFlagParams {
         window_seconds: 3.0,
@@ -87,11 +88,16 @@ impl Signal for Cooccurrence {
         true
     }
 
+    fn lists_ties(&self) -> bool {
+        true
+    }
+
     fn run(&self, input: &SignalInput) -> Result<Findings> {
         let Analysis {
             candidates,
             covered,
             copies,
+            ties,
             mut report,
             input_count,
             episodes_read,
@@ -108,6 +114,7 @@ impl Signal for Cooccurrence {
             covered_quest_ids: covered,
             copies: Some(copies),
             covered_pairs: None,
+            ties: Some(ties),
             candidates,
             reports: vec![("cooccurrence-summary", report)],
         })
@@ -123,6 +130,8 @@ pub struct Analysis {
     /// The co-flagged pairs that are copies of one quest ([`CoFlagEdge::is_copy`]), lower id first,
     /// ascending.
     pub copies: Vec<(QuestId, QuestId)>,
+    /// Per quest (ascending), the prerequisites no clear lead tells apart (`prerequisites::tied_steps`).
+    pub ties: Vec<Tie>,
     /// reports/cooccurrence-summary.json, less `episodesRead`.
     pub report: serde_json::Value,
     /// The Forever episodes the histories were built from.
@@ -190,6 +199,7 @@ pub fn analyze(episodes: &dyn Episodes, catalog: &QuestCatalog, params: &Params)
         candidates,
         covered,
         copies: coflags.edges.iter().filter(|edge| edge.is_copy()).map(|edge| (edge.a, edge.b)).collect(),
+        ties: ties_of(&prerequisites.edges),
         report,
         input_count,
         episodes_read,
@@ -234,6 +244,25 @@ fn read_histories(episodes: &dyn Episodes, catalog: &QuestCatalog, params: &Hist
     })
 }
 
+/// The prerequisites in a tie, per quest: the edges come grouped by quest, quests ascending.
+fn ties_of(edges: &[PrerequisiteEdge]) -> Vec<Tie> {
+    let mut ties: Vec<Tie> = Vec::new();
+    for edge in edges.iter().filter(|edge| edge.tied >= 2) {
+        let (quest_id, prerequisite) = (edge.implication.quest_id, edge.implication.prereq);
+        match ties.last_mut() {
+            Some(tie) if tie.quest_id == quest_id => tie.prerequisites.push(prerequisite),
+            _ => ties.push(Tie {
+                quest_id,
+                prerequisites: vec![prerequisite],
+            }),
+        }
+    }
+    for tie in &mut ties {
+        tie.prerequisites.sort_unstable();
+    }
+    ties
+}
+
 fn prerequisite_candidate(edge: &PrerequisiteEdge) -> RelationCandidate {
     let implication = &edge.implication;
     RelationCandidate {
@@ -245,7 +274,7 @@ fn prerequisite_candidate(edge: &PrerequisiteEdge) -> RelationCandidate {
         contradict: 0,
         evidence: implication.witnesses.clone(),
         note: Some(format!(
-            "takers={}/{} ordered={} unordered={} baseline={}/{} null={} shape={} siblings={} rank={} handoffs={}/{} levelUps={}",
+            "takers={}/{} ordered={} unordered={} baseline={}/{} null={} shape={} siblings={} rank={} handoffs={}/{} levelUps={}{}",
             implication.takers,
             edge.all_takers,
             implication.ordered,
@@ -258,7 +287,8 @@ fn prerequisite_candidate(edge: &PrerequisiteEdge) -> RelationCandidate {
             edge.rank,
             edge.handoffs,
             implication.gaps.len(),
-            implication.level_ups
+            implication.level_ups,
+            if edge.tied >= 2 { format!(" tied={}", edge.tied) } else { String::new() }
         )),
     }
 }
@@ -448,6 +478,113 @@ mod tests {
         );
         // 8 was only ever completed before capture, so co-flagging never judged it.
         assert_eq!(analysis.covered, [41, 42]);
+    }
+
+    /// 94490's shape: every taker of 10 had finished 1, 2 and 3, and each of them was the last one
+    /// for a third of the takers, so none leads into 10 more than the others.
+    #[test]
+    fn prerequisites_no_clear_lead_tells_apart_are_group_members_listed_as_one_tie() {
+        let orders = [[1, 2, 3], [2, 3, 1], [3, 1, 2]];
+        let mut episodes: Vec<QuestEpisode> = (0..6)
+            .map(|i| {
+                let order = orders[i % 3];
+                session(
+                    &format!("taker-{i}"),
+                    SessionSpec {
+                        initial: vec![8],
+                        turn_ins: vec![(10.0, order[0]), (50.0, order[1]), (100.0, order[2])],
+                        accepts: vec![(101.0, 10)],
+                        ..SessionSpec::default()
+                    },
+                )
+            })
+            .collect();
+        episodes.extend(characters(&["x", "y", "z"], || SessionSpec {
+            initial: vec![8],
+            ..SessionSpec::default()
+        }));
+        let analysis = analyze(&InMemory(&episodes), &catalog_of([1, 2, 3, 8, 10]), &PARAMS).unwrap();
+
+        let claims: Vec<(QuestId, RelationField, f64, bool)> = analysis
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.quest_id == 10)
+            .map(|candidate| {
+                let tied = candidate.note.as_deref().unwrap_or_default().ends_with(" tied=3");
+                (candidate.target, candidate.field, candidate.score, tied)
+            })
+            .collect();
+        // Six hand-offs each (all within PARAMS' five minutes): scored as a step that does not lead,
+        // where leading would have scored 0.97 (calibration.rs).
+        let group = RelationField::PreQuestGroup;
+        assert_eq!(claims, [(1, group, 0.5, true), (2, group, 0.5, true), (3, group, 0.5, true)]);
+        assert_eq!(
+            analysis.ties,
+            [Tie {
+                quest_id: 10,
+                prerequisites: vec![1, 2, 3]
+            }]
+        );
+    }
+
+    /// Takers of 10 finish 1, 2 and 3 more than five minutes apart, so only the last one before
+    /// taking 10 is a hand-off; `orders` says in which order each finished them.
+    fn ranked_claims(orders: &[[QuestId; 3]]) -> (Vec<(QuestId, RelationField, bool)>, Vec<Tie>) {
+        let mut episodes: Vec<QuestEpisode> = orders
+            .iter()
+            .enumerate()
+            .map(|(i, order)| {
+                session(
+                    &format!("taker-{i}"),
+                    SessionSpec {
+                        initial: vec![8],
+                        turn_ins: vec![(10.0, order[0]), (400.0, order[1]), (1000.0, order[2])],
+                        accepts: vec![(1001.0, 10)],
+                        ..SessionSpec::default()
+                    },
+                )
+            })
+            .collect();
+        episodes.extend(characters(&["x", "y", "z"], || SessionSpec {
+            initial: vec![8],
+            ..SessionSpec::default()
+        }));
+        let analysis = analyze(&InMemory(&episodes), &catalog_of([1, 2, 3, 8, 10]), &PARAMS).unwrap();
+        let claims = analysis
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.quest_id == 10)
+            .map(|candidate| {
+                (
+                    candidate.target,
+                    candidate.field,
+                    candidate.note.as_deref().unwrap_or_default().contains(" tied="),
+                )
+            })
+            .collect();
+        (claims, analysis.ties)
+    }
+
+    #[test]
+    fn the_first_step_is_the_prerequisite_only_with_twice_the_next_ones_hand_offs() {
+        use RelationField::{PreQuestGroup, PreQuestSingle};
+        // Last before taking 10: 1 for three takers, 2 for two, 3 for one. 1 leads 2 by 1.5 times
+        // the rate, so they are tied; 2 leads 3 by twice, so 3 is no part of the tie.
+        let (claims, ties) = ranked_claims(&[[2, 3, 1], [3, 2, 1], [2, 3, 1], [1, 3, 2], [3, 1, 2], [1, 2, 3]]);
+        assert_eq!(claims, [(1, PreQuestGroup, true), (2, PreQuestGroup, true), (3, PreQuestGroup, false)]);
+        assert_eq!(
+            ties,
+            [Tie {
+                quest_id: 10,
+                prerequisites: vec![1, 2]
+            }]
+        );
+
+        // 1 last for four takers, 2 for two: exactly twice the rate is a clear lead. (Candidates
+        // come in canonical order: preQuestGroup before preQuestSingle.)
+        let (claims, ties) = ranked_claims(&[[2, 3, 1], [3, 2, 1], [2, 3, 1], [3, 2, 1], [1, 3, 2], [3, 1, 2]]);
+        assert_eq!(claims, [(2, PreQuestGroup, false), (3, PreQuestGroup, false), (1, PreQuestSingle, false)]);
+        assert!(ties.is_empty());
     }
 
     #[test]

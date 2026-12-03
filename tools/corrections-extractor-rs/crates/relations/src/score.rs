@@ -224,6 +224,7 @@ mod tests {
             covered_quest_ids: vec![10, 30],
             copies: None,
             covered_pairs: None,
+            ties: None,
             candidates: vec![
                 candidate(10, RelationField::PreQuestSingle, 1, 0.9),
                 candidate(10, RelationField::PreQuestSingle, 9, 0.9),
