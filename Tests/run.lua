@@ -208,6 +208,42 @@ local function NewRuntime(trackerFiles)
   return runtime
 end
 
+--- Every record must set Core.lastRecordAt to its `t` (Modules/globals.lua), or the thinned player position can drop
+--- the sample that record reads. Checked after every event and timer a test drives, so a tracker that records without
+--- it fails whichever test makes it record.
+---@param runtime TestRuntime
+local function AssertRecordsNoteTheirTime(runtime)
+  local session, source = runtime.core.GetDiagnosticSession()
+  if source ~= "active" or not session then return end
+
+  -- The newest `t` outside the position stream: events, function stream entries at any depth, deltas, frame updates
+  local newest, where = -1, "nothing"
+  local position = session.functions["C_Map.GetPlayerMapPosition"]
+  ---@param entries table[]
+  ---@param name string
+  local function Consider(entries, name)
+    for _, entry in ipairs(entries) do
+      if entry.t > newest then newest, where = entry.t, name end
+    end
+  end
+  ---@param node table
+  ---@param name string
+  local function Walk(node, name)
+    if node == position then return end
+    if type(node[1]) == "table" and type(node[1].t) == "number" then return Consider(node, name) end
+    for key, child in pairs(node) do
+      if type(child) == "table" then Walk(child, name .. "." .. tostring(key)) end
+    end
+  end
+  Consider(session.events, "events")
+  Walk(session.functions, "functions")
+  for key, stream in pairs(session.functionsDelta) do Consider(stream.delta, "functionsDelta." .. key) end
+  Consider(session.frameUpdates or {}, "frameUpdates")
+
+  assert(newest <= runtime.core.lastRecordAt, string.format("%s recorded at t=%s without setting Core.lastRecordAt (%s)",
+    where, tostring(newest), tostring(runtime.core.lastRecordAt)))
+end
+
 ---Fire an event like WoW does: on every frame that registered it, in creation
 ---order. The main frame records and dispatches tracked events; private frames
 ---(e.g. BAG_UPDATE_DELAYED, CVAR_UPDATE) get theirs without any recording.
@@ -220,6 +256,7 @@ local function SendEvent(runtime, event, ...)
       frame.OnEvent(frame, event, ...)
     end
   end
+  AssertRecordsNoteTheirTime(runtime)
 end
 
 ---@param runtime TestRuntime
@@ -236,6 +273,7 @@ local function AdvanceTo(runtime, target)
     local timer = table.remove(runtime.timers, nextIndex)
     runtime.now = timer.at
     timer.callback()
+    AssertRecordsNoteTheirTime(runtime)
   end
   runtime.now = target
 end
