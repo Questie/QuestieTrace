@@ -39,13 +39,13 @@ describe("mergeCharacterRequirements", () => {
     expect(merge(sightings([TAUREN], [WARRIOR])).requiredRaces).toBe(ALL_HORDE);
   });
 
-  it("should allow only the races of the classes seen when few characters saw the quest", () => {
-    expect(merge(sightings([DWARF], [PALADIN])).requiredRaces).toBe(BIT.HUMAN + BIT.DWARF);
+  it("should allow the faction when only races with no character of an allowed class are left out", () => {
+    expect(merge(sightings([DWARF], [PALADIN])).requiredRaces).toBe(ALL_ALLIANCE);
+    expect(merge(sightings([TAUREN], [DRUID])).requiredRaces).toBe(ALL_HORDE);
   });
 
-  it("should leave out a race with no character of an allowed class", () => {
+  it("should leave out a race with no character of an allowed class along with one expected but not seen", () => {
     expect(merge(sightings([TAUREN], [DRUID], 100)).requiredRaces).toBe(BIT.TAUREN);
-    expect(merge(sightings([TAUREN], [DRUID])).requiredRaces).toBe(BIT.TAUREN + BIT.SKYBORNE_HORDE);
   });
 
   it("should keep a race seen once among many of another", () => {
@@ -59,8 +59,8 @@ describe("mergeCharacterRequirements", () => {
 
   it("should keep a Skyborne race seen with a race quest", () => {
     const seen: CharacterCounts = new Map([
-      [`${TAUREN}:${DRUID}`, 100],
-      [`${SKYBORNE_HORDE}:${DRUID}`, 1],
+      [`${TAUREN}:${WARRIOR}`, 100],
+      [`${SKYBORNE_HORDE}:${WARRIOR}`, 1],
     ]);
 
     expect(merge(seen).requiredRaces).toBe(BIT.TAUREN + BIT.SKYBORNE_HORDE);

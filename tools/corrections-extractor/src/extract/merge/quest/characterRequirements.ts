@@ -7,8 +7,9 @@
 // Every race seen is allowed, however rarely. Of the races not seen, those of the faction seen are left
 // out when no character of them played an allowed class (the class mask hides it from them anyway) or
 // when MIN_EXPECTED_SIGHTINGS of them were expected: the characters that saw the quest, times the race's
-// share of the faction's characters of an allowed class. Races come after classes, as the classes seen
-// decide who could have seen the quest.
+// share of the faction's characters of an allowed class. When races were only left out for their
+// classes, the faction's mask is written instead, as it hides the quest from the same characters.
+// Races come after classes, as the classes seen decide who could have seen the quest.
 //
 // Both factions seen means 0 (every race), unless only Skyborne races were seen: the same test runs over
 // the races of both factions then, and 0 stays when a race of neither Skyborne kind is left.
@@ -92,5 +93,8 @@ export function mergeCharacterRequirements(sightings: CharacterCounts, played: C
   });
 
   if (alliance && horde && !kept.every((raceId) => SKYBORNE.has(raceId))) return { requiredRaces: 0, requiredClasses };
+  // Races left out only for playing no allowed class are hidden by the class mask already: the faction reads easier.
+  const expectedButUnseen = pool.some((raceId) => !kept.includes(raceId) && playedOf.get(raceId)! > 0);
+  if (!(alliance && horde) && !expectedButUnseen) return { requiredRaces: (alliance ? ALLIANCE : HORDE).mask, requiredClasses };
   return { requiredRaces: kept.reduce((mask, raceId) => mask + RACE_BITS.get(raceId)!, 0), requiredClasses };
 }
