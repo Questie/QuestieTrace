@@ -80,6 +80,7 @@ local function SampleQuestLogPOIs(capture, t, tp, uiMapID, processedMaps)
 
   if changed then
     mapStream[#mapStream + 1] = { t = t, tp = tp, v = pois }
+    Core.lastRecordAt = t
     Core.Debug(fmt("[QuestPOI] Recorded change for mapID %d", uiMapID))
   end
 

@@ -47,7 +47,9 @@ heartbeatFrame:SetScript("OnUpdate", function()
     firstFramesLeft = firstFramesLeft - 1
   end
   if isFirstFrame or sinceLast > GAP_THRESHOLD then
-    frameUpdates[#frameUpdates + 1] = { t = GetTime() - capture.startedAt, tp = tp, v = sinceLast }
+    local t = GetTime() - capture.startedAt
+    frameUpdates[#frameUpdates + 1] = { t = t, tp = tp, v = sinceLast }
+    Core.lastRecordAt = t
   end
 end)
 

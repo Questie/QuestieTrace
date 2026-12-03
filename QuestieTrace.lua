@@ -6,7 +6,7 @@ local Core = QuestieTraceCore
 ---@type string
 local ADDON_NAME = "QuestieTrace"
 ---@type number
-local SCHEMA_VERSION = 22
+local SCHEMA_VERSION = 23
 ---@type number Safety cap on QuestieTraceCharacter.sessions -- a pure size
 --- backstop for players who never open the export window, not a substitute
 --- for reporting. The sessions with the fewest events are dropped first; there
@@ -522,6 +522,9 @@ function Core.StartCapture(sessionName)
       tracker.Init(capture)
     end
   end
+  -- Times restart with each capture, and the trackers recorded their first samples at t = 0, not all through code
+  -- that sets this. A time left from the previous capture would keep position samples that nothing reads.
+  Core.lastRecordAt = 0
 
   -- The initial sample may already hold an NPC that the next non-NPC hover has to clear.
   local mouseoverGuids = capture.session.functions.UnitGUID and capture.session.functions.UnitGUID.mouseover
@@ -655,6 +658,7 @@ local function ProcessTrackedEvent(event, ...)
     e = event,
     a = packedArgs,
   }
+  Core.lastRecordAt = t
 
   -- Dispatch to registered tracker callbacks
   ---@type fun(capture: CaptureState, event: string, ...)[]?

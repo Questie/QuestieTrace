@@ -395,6 +395,9 @@ local session = QuestieTraceCore:GetCurrentSession()
 session.events[#session.events + 1] = { t = time, e = "EVENT_NAME", data = {...} }
 ```
 
+Whatever appends an event or a stream entry also sets `Core.lastRecordAt = t`, so the thinned player position keeps
+the sample that entry reads (see "Position thinning" in `specs/TRACKER_SPEC.md`).
+
 ## Localization
 
 User-facing strings (UI text, error messages shown to the user) go through `Core.l10n` (`Modules/Localization/l10n.lua`). Internal/debug-only strings do not need translation.

@@ -141,6 +141,7 @@ local function AppendFactionIfChanged(streamKey, factionID, t, tp, value)
   local previous = stream[#stream]
   if not previous or not DeepCompare(value, previous.v) then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
   end
 end
 
@@ -204,6 +205,7 @@ local function CollectAndSample(capture)
     local copy = {}
     for i = 1, #ids do copy[i] = ids[i] end
     orderStream[#orderStream + 1] = { t = t, tp = tp, v = copy }
+    Core.lastRecordAt = t
   end
 
   factionOrder = ids

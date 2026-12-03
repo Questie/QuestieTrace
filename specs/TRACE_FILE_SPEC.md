@@ -398,7 +398,7 @@ Called with `"player"` as the argument.
 | `UnitSex` | scalar number | Sex ID |
 | `UnitFactionGroup` | tuple (n=2) | englishFaction, localizedFaction |
 | `C_Map.GetBestMapForUnit` | scalar number | Map ID |
-| `C_Map.GetPlayerMapPosition` | object {x, y}/nil | Derived compatibility: current-map coordinates rounded to 4 decimals; nil when map/position is unavailable, including when no position API call was possible |
+| `C_Map.GetPlayerMapPosition` | object {x, y}/nil | Derived compatibility: current-map coordinates rounded to 4 decimals; nil when map/position is unavailable, including when no position API call was possible. Schema 23+: thinned to corners and the samples other entries read; interpolate between samples for other times (SCHEMA_SPEC, "Thinned position") |
 
 ### Parameterized by quest ID (number)
 
