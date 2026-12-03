@@ -39,9 +39,10 @@ function indexAt(stream: FunctionStreamEntry[], t: number): number {
  * The player's position at time `t`.
  *
  * The player moves linearly in time from the last sample at or before `t` to the
- * next one when both are positions on the same map and the player was moving at
- * `t`, starting when the player began moving if that was after the earlier sample.
- * Otherwise the player is at the earlier sample, as `valueAt` answers.
+ * next one when both are positions on the same map and the player was moving from
+ * `t` until the next sample, starting when the player began moving if that was after
+ * the earlier sample. Otherwise the player is at the earlier sample, as `valueAt`
+ * answers.
  *
  * @param positions `C_Map.GetPlayerMapPosition["player"]`
  * @param mapKeyAt Which map the coordinates at a time belong to; never interpolated across a change.
@@ -64,8 +65,13 @@ export function playerPositionAt(
 
   let start = before.t;
   if (moving) {
-    const state = moving[indexAt(moving, t)];
+    const stateIndex = indexAt(moving, t);
+    const state = moving[stateIndex];
     if (state?.v !== true) return from;
+    // A stop before the next sample records the position, so with none in between the
+    // player stopped where the earlier sample is: against a wall, or before a teleport.
+    const stop = moving[stateIndex + 1];
+    if (stop && stop.t < after.t) return from;
     start = Math.max(start, state.t);
   }
   // after.t > t >= start, so the share is in [0, 1)
