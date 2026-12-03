@@ -4781,6 +4781,18 @@ do
     AssertPositions(PositionStream(Session(runtime)), {
       { 0, 0.4, 0.5 }, { 1, 0.405, 0.5 }, { 1.2 }, { 1.4, 0.407, 0.5 }, { 2, 0.41, 0.5 }, { 2.2, 0.411, 0.5 }, { 3, 0.415, 0.5 },
     }, "No position and a new map keep the samples around them, and start new lines")
+
+    runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    -- The map changes between two ticks, too soon after the last for the rounded position to differ: no sample has the
+    -- new map until the next tick
+    state = MockPlayerPath(runtime, function(t) return 0.4 + 0.005 * math.min(t, 1.4), 0.5 end)
+    runtime.core.StartCapture("map change between ticks")
+    AdvanceTo(runtime, 0.605)
+    state.mapID = 1453
+    SendEvent(runtime, "ZONE_CHANGED")
+    AdvanceTo(runtime, 2)
+    AssertPositions(PositionStream(Session(runtime)), { { 0, 0.4, 0.5 }, { 0.6, 0.403, 0.5 }, { 0.8, 0.404, 0.5 }, { 1.4, 0.407, 0.5 } },
+      "A line never goes on from one map onto another")
   end
 
   function PositionThinning.ThinsARestartedCapture()
