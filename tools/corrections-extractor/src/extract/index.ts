@@ -305,16 +305,28 @@ function characterCounts(groups: Map<string, ScalarGroup<CharacterValue>>): Char
   return counts;
 }
 
+/**
+ * Characters played per "<raceId>:<classId>": the most contributors the combination had at any one level,
+ * as a character is seen at every level it played.
+ */
+function playedCounts(characterLevels: ScalarSummary<CharacterValue>): CharacterCounts {
+  const counts: CharacterCounts = new Map();
+  for (const groups of characterLevels.values()) {
+    for (const [key, count] of characterCounts(groups)) counts.set(key, Math.max(counts.get(key) ?? 0, count));
+  }
+  return counts;
+}
+
 /** requiredRaces and requiredClasses of every quest the characters of the sessions saw. */
 function mergeAllCharacterRequirements(
   questCharacters: ScalarSummary<CharacterValue>,
   characterLevels: ScalarSummary<CharacterValue>,
 ): Map<number, Fact<CharacterRequirements>> {
-  const playedClasses = new Set([...characterLevels.values()].flatMap((groups) => [...groups.values()].map((group) => group.value[1])));
+  const played = playedCounts(characterLevels);
   const facts = new Map<number, Fact<CharacterRequirements>>();
   for (const [questId, groups] of questCharacters) {
     const sightings = characterCounts(groups);
-    const value = mergeCharacterRequirements(sightings, playedClasses);
+    const value = mergeCharacterRequirements(sightings, played);
     const observationCount = [...sightings.values()].reduce((sum, count) => sum + count, 0);
     facts.set(questId, { entityId: questId, value, confidence: "high", observationCount, alternativeCount: 0 });
   }
