@@ -92,8 +92,8 @@ end
 -- Position thinning
 --
 -- Most position samples lie on straight runs at constant speed. The stream keeps only those consumers need:
--- - corners, where the direction or the speed changes, so the heading and the speed between two kept samples are
---   those of every sample dropped between them;
+-- - corners, where the direction or the speed changes, so the heading and the speed between two kept samples are,
+--   within LINE_TOLERANCE, those of every sample dropped between them;
 -- - the sample in effect whenever anything else is recorded, because consumers read the position at or before the
 --   `t` of other entries (Core.lastRecordAt).
 -- Each dropped sample lies within LINE_TOLERANCE, per axis, of the line between its kept neighbours at its time.
@@ -105,6 +105,8 @@ end
 
 ---@type boolean Whether the next sample on its line may overwrite the last position entry.
 local lastIsProvisional = false
+---@type number? The map of the last position entry. Coordinates on two maps never share a line.
+local lastMapID
 ---@type number, number, number The kept entry before the provisional one, where its line starts.
 local lineStartT, lineStartX, lineStartY = 0, 0, 0
 ---@type number, number Speeds along x, in map units per second from the line's start, whose line passes within
@@ -129,13 +131,14 @@ end
 --- Record a position sample that differs from the last entry.
 ---@param t number
 ---@param tp number
+---@param mapID number The map the coordinates are on
 ---@param x number
 ---@param y number
-local function RecordPosition(t, tp, x, y)
+local function RecordPosition(t, tp, mapID, x, y)
   local last = streamPosition[#streamPosition]
   if lastIsProvisional then
     -- Anything recorded at or after the provisional entry's time reads it as the position then.
-    if Core.lastRecordAt < last.t then
+    if Core.lastRecordAt < last.t and mapID == lastMapID then
       local dt = t - lineStartT
       local speedX, speedY = (x - lineStartX) / dt, (y - lineStartY) / dt
       if speedX >= minSpeedX and speedX <= maxSpeedX and speedY >= minSpeedY and speedY <= maxSpeedY then
@@ -152,15 +155,16 @@ local function RecordPosition(t, tp, x, y)
 
   streamPosition[#streamPosition + 1] = { t = t, tp = tp, v = { x = x, y = y } }
 
-  -- The new entry is provisional on the line from the entry before it, unless that has no position or is from the
-  -- same frame, which leaves no time to take a speed over.
+  -- The new entry is provisional on the line from the entry before it, unless that has no position, is on another map
+  -- or is from the same frame, which leaves no time to take a speed over.
   local start = last and last.v
-  if start and t > last.t then
+  if start and t > last.t and mapID == lastMapID then
     lastIsProvisional = true
     lineStartT, lineStartX, lineStartY = last.t, start.x, start.y
     minSpeedX, maxSpeedX, minSpeedY, maxSpeedY = -math.huge, math.huge, -math.huge, math.huge
     NarrowSpeeds(t - lineStartT, x, y)
   end
+  lastMapID = mapID
 end
 
 --- Sample all position-related data and append changed entries to streams.
@@ -202,7 +206,7 @@ local function SampleAll(capture, refreshExploredMap)
   local mapChanged = not prevMap or prevMap.v ~= mapID
   if mapChanged then
     streamMapID[#streamMapID + 1] = { t = t, tp = tp, v = mapID }
-    -- This keeps the last position on the old map, and the first on the new one.
+    -- Like any record, this keeps the position in effect on the old map.
     Core.lastRecordAt = t
   end
 
@@ -227,14 +231,15 @@ local function SampleAll(capture, refreshExploredMap)
   local prevPos = streamPosition[#streamPosition]
   ---@type {x: number, y: number}?
   local prevValue = prevPos and prevPos.v
-  if x and y then
+  if mapID and x and y then
     if not prevValue or prevValue.x ~= x or prevValue.y ~= y then
-      RecordPosition(t, tp, x, y)
+      RecordPosition(t, tp, mapID, x, y)
     end
   elseif not prevPos or prevValue then
     -- No position: this also keeps the last one, as its line ends here.
     streamPosition[#streamPosition + 1] = { t = t, tp = tp, v = nil }
     lastIsProvisional = false
+    lastMapID = nil
   end
 
   -- Instance state (parameterless tuples)
@@ -339,6 +344,7 @@ Core.RegisterTracker({
 
     -- Initial sample at t=0, kept: no line starts before it
     lastIsProvisional = false
+    lastMapID = nil
     SampleAll(capture)
 
     -- Start repeating timer
