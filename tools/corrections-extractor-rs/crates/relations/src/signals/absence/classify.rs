@@ -35,6 +35,7 @@ use crate::signals::CharacterId;
 use crate::text::to_fixed;
 use anyhow::Result;
 use indexmap::{IndexMap, IndexSet};
+use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use spill::WrittenLog;
 
@@ -154,6 +155,22 @@ fn format_shares(shares: &[&Share]) -> String {
         String::new()
     };
     shown.join(",") + &more
+}
+
+/// The pairs of `quests` (ascending) absence can claim an exclusive pair or a breadcrumb between,
+/// lower id first, ascending: those it ties strongly either way round (same name or an observed
+/// hand-off, through completion bundles as when scoring). Between weakly tied quests an exclusiveTo
+/// scores at most 0.03, below `min_score`, and between unrelated ones at most 0.1, and a breadcrumb
+/// takes an observed lead-in (score.rs, [`edges_for`]); on the archive of December 1 every
+/// two-sided candidate absence emitted was strongly tied.
+pub fn strongly_tied_pairs(locality: &Locality, index: &OfferIndex, quests: &[QuestId]) -> Vec<(QuestId, QuestId)> {
+    let strong = |a: QuestId, b: QuestId| bundle_reason(locality, index, a, b).is_some_and(LocalReason::is_strong);
+    let strong = &strong;
+    quests
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(i, &a)| quests[i + 1..].iter().filter(move |&&b| strong(a, b) || strong(b, a)).map(move |&b| (a, b)))
+        .collect()
 }
 
 /// Copies that complete together are interchangeable, so a tie to any of them counts for all.

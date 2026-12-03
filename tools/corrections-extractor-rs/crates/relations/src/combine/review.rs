@@ -283,7 +283,8 @@ pub fn render_review(input: &ReviewInput) -> String {
          (authored or inherited relations): the combine model that produced them never saw that quest's references (5-fold cross-validation \
          by quest group). The signals did: each calibrated its own scores on the same references, so held-out scores and metrics are \
          optimistic (see section 4). Each relation lists the evidence of every signal that claimed it, then the log-odds each signal added; \
-         `silent` means the signal covered the quest but did not claim the relation."
+         `silent` means the signal could have claimed the relation (it covered the quest, and for an exclusive pair or a breadcrumb \
+         the pair) but did not."
             .into(),
         String::new(),
         "Status against reference data: **agree** (\"copy of\": the reference has a copy of this quest, which the server completes \

@@ -124,7 +124,12 @@ QuestieDB --catalog--> catalog ---+--signals--> candidates --combine--> Lua, rev
 
 The pipeline then runs it with the others, writes its files, `score <name>` measures it, and
 combine picks its candidates up as one more model column. Fill `covered_quest_ids` honestly
-(every quest the signal could judge, with or without a candidate), or recall means nothing.
+(every quest the signal could judge, with or without a candidate), or recall means nothing. Its
+silence counts as evidence too: combine marks a signal silent on an edge it did not claim although
+it covered every quest of it. When a signal covers two quests but could never claim an exclusive
+pair or a breadcrumb between them, list the pairs it could (`covered_pairs`, with
+`lists_covered_pairs`), as absence does (the pairs it ties strongly): its silence then counts only
+there.
 
 One place outside the module goes by signal name and may need a line: `combine/assumptions.rs`
 (`phrase`), how the Lua module's `-- Assumption:` comment words the signal's evidence, per field.

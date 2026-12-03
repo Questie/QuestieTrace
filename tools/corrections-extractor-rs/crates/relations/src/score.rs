@@ -223,6 +223,7 @@ mod tests {
             // Quest 20 is not covered: its missing prerequisite is no false negative.
             covered_quest_ids: vec![10, 30],
             copies: None,
+            covered_pairs: None,
             candidates: vec![
                 candidate(10, RelationField::PreQuestSingle, 1, 0.9),
                 candidate(10, RelationField::PreQuestSingle, 9, 0.9),

@@ -60,6 +60,9 @@ pub struct Findings {
     /// Pairs of quests the signal found to be copies of one quest (see [`CandidateFile::copies`]):
     /// Some, possibly empty, exactly when [`Signal::lists_copies`].
     pub copies: Option<Vec<(QuestId, QuestId)>>,
+    /// The pairs of covered quests the signal could claim a two-sided relation between (see
+    /// [`CandidateFile::covered_pairs`]): Some exactly when [`Signal::lists_covered_pairs`].
+    pub covered_pairs: Option<Vec<(QuestId, QuestId)>>,
     pub candidates: Vec<RelationCandidate>,
     /// Written to `reports/<name>.json`, e.g. ("handoff-timing", {...}).
     pub reports: Vec<(&'static str, serde_json::Value)>,
@@ -92,6 +95,11 @@ pub trait Signal: Sync {
     /// Whether the signal lists copies ([`Findings::copies`]). Combine refuses its candidates file
     /// without them: one left from a run before it did.
     fn lists_copies(&self) -> bool {
+        false
+    }
+    /// Whether the signal lists the pairs it covers ([`Findings::covered_pairs`]). Combine refuses
+    /// its candidates file without them, as for copies.
+    fn lists_covered_pairs(&self) -> bool {
         false
     }
 }
@@ -191,9 +199,17 @@ pub fn run_one(signal: &dyn Signal, input: &SignalInput) -> Result<SignalOutput>
         params,
         covered_quest_ids,
         copies,
+        covered_pairs,
         candidates,
         reports,
     } = signal.run(input)?;
+    // Combine tells a file from an older run by the lists missing from it.
+    if signal.lists_copies() != copies.is_some() || signal.lists_covered_pairs() != covered_pairs.is_some() {
+        bail!(
+            "signal {} wrote other lists than it declares (lists_copies, lists_covered_pairs)",
+            signal.name()
+        );
+    }
     if let Some(bad) = candidates.iter().find(|candidate| !(0.0..=1.0).contains(&candidate.score)) {
         bail!(
             "signal {} scored {} {} {} as {}, not a number in [0, 1]",
@@ -212,6 +228,7 @@ pub fn run_one(signal: &dyn Signal, input: &SignalInput) -> Result<SignalOutput>
             params,
             covered_quest_ids,
             copies,
+            covered_pairs,
             candidates,
         },
         reports,
@@ -257,6 +274,7 @@ mod tests {
                 params: serde_json::Value::Null,
                 covered_quest_ids: vec![10],
                 copies: None,
+                covered_pairs: None,
                 candidates: vec![RelationCandidate {
                     quest_id: 10,
                     field: RelationField::PreQuestSingle,

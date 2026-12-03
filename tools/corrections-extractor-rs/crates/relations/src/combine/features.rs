@@ -2,18 +2,51 @@
 //! kind gets a column for "claimed", plus its score and support as centered log terms when they
 //! vary, plus its contradiction rate when it reports any (a rate, not a count: busy chains collect
 //! contradictions too, and a raw count learned a positive weight). Each signal also gets a
-//! "silent" column: it covered the quest (CandidateFile.coveredQuestIds) and still did not claim
-//! the edge, which is the explicit counter-evidence the model can learn to penalize.
+//! "silent" column: it could have claimed the edge ([`SignalCoverage::covers`]) and still did not,
+//! which is the explicit counter-evidence the model can learn to penalize.
 
-use super::edges::{Claim, Edge, Source};
+use super::edges::{Claim, Edge, EdgeKey, Source};
 use super::logistic::logit;
-use crate::model::QuestId;
+use crate::model::{CandidateFile, QuestId};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 
-/// Per trace signal, the quests it had enough data to judge.
-pub type Coverage<'a> = FxHashMap<&'a str, FxHashSet<QuestId>>;
+/// What one signal had enough data to judge.
+#[derive(Default)]
+pub struct SignalCoverage {
+    /// CandidateFile::covered_quest_ids.
+    pub quests: FxHashSet<QuestId>,
+    /// CandidateFile::covered_pairs: the pairs of quests it could claim an exclusive pair or a
+    /// breadcrumb between, lower id first; None for any two of `quests`.
+    pub pairs: Option<FxHashSet<(QuestId, QuestId)>>,
+}
+
+impl SignalCoverage {
+    pub fn of(file: &CandidateFile) -> SignalCoverage {
+        SignalCoverage {
+            quests: file.covered_quest_ids.iter().copied().collect(),
+            pairs: file
+                .covered_pairs
+                .as_ref()
+                .map(|pairs| pairs.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect()),
+        }
+    }
+
+    /// Whether the signal could have claimed the edge: it judged every quest the edge writes, and
+    /// for an edge between two quests (exclusive pairs, breadcrumbs) that pair. A signal that
+    /// covers each of two quests can still never see them together: absence only sees an exclusion
+    /// in a giver's list that lacks one quest while the other is held, so its silence on two
+    /// quests from opposite ends of the world says nothing.
+    pub fn covers(&self, key: EdgeKey) -> bool {
+        let pair = (key.quest.min(key.target), key.quest.max(key.target));
+        key.quests().all(|quest_id| self.quests.contains(&quest_id))
+            && (!key.kind.is_two_sided() || self.pairs.as_ref().is_none_or(|pairs| pairs.contains(&pair)))
+    }
+}
+
+/// Per trace signal, what it had enough data to judge.
+pub type Coverage<'a> = FxHashMap<&'a str, SignalCoverage>;
 
 #[derive(Clone, Debug)]
 pub struct FeatureColumn<'a> {
@@ -134,8 +167,7 @@ impl<'a, 'c> FeatureSpace<'a, 'c> {
             x.extend(features.iter().map(|feature| claim.map_or(0.0, |claim| feature.of(claim))));
         }
         for signal in &self.silent_signals {
-            let covered = &self.coverage[signal];
-            let silent = !edge.claims.iter().any(|claim| claim.signal() == *signal) && edge.key.quests().all(|quest_id| covered.contains(&quest_id));
+            let silent = !edge.claims.iter().any(|claim| claim.signal() == *signal) && self.coverage[signal].covers(edge.key);
             x.push(if silent { 1.0 } else { 0.0 });
         }
         x
@@ -170,7 +202,16 @@ mod tests {
     }
 
     fn coverage(entries: &[(&'static str, &[QuestId])]) -> Coverage<'static> {
-        entries.iter().map(|&(signal, quests)| (signal, quests.iter().copied().collect())).collect()
+        entries
+            .iter()
+            .map(|&(signal, quests)| {
+                let coverage = SignalCoverage {
+                    quests: quests.iter().copied().collect(),
+                    pairs: None,
+                };
+                (signal, coverage)
+            })
+            .collect()
     }
 
     fn value(space: &FeatureSpace, edge: &Edge, column: &str) -> f64 {
@@ -229,5 +270,56 @@ mod tests {
         assert_eq!(value(&space, &pairs[0], "b silent"), 1.0);
         assert_eq!(value(&space, &pairs[1], "b silent"), 0.0);
         assert_eq!(value(&space, &pairs[2], "a silent"), 0.0);
+    }
+
+    /// 94493 and 1171, a Forever quest and a Dustwallow one: cooccurrence claims them exclusive.
+    /// absence covers each, but could never claim them; it could 94493 and 94484, and the breadcrumb
+    /// 94493 -> 94400 (a key from the higher id to the lower).
+    #[test]
+    fn counts_silence_on_a_pair_only_where_the_signal_could_have_claimed_that_pair() {
+        let pairs = [
+            edge(EdgeKind::Exclusive, 1171, 94493, vec![claim("cooccurrence", 0.1, 3430, 0)]),
+            edge(EdgeKind::Exclusive, 94484, 94493, vec![claim("cooccurrence", 0.97, 40, 0)]),
+            edge(EdgeKind::Exclusive, 94484, 94490, vec![claim("absence", 0.9, 12, 0)]),
+        ];
+        let pair_refs: Vec<&Edge> = pairs.iter().collect();
+        let quests: &[QuestId] = &[1171, 94484, 94490, 94493];
+        let mut coverage = coverage(&[("absence", quests), ("cooccurrence", quests)]);
+        coverage.get_mut("absence").unwrap().pairs = Some(FxHashSet::from_iter([(94484, 94490), (94484, 94493)]));
+        let space = FeatureSpace::new(&pair_refs, &coverage, true);
+
+        assert_eq!(value(&space, &pairs[0], "absence silent"), 0.0, "absence could not see 94493 and 1171 together");
+        assert_eq!(value(&space, &pairs[1], "absence silent"), 1.0);
+        assert_eq!(
+            value(&space, &pairs[2], "cooccurrence silent"),
+            1.0,
+            "a signal that lists no pairs covers any two of its quests"
+        );
+
+        let breadcrumbs = [
+            edge(EdgeKind::Breadcrumb, 94493, 94400, vec![claim("breadcrumbs", 0.9, 12, 0)]),
+            edge(EdgeKind::Breadcrumb, 94493, 1171, vec![claim("absence", 0.4, 3, 0)]),
+        ];
+        let breadcrumb_refs: Vec<&Edge> = breadcrumbs.iter().collect();
+        let absence = coverage.get_mut("absence").unwrap();
+        absence.quests.insert(94400);
+        absence.pairs.as_mut().unwrap().insert((94400, 94493));
+        let breadcrumbs_coverage = SignalCoverage {
+            quests: FxHashSet::from_iter([94400, 94493, 1171]),
+            pairs: None,
+        };
+        coverage.insert("breadcrumbs", breadcrumbs_coverage);
+        let space = FeatureSpace::new(&breadcrumb_refs, &coverage, true);
+        assert_eq!(value(&space, &breadcrumbs[0], "absence silent"), 1.0, "the pair is listed lower id first");
+        assert_eq!(value(&space, &breadcrumbs[1], "breadcrumbs silent"), 1.0);
+
+        // A prerequisite is judged on its quest alone, whatever pairs the signal lists.
+        let prerequisite = [
+            edge(EdgeKind::Prerequisite, 94493, 1171, vec![claim("cooccurrence", 0.5, 40, 0)]),
+            edge(EdgeKind::Prerequisite, 94490, 94484, vec![claim("absence", 0.33, 40, 0)]),
+        ];
+        let prerequisite_refs: Vec<&Edge> = prerequisite.iter().collect();
+        let space = FeatureSpace::new(&prerequisite_refs, &coverage, true);
+        assert_eq!(value(&space, &prerequisite[0], "absence silent"), 1.0);
     }
 }

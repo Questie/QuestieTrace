@@ -561,6 +561,11 @@ pub struct CandidateFile {
     /// for the signals that do not look.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copies: Option<Vec<(QuestId, QuestId)>>,
+    /// For a signal that can say so: the pairs of covered quests it could have claimed a two-sided
+    /// relation (exclusiveTo, breadcrumbs) between, lower id first. Absent: any two covered quests.
+    /// Combine counts a signal silent on such an edge only where it could have claimed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_pairs: Option<Vec<(QuestId, QuestId)>>,
     pub candidates: Vec<RelationCandidate>,
 }
 
