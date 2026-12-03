@@ -235,7 +235,7 @@ successful observed returns.
 |---|---|---|---|---|
 | PlayerIdentity | `Trackers/PlayerIdentity.lua` | `UnitRace["player"]`, `UnitClass["player"]`, `UnitClassBase["player"]`, `UnitSex["player"]`, `UnitFactionGroup["player"]`; realm rules `C_GameRules.IsHardcoreActive`, `C_Seasons.HasActiveSeason`, `C_Seasons.GetActiveSeason` (each when the client itself has it) | Init only (t=0) | None |
 | UnitLevel | `Trackers/UnitLevel.lua` | `UnitLevel["player"]`; `C_QuestLog.GetTrivialRange` (Forever), else `GetQuestGreenRange` | Event-driven | `PLAYER_LEVEL_UP`, `PLAYER_ENTERING_WORLD`, `SPELLS_CHANGED` |
-| Position | `Trackers/Position.lua` | `GetZoneText`, `GetSubZoneText`, `GetRealZoneText`, `C_Map.GetBestMapForUnit["player"]`, `C_Map.GetPlayerMapPosition["player"]`, `IsInInstance`, `GetInstanceInfo`, `IsIndoors`, `C_MapExplorationInfo.GetExploredMapTextures[mapID]` (on map change and `MAP_EXPLORATION_UPDATED` only). `GetPlayerFacing` is not recorded; replay derives the heading from consecutive positions. The position is thinned, see below | Timer (0.2s) + event-driven + private movement sampling | zone/map events + `PLAYER_ENTERING_WORLD`, `PLAYER_ALIVE`, `SPELLS_CHANGED`; movement events are private sampling triggers and are not recorded globally |
+| Position | `Trackers/Position.lua` | `GetZoneText`, `GetSubZoneText`, `GetRealZoneText`, `C_Map.GetBestMapForUnit["player"]`, `C_Map.GetPlayerMapPosition["player"]`, `IsInInstance`, `GetInstanceInfo`, `IsIndoors`, `IsPlayerMoving` (when the client has it), `C_MapExplorationInfo.GetExploredMapTextures[mapID]` (on map change and `MAP_EXPLORATION_UPDATED` only). `GetPlayerFacing` is not recorded; replay derives the heading from consecutive positions. The position is thinned, see below | Timer (0.2s) + event-driven + private movement sampling | zone/map events + `PLAYER_ENTERING_WORLD`, `PLAYER_ALIVE`, `SPELLS_CHANGED`; movement events are private sampling triggers and are not recorded globally |
 | Loot | `Trackers/Loot.lua` | `GetNumLootItems`, `GetLootSlotInfo[slot]`, `GetLootSourceInfo[slot]`, `GetLootSlotLink[slot]`, `GetLootSlotType[slot]`; `UnitNameFromGUID[objectGUID]` (Forever), of looted game objects only | Event + window lifecycle | `LOOT_READY`, `LOOT_CLOSED` |
 | Reputation | `Trackers/Reputation.lua` | `FactionOrder`, `GetFactionInfoByID[factionID]` and `C_Reputation.GetFactionDataByID[factionID]` (independent, each whenever its own API exists) for every `FactionOrder` faction except the guild faction | Event + index iteration | `CHAT_MSG_COMBAT_FACTION_CHANGE`, `UPDATE_FACTION`, `QUEST_TURNED_IN`, `PLAYER_ENTERING_WORLD`, `SPELLS_CHANGED` |
 | QuestLog | `Trackers/QuestLog.lua` | `QuestLog`, `C_QuestLog.GetMaxNumQuestsCanAccept`, `IsQuestComplete[qid]`, `HaveQuestData[qid]`, `C_QuestLog.IsOnQuest[qid]`, `C_QuestLog.IsQuestFlaggedCompleted[qid]`, `C_QuestLog.GetQuestObjectives[qid]`, `C_QuestLog.GetInfo[qid]`, `C_QuestLog.GetQuestTagInfo[qid]`, `C_QuestLog.IsComplete[qid]`, `C_QuestLog.IsFailed[qid]`, `C_QuestLog.GetLogIndexForQuestID[qid]`, `GetQuestLogTitle[qid]`, `GetQuestLogIndexByID[qid]`, `GetQuestLogQuestText[qid]`, `GetQuestLogCompletionText[qid]`, `GetQuestLogSpecialItemInfo[qid]`, `C_QuestLog.GetRequiredMoney[qid]`, `IsBreadcrumbQuest[qid]` and `IsQuestSequenced[qid]` (Forever only, while on the quest), `QuestLogZone[qid]`, timer streams (`C_QuestLog.GetQuestTimers`, raw `GetQuestIndexForTimer[slot]` and the legacy derived ones), reward streams, `GetQuestTagInfo[qid]` | Event + coalesced re-samples + index iteration | 14 quest events + `PLAYER_ENTERING_WORLD`, `SPELLS_CHANGED` |
@@ -271,8 +271,14 @@ but most samples lie on straight runs at constant speed. From schema 23 the trac
 - **The sample in effect at every other record**: the last sample at or before the `t` of any event or stream entry,
   including one taken later in the same frame (same `t`). Trackers report each record through `Core.lastRecordAt`
   (section 4). A new map records a `C_Map.GetBestMapForUnit` entry, which keeps the last sample on the old map, and a
-  line never goes on from one map onto another.
+  line never goes on from one map onto another. Each start and stop in `IsPlayerMoving` is such a record too, so the
+  position where the player stopped is kept.
 - The samples around "no position" (a nil entry).
+
+`IsPlayerMoving` is sampled with the position (at once on `PLAYER_STARTED_MOVING` and `PLAYER_STOPPED_MOVING`, and on
+every tick, which catches movement those events miss), change-only. With it, a gap between two samples on the same map
+is a straight run at constant speed while the player moves and standing still while not (SCHEMA_SPEC, "Thinned
+position").
 
 The test of a sample is O(1): from the last kept sample (the line's start), each axis keeps the range of speeds whose
 line passes within 0.0001 of every sample since; a sample whose own speed from the start lies in both ranges is on the
