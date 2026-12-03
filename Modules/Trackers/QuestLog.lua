@@ -246,6 +246,7 @@ local function AppendFlatIfChanged(stream, t, tp, v, funcName)
 
   if changed then
     stream[#stream + 1] = { t = t, tp = tp, v = v }
+    Core.lastRecordAt = t
     recordedChange = true
     prevFlat[funcName] = v
   end
@@ -277,6 +278,7 @@ local function AppendIfChanged(stream, t, tp, v, questId, funcName)
 
   if changed then
     stream[#stream + 1] = { t = t, tp = tp, v = v }
+    Core.lastRecordAt = t
     recordedChange = true
     if not prevQuest[questId] then prevQuest[questId] = {} end
     prevQuest[questId][funcName] = v
@@ -311,6 +313,7 @@ local function AppendNestedIfChanged(stream, t, tp, v, funcName, key1, key2)
 
   if changed then
     stream[#stream + 1] = { t = t, tp = tp, v = v }
+    Core.lastRecordAt = t
     recordedChange = true
     prevNested[funcName][key1][key2] = v
   end
@@ -687,6 +690,7 @@ local function SampleQuestTimers(t, tp)
       local previous = slotStream[#slotStream]
       if not previous or previous.v ~= questLogIndex then
         slotStream[#slotStream + 1] = { t = t, tp = tp, v = questLogIndex }
+        Core.lastRecordAt = t
         recordedChange = true
       end
     end
@@ -746,6 +750,7 @@ local function RecordQuestLogMembership(capture, t, tp, questIds)
     local copy = {}
     for i = 1, #questIds do copy[i] = questIds[i] end
     questLogStream[#questLogStream + 1] = { t = t, tp = tp, v = copy }
+    Core.lastRecordAt = t
     recordedChange = true
     prevQuestLog = copy
   end

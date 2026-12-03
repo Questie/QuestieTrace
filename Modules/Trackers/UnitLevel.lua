@@ -59,6 +59,7 @@ Core.RegisterTracker({
     local prevLevel = stream[#stream]
     if not prevLevel or prevLevel.v ~= level then
       stream[#stream + 1] = { t = t, tp = tp, v = level }
+      Core.lastRecordAt = t
     end
 
     if getRange then

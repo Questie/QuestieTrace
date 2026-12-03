@@ -522,6 +522,8 @@ function Core.StartCapture(sessionName)
       tracker.Init(capture)
     end
   end
+  -- The trackers recorded their first samples at t = 0, not all through code that sets this.
+  Core.lastRecordAt = 0
 
   -- The initial sample may already hold an NPC that the next non-NPC hover has to clear.
   local mouseoverGuids = capture.session.functions.UnitGUID and capture.session.functions.UnitGUID.mouseover
@@ -655,6 +657,7 @@ local function ProcessTrackedEvent(event, ...)
     e = event,
     a = packedArgs,
   }
+  Core.lastRecordAt = t
 
   -- Dispatch to registered tracker callbacks
   ---@type fun(capture: CaptureState, event: string, ...)[]?

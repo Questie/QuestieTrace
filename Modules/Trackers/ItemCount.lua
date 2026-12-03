@@ -50,6 +50,7 @@ local function SampleItemCount(t, tp, itemID)
   local previous = stream[#stream]
   if not previous or previous.v ~= count then
     stream[#stream + 1] = { t = t, tp = tp, v = count }
+    Core.lastRecordAt = t
   end
 end
 

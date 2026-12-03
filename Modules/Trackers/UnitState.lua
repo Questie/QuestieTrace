@@ -94,6 +94,7 @@ local function AppendTargetDistance(t, tp, inRange)
   local prev = stream[#stream]
   if (not prev) or prev.v ~= inRange then
     stream[#stream + 1] = { t = t, tp = tp, v = inRange }
+    Core.lastRecordAt = t
   end
 end
 
@@ -133,6 +134,7 @@ local function SampleAll(t, tp)
         local prevLevel = levelStream[#levelStream]
         if not prevLevel or prevLevel.v ~= level then
           levelStream[#levelStream + 1] = { t = t, tp = tp, v = level }
+          Core.lastRecordAt = t
         end
       end
 
@@ -145,6 +147,7 @@ local function SampleAll(t, tp)
         local prevClass = classStream[#classStream]
         if not prevClass or prevClass.v ~= class then
           classStream[#classStream + 1] = { t = t, tp = tp, v = class }
+          Core.lastRecordAt = t
         end
       end
 
@@ -157,6 +160,7 @@ local function SampleAll(t, tp)
         local prevReaction = reactionStream[#reactionStream]
         if not prevReaction or prevReaction.v ~= reaction then
           reactionStream[#reactionStream + 1] = { t = t, tp = tp, v = reaction }
+          Core.lastRecordAt = t
         end
       end
 
@@ -169,6 +173,7 @@ local function SampleAll(t, tp)
         local prevCombat = combatStream[#combatStream]
         if not prevCombat or prevCombat.v ~= inCombat then
           combatStream[#combatStream + 1] = { t = t, tp = tp, v = inCombat }
+          Core.lastRecordAt = t
         end
       end
 
@@ -263,6 +268,7 @@ local function SampleSubName(_, tooltipData)
     local tp = GetTimePreciseSec() - capture.startedAtPrecise
     stream[#stream + 1] = { t = t, tp = tp, v = subName }
     guidStream[#guidStream + 1] = { t = t, tp = tp, v = guid }
+    Core.lastRecordAt = t
   end
 end
 

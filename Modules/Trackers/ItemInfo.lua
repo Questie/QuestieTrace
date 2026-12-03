@@ -64,11 +64,13 @@ local function SampleCached(capture, stream, itemID)
   if not ok then return end
   local previous = stream[#stream]
   if not previous or previous.v ~= cached then
+    local t = GetTime() - capture.startedAt
     stream[#stream + 1] = {
-      t = GetTime() - capture.startedAt,
+      t = t,
       tp = GetTimePreciseSec() - capture.startedAtPrecise,
       v = cached,
     }
+    Core.lastRecordAt = t
   end
 end
 
@@ -134,9 +136,11 @@ local function OnItemDataRequest(item)
 
   checkedItems[itemID] = true
   recordedItems = recordedItems + 1
+  local t = GetTime() - capture.startedAt
   cachedStreams[itemID] = {
-    { t = GetTime() - capture.startedAt, tp = GetTimePreciseSec() - capture.startedAtPrecise, v = false },
+    { t = t, tp = GetTimePreciseSec() - capture.startedAtPrecise, v = false },
   }
+  Core.lastRecordAt = t
 end
 
 ---------------------------------------------------------------------------
