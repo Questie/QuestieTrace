@@ -38,6 +38,11 @@ local C_After = C_Timer.After
 --                                          into a building is caught even without
 --                                          ZONE_CHANGED_INDOORS
 --
+-- IsPlayerMoving()  -> boolean moving   -- sampled with the position, so at once on
+--                                          PLAYER_STARTED_MOVING/_STOPPED_MOVING. Tells
+--                                          a straight run between two thinned position
+--                                          samples from standing still
+--
 -- GetPlayerFacing() is not recorded: it is restricted in instances and would
 -- add about as many entries as the position stream itself. Replay derives the
 -- heading from consecutive C_Map.GetPlayerMapPosition samples.
@@ -65,6 +70,8 @@ local streamMapID, streamPosition
 local streamInstance, streamInstanceInfo, streamIndoors
 ---@type table<number, FunctionStreamEntry[]>? Nil when the client lacks C_MapExplorationInfo.
 local exploredMapStreams
+---@type FunctionStreamEntry[]? Nil when the client lacks IsPlayerMoving.
+local streamMoving
 
 --- Sample the explored overlays of one map, change-only per map ID.
 ---@param t number
@@ -264,6 +271,16 @@ local function SampleAll(capture, refreshExploredMap)
     streamIndoors[#streamIndoors + 1] = { t = t, tp = tp, v = indoors }
     Core.lastRecordAt = t
   end
+
+  -- Moving: also a record, so a stop keeps the position in effect when it happened
+  if streamMoving then
+    ---@type boolean
+    local moving = IsPlayerMoving()
+    if not streamMoving[#streamMoving] or streamMoving[#streamMoving].v ~= moving then
+      streamMoving[#streamMoving + 1] = { t = t, tp = tp, v = moving }
+      Core.lastRecordAt = t
+    end
+  end
 end
 
 --- Schedule a repeating timer to sample position data.
@@ -282,7 +299,8 @@ end
 -- Private movement event frame
 -- PLAYER_STARTED_MOVING / PLAYER_STOPPED_MOVING are private sampling triggers.
 -- They intentionally stay out of the main event stream to avoid trace noise,
--- while still sampling position immediately on movement transitions.
+-- while still sampling position and IsPlayerMoving immediately on movement
+-- transitions.
 ---------------------------------------------------------------------------
 
 ---@type CaptureState?
@@ -340,6 +358,13 @@ Core.RegisterTracker({
     if type(C_MapExplorationInfo) == "table" and type(C_MapExplorationInfo.GetExploredMapTextures) == "function" then
       exploredMapStreams = {}
       functions["C_MapExplorationInfo.GetExploredMapTextures"] = exploredMapStreams
+    end
+
+    -- Classic Era and Forever both have it; a client without it records no stream.
+    streamMoving = nil
+    if type(IsPlayerMoving) == "function" then
+      streamMoving = {}
+      functions["IsPlayerMoving"] = streamMoving
     end
 
     -- Initial sample at t=0, kept: no line starts before it

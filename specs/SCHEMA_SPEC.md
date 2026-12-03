@@ -357,6 +357,7 @@ All tuple-returning functions MUST have `n` on every stored value.
 | `IsInInstance` | tuple (n=2) | inInstance, instanceType |
 | `GetInstanceInfo` | tuple (n=10) | name, instanceType, difficultyID, ... |
 | `IsIndoors` | scalar (boolean) | Position; sampled with the position every 0.2 s, change-only. Schema 15+ |
+| `IsPlayerMoving` | scalar (boolean) | Position; sampled with the position, so at once on `PLAYER_STARTED_MOVING`/`PLAYER_STOPPED_MOVING` and every 0.2 s, change-only. Absent on a client without the function. Schema 23+ |
 | `GetXPExhaustion` | scalar (number/nil) | PlayerProgress; rested experience, nil when not rested. Schema 15+ |
 | `GetMoney` | scalar (number) | PlayerProgress; copper. Schema 15+ |
 | `GetNumLootItems` | scalar (number) | 0 when no loot window |
@@ -443,11 +444,16 @@ All tuple-returning functions MUST have `n` on every stored value.
 **Thinned position (schema 23+).** The Position tracker samples every 0.2 s and on movement, but keeps a sample only where it is needed:
 
 - where the direction or the speed changes, and around a stop or "no position";
-- the sample in effect at the `t` of anything else recorded in the session (an event, or an entry of any other stream).
+- the sample in effect at the `t` of anything else recorded in the session (an event, or an entry of any other stream), which includes every start and stop in `IsPlayerMoving`.
 
 Every dropped sample lies within 0.0001 per axis of the line between the samples kept around it, at its time, and on the same map as both. Reading "the position at or before `t`" for the `t` of a recorded entry therefore gives the same answer as from an unthinned stream.
 
-To place the player at any other time, interpolate linearly in `t` between the two samples around it, when both have a position on the same map (`C_Map.GetBestMapForUnit` at their times). A gap between two samples is either a straight run or, as before schema 23, time standing still: the player stood at the earlier sample until about one tick (0.2 s) before the later one. The stream does not say which. Interpolating across a stop spreads the first step of moving on over the whole stop, and across a stand followed by a teleport on the same map (a hearthstone, a summon) it slides the player over the map.
+To place the player at any other time `t`, take the samples A (at or before `t`) and B (after it). Unless both have a position on the same map (`C_Map.GetBestMapForUnit` at their times), the player is at A. Otherwise `IsPlayerMoving` at or before `t` tells what the gap is:
+
+- `false`: the player stands at A (a stop, also one before a teleport such as a hearthstone).
+- `true`: a straight run at constant speed. Interpolate linearly in `t` from A to B, starting at A's time or, if the player started moving after A, at that `true` entry's time.
+
+A session without `IsPlayerMoving` (below schema 23, or a client without the function) cannot tell a straight run from standing still; there, interpolating spreads the first step of moving on over a stop, and slides the player over the map before a teleport on the same map.
 
 ### Parameterized by questId
 

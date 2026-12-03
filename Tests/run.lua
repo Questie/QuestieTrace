@@ -4812,6 +4812,49 @@ do
       "The next capture starts its own stream and thins it from the start")
   end
 
+  function PositionThinning.RecordsWhenThePlayerStartsAndStopsMoving()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    local moving = true
+    runtime.env.IsPlayerMoving = function() return moving end
+    -- East at constant speed, a stop of 0.02 s at 1.1 s, on at the same speed, and a stop at 2.08 s
+    MockPlayerPath(runtime, function(t)
+      if t <= 1.1 then return 0.4 + 0.005 * t, 0.5 end
+      return 0.4055 + 0.005 * math.max(0, math.min(t, 2.08) - 1.12), 0.5
+    end)
+    runtime.core.StartCapture("moving")
+    AdvanceTo(runtime, 1.1)
+    moving = false
+    SendEvent(runtime, "PLAYER_STOPPED_MOVING")
+    AdvanceTo(runtime, 1.12)
+    moving = true
+    SendEvent(runtime, "PLAYER_STARTED_MOVING")
+    AdvanceTo(runtime, 2.08)
+    moving = false
+    SendEvent(runtime, "PLAYER_STOPPED_MOVING")
+    AdvanceTo(runtime, 3)
+
+    local session = Session(runtime)
+    local states = session.functions.IsPlayerMoving --[[@as FunctionStreamEntry[] ]]
+    local expected = { { 0, true }, { 1.1, false }, { 1.12, true }, { 2.08, false } }
+    local same = #states == #expected
+    for i = 1, same and #expected or 0 do
+      same = same and states[i].t == expected[i][1] and states[i].v == expected[i][2]
+    end
+    assert(same, "Each start and stop is recorded once, at its event, and the ticks between record nothing")
+    assert(#session.events == 0, "The movement events themselves stay out of the event stream")
+    -- On its own the stop lies within 0.0001 of the run's line and would be dropped
+    local stream = PositionStream(session)
+    assert(PositionAt(stream, 1.1).x == 0.4055, "A stop keeps the position in effect at the stop, got " .. DescribePositions(stream))
+    assert(PositionAt(stream, 2.08).x == 0.4103, "The last stop keeps its position, got " .. DescribePositions(stream))
+
+    runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    MockPlayerPath(runtime, function(t) return 0.4 + 0.005 * math.min(t, 1), 0.5 end)
+    runtime.core.StartCapture("no moving state")
+    AdvanceTo(runtime, 2)
+    assert(Session(runtime).functions.IsPlayerMoving == nil and #PositionStream(Session(runtime)) == 2,
+      "A client without IsPlayerMoving records no moving state, and positions as before")
+  end
+
   function PositionThinning.NeverHoldsBackTheNewestSample()
     local path = function(t) return 0.4 + 0.005 * math.min(t, 2), 0.5 end
 
@@ -5878,6 +5921,7 @@ local tests = {
   { name = "position keeps the sample in effect for every record", run = PositionThinning.KeepsTheSampleInEffectForEveryRecord },
   { name = "position ends its line without a position and on another map", run = PositionThinning.EndsItsLineWithoutPositionAndOnAnotherMap },
   { name = "position thins a restarted capture", run = PositionThinning.ThinsARestartedCapture },
+  { name = "position records when the player starts and stops moving", run = PositionThinning.RecordsWhenThePlayerStartsAndStopsMoving },
   { name = "position never holds back the newest sample", run = PositionThinning.NeverHoldsBackTheNewestSample },
   { name = "reset time records realm calendar time", run = TestResetTimeRecordsCalendarTime },
   { name = "player progress records experience, rested bonus and money", run = TestPlayerProgressRecordsExperienceAndMoney },
