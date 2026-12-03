@@ -1,6 +1,7 @@
 // Fact -> named record for the item entity kind. See emit/npc.ts for the general shape.
 
 import type { Fact } from "../aggregate";
+import { IGNORED_NPC_IDS, IGNORED_OBJECT_IDS, withoutIgnoredIds } from "./ignored";
 import { emitRecords } from "./records";
 
 export interface ItemFacts {
@@ -38,7 +39,7 @@ function withoutWorldDrops(facts: Map<number, Fact<number[]>>): Map<number, Fact
 export function emitItemRecords(facts: ItemFacts): Map<number, Record<string, unknown>> {
   return emitRecords({
     ...facts,
-    npcDrops: withoutWorldDrops(facts.npcDrops),
-    objectDrops: withoutWorldDrops(facts.objectDrops),
+    npcDrops: withoutIgnoredIds(withoutWorldDrops(facts.npcDrops), IGNORED_NPC_IDS),
+    objectDrops: withoutIgnoredIds(withoutWorldDrops(facts.objectDrops), IGNORED_OBJECT_IDS),
   });
 }

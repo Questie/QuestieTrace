@@ -97,4 +97,18 @@ describe("emitNpcRecords", () => {
     });
     expect(records.size).toBe(0);
   });
+
+  it("should export nothing of an ignored npc", () => {
+    const records = emitNpcRecords({
+      name: new Map([[6110000, fact(6110000, "Ignored")]]),
+      minLevel: new Map([[6110000, fact(6110000, 1)]]),
+      maxLevel: new Map([[6110000, fact(6110000, 1)]]),
+      spawns: new Map([[6110000, fact(6110000, { 12: [[43.79, 65.9]] })]]),
+      zoneID: new Map([[6110000, fact(6110000, 12)]]),
+      friendlyToFaction: new Map(),
+      rank: new Map(),
+      subName: new Map(),
+    });
+    expect(records.has(6110000)).toBe(false);
+  });
 });

@@ -32,6 +32,7 @@ import { mergeLevelRange as mergeNpcLevelRange, mergeSpawns as mergeNpcSpawns, m
 import { invertQuestRelations, type QuestRelations } from "./questRelations";
 import { mergeSpawns as mergeObjectSpawns, mergeZoneID as mergeObjectZoneID } from "./merge/object";
 import { mergeStartedBy, mergeFinishedBy, turnInPoiSpawns } from "./merge/quest";
+import { isIgnoredGiver, withoutIgnoredObjectives } from "./emit/ignored";
 import type { TurnInPoiValue } from "./observers/quest/turnInPoi";
 import type { SpawnObservationValue } from "./observers/npc/spawns";
 import { mergeQuestObjectives, mergeQuestTriggerEnds } from "./merge/quest";
@@ -46,6 +47,8 @@ import { writeQuestXpLua } from "./schema/quest-xp-writer";
 import {mergeRequiredLevel} from './merge/quest/requiredLevel';
 import { mergeCharacterRequirements, type CharacterCounts, type CharacterRequirements } from "./merge/quest/characterRequirements";
 import type { CharacterValue } from "./observers/quest/questCharacters";
+import type { StartedByStarter } from "./observers/quest/startedBy";
+import type { FinishedByFinisher } from "./observers/quest/finishedBy";
 import type { ObjectiveMatch } from "./observers/quest/objectives";
 import type { Faction } from "./observers/npc/friendlyToFaction";
 import { MAX_IDS, observeSession, SCALAR_OBSERVERS, type ObservedValue, type ObserverKey, type ScalarObserverKey, type StagedSession } from "./observe";
@@ -219,6 +222,16 @@ export function withItemSparseNames(names: Map<number, Fact<string>>, locale: st
 
 type StoredField = <T, R>(key: ObserverKey, merge: (observations: Observation<T>[]) => R, extraKey?: string) => Map<number, Fact<R>>;
 
+/** mergeStartedBy without the observations of ignored NPCs and objects (emit/ignored.ts). */
+function mergeStarters(observations: Observation<StartedByStarter>[]) {
+  return mergeStartedBy(observations.filter((observation) => !isIgnoredGiver(observation.value)));
+}
+
+/** mergeFinishedBy without the observations of ignored NPCs and objects (emit/ignored.ts). */
+function mergeFinishers(observations: Observation<FinishedByFinisher>[]) {
+  return mergeFinishedBy(observations.filter((observation) => !isIgnoredGiver(observation.value)));
+}
+
 /**
  * Merges a quest's starters or finishers once per player faction. The faction of a session comes
  * from its questFactions observation of the same quest, read along as `extraKey`.
@@ -257,8 +270,8 @@ function factionSplitQuestValues(
     (observations: Observation<T>[]): FactionValues<R> =>
       (observations[0]?.entityId ?? 0) > maxQuestId ? merge(observations) : { alliance: undefined, horde: undefined };
   const byField: [string, Map<number, Fact<FactionValues<unknown>>>][] = [
-    ["finishedBy", field("finishedBy", aboveMax(giversByFaction(mergeFinishedBy)), "questFactions")],
-    ["startedBy", field("startedBy", aboveMax(giversByFaction(mergeStartedBy)), "questFactions")],
+    ["finishedBy", field("finishedBy", aboveMax(giversByFaction(mergeFinishers)), "questFactions")],
+    ["startedBy", field("startedBy", aboveMax(giversByFaction(mergeStarters)), "questFactions")],
     ["reputationReward", field("reputationReward", aboveMax(mergeReputationRewardByFaction))],
   ];
   for (const [name, facts] of byField) {
@@ -363,7 +376,7 @@ function mergeObjectivesWithCompletions(observations: Observation<ObjectiveMatch
       matches.push(observation as Observation<ObjectiveMatch[]>);
     }
   }
-  return mergeQuestObjectives(matches, new Map([...completedBy].map(([text, contributors]) => [text, contributors.size])));
+  return withoutIgnoredObjectives(mergeQuestObjectives(matches, new Map([...completedBy].map(([text, contributors]) => [text, contributors.size]))));
 }
 
 /** Drops objectives facts left without any objective, e.g. when every match of a quest was rejected. */
@@ -415,7 +428,7 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
   const zoneOrSortFacts = aggregateScalarSummary(scalars.zoneOrSort);
   const field = <T, R>(key: ObserverKey, merge: (observations: Observation<T>[]) => R, extraKey?: string) =>
     aggregateStoredField<T, R>(store, key, merge, extraKey);
-  const finishedByFacts = onlyDefinedFacts(field("finishedBy", mergeFinishedBy));
+  const finishedByFacts = onlyDefinedFacts(field("finishedBy", mergeFinishers));
   // Quest turn-in POIs are spawns of the quest's single finisher: they join its spawn observations.
   // They are kept apart from the observed spawns, so finalize can run again on the same accumulator.
   store.clear("npcTurnInSpawns");
@@ -433,7 +446,7 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
   for (const [questId, fact] of questXpFacts) {
     if (fact.value !== undefined) questXpRows.set(questId, { level: questLevelFacts.get(questId)!.value, xp: fact.value });
   }
-  const startedByFacts = onlyDefinedFacts(field("startedBy", mergeStartedBy));
+  const startedByFacts = onlyDefinedFacts(field("startedBy", mergeStarters));
   const characterRequirements = mergeAllCharacterRequirements(scalars.questCharacters, scalars.characterLevels);
   const covered = withAllObjectivesCovered(
     withObjectives(field("objectives", mergeObjectivesWithCompletions, "triggerEnd")),

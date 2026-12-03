@@ -1,6 +1,7 @@
 // Fact -> named record for the object entity kind. See emit/npc.ts for the general shape.
 
 import type { Fact } from "../aggregate";
+import { IGNORED_OBJECT_IDS, withoutIgnoredEntities } from "./ignored";
 import { emitRecords } from "./records";
 
 export interface ObjectFacts {
@@ -101,9 +102,10 @@ function withoutSpawnAnywhere<T>(facts: Map<number, Fact<T>>): Map<number, Fact<
 }
 
 export function emitObjectRecords(facts: ObjectFacts): Map<number, Record<string, unknown>> {
+  const kept = Object.fromEntries(Object.entries(facts).map(([field, values]) => [field, withoutIgnoredEntities(values, IGNORED_OBJECT_IDS)])) as ObjectFacts;
   return emitRecords({
-    ...facts,
-    spawns: withoutSpawnAnywhere(facts.spawns),
-    zoneID: withoutSpawnAnywhere(facts.zoneID),
+    ...kept,
+    spawns: withoutSpawnAnywhere(kept.spawns),
+    zoneID: withoutSpawnAnywhere(kept.zoneID),
   });
 }

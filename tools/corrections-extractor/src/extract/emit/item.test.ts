@@ -39,4 +39,13 @@ describe("emitItemRecords", () => {
     const records = emitItemRecords({ name: new Map(), npcDrops: new Map(), objectDrops: new Map() });
     expect(records.size).toBe(0);
   });
+
+  it("should leave ignored npcs and objects out of the drops", () => {
+    const records = emitItemRecords({
+      name: new Map([[280413, fact(280413, "Flintfire's Shipment")]]),
+      npcDrops: new Map([[280413, fact(280413, [6110000])]]),
+      objectDrops: new Map([[280413, fact(280413, [672508, 7983211])]]),
+    });
+    expect(records.get(280413)).toEqual({ name: "Flintfire's Shipment", objectDrops: [672508] });
+  });
 });

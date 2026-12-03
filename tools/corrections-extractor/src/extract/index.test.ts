@@ -1119,6 +1119,13 @@ describe("faction-dependent quest values", () => {
     expect(bundle.questFixes).not.toContain(`[${WRIT}] = {`);
   });
 
+  it("should export nothing of an ignored NPC that ends the quest for one faction", () => {
+    const bundle = run([...sessions("A", 6110000, 2566), ...sessions("H", 256386, 2587)]);
+
+    for (const output of Object.values(bundle)) expect(JSON.stringify(output)).not.toContain("6110000");
+    expect(bundle.npcFixes).toContain("[256386] = {");
+  });
+
   it("should name the quests of the Dynamic Corrections in a comment", () => {
     const provenance = { session: "named", t: 1 };
     const named: StagedSession = {
