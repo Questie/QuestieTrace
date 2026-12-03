@@ -445,7 +445,9 @@ All tuple-returning functions MUST have `n` on every stored value.
 - where the direction or the speed changes, and around a stop or "no position";
 - the sample in effect at the `t` of anything else recorded in the session (an event, or an entry of any other stream).
 
-Every dropped sample lies within 0.0001 per axis of the line between the samples kept around it, at its time. Reading "the position at or before `t`" for the `t` of a recorded entry therefore gives the same answer as from an unthinned stream. To place the player at any other time, interpolate linearly in `t` between the samples around it (across a stop this spreads the first step of moving on over the stop, as no sample was taken while standing).
+Every dropped sample lies within 0.0001 per axis of the line between the samples kept around it, at its time, and on the same map as both. Reading "the position at or before `t`" for the `t` of a recorded entry therefore gives the same answer as from an unthinned stream.
+
+To place the player at any other time, interpolate linearly in `t` between the two samples around it, when both have a position on the same map (`C_Map.GetBestMapForUnit` at their times). A gap between two samples is either a straight run or, as before schema 23, time standing still: the player stood at the earlier sample until about one tick (0.2 s) before the later one. The stream does not say which. Interpolating across a stop spreads the first step of moving on over the whole stop, and across a stand followed by a teleport on the same map (a hearthstone, a summon) it slides the player over the map.
 
 ### Parameterized by questId
 

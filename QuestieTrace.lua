@@ -522,7 +522,8 @@ function Core.StartCapture(sessionName)
       tracker.Init(capture)
     end
   end
-  -- The trackers recorded their first samples at t = 0, not all through code that sets this.
+  -- Times restart with each capture, and the trackers recorded their first samples at t = 0, not all through code
+  -- that sets this. A time left from the previous capture would keep position samples that nothing reads.
   Core.lastRecordAt = 0
 
   -- The initial sample may already hold an NPC that the next non-NPC hover has to clear.
