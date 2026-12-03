@@ -99,6 +99,7 @@ local function SampleModern(_, tooltipData)
   if prevName and prevName.v == name and prevGUID and prevGUID.v == guid then return end
   modernNameStream[#modernNameStream + 1] = { t = t, tp = tp, v = name }
   modernGUIDStream[#modernGUIDStream + 1] = { t = t, tp = tp, v = guid }
+  Core.lastRecordAt = t
 end
 
 ---Register TooltipDataProcessor for Modern/Forever game object detection.

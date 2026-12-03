@@ -28,6 +28,7 @@ local function Sample(stream, t, tp, fn, ...)
   local previous = stream[#stream]
   if not previous or previous.v ~= value then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
   end
 end
 

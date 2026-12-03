@@ -122,6 +122,7 @@ local function SampleCompletedSource(streamKey, currentSet, currentCount, ids, t
     ---@type DeltaStream
     local stream = functionsDelta[streamKey]
     stream.delta[#stream.delta + 1] = delta
+    Core.lastRecordAt = t
   end
 
   return newSet, #ids, recordedChange

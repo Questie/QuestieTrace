@@ -171,6 +171,7 @@ local function AppendPackedIfChanged(funcName, key, prev, t, tp, value)
     functions[funcName][key] = stream
   end
   stream[#stream + 1] = { t = t, tp = tp, v = value }
+  Core.lastRecordAt = t
   prev[key] = value
 end
 
@@ -183,6 +184,7 @@ local function AppendScalarIfChanged(stream, t, tp, value)
   local prev = stream[#stream]
   if not prev or prev.v ~= value then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
   end
 end
 
@@ -195,6 +197,7 @@ local function AppendTupleIfChanged(stream, t, tp, value)
   local prev = stream[#stream]
   if not prev or not DeepCompare(prev.v, value) then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
   end
 end
 

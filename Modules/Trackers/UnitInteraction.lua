@@ -103,6 +103,7 @@ local function RecordItemID(t, tp, itemGUID)
   local ok, itemID = SafeScalarCall(C_Item.GetItemIDByGUID, itemGUID)
   if ok and itemID then
     itemIDStreams[itemGUID] = { { t = t, tp = tp, v = itemID } }
+    Core.lastRecordAt = t
   end
 end
 
@@ -128,6 +129,7 @@ local function SampleSecrecy(t, tp, token, guid)
   local previous = stream[#stream]
   if not previous or previous.v ~= isSecret then
     stream[#stream + 1] = { t = t, tp = tp, v = isSecret }
+    Core.lastRecordAt = t
   end
   return isSecret
 end
@@ -169,6 +171,7 @@ local function SampleAll(t, tp)
         local prevGuid = guidStream[#guidStream]
         if not prevGuid or prevGuid.v ~= guid then
           guidStream[#guidStream + 1] = { t = t, tp = tp, v = guid }
+          Core.lastRecordAt = t
         end
 
         if kind == "item" and guid then
@@ -191,6 +194,7 @@ local function SampleAll(t, tp)
           local prevName = nameStream[#nameStream]
           if not prevName or not DeepCompare(prevName.v, nameVal) then
             nameStream[#nameStream + 1] = { t = t, tp = tp, v = nameVal }
+            Core.lastRecordAt = t
           end
         end
       end
@@ -240,6 +244,7 @@ local function SampleNameplate(t, tp, token)
   local previous = stream[#stream]
   if not previous or previous.v ~= recordedGUID then
     stream[#stream + 1] = { t = t, tp = tp, v = recordedGUID }
+    Core.lastRecordAt = t
   end
 end
 
@@ -348,6 +353,7 @@ Core.RegisterTracker({
         local prev = gossipAvailableStream[#gossipAvailableStream]
         if not prev or not DeepCompare(prev.v, available) then
           gossipAvailableStream[#gossipAvailableStream + 1] = { t = t, tp = tp, v = available }
+          Core.lastRecordAt = t
         end
       end
 
@@ -357,6 +363,7 @@ Core.RegisterTracker({
         local prev = gossipActiveStream[#gossipActiveStream]
         if not prev or not DeepCompare(prev.v, active) then
           gossipActiveStream[#gossipActiveStream + 1] = { t = t, tp = tp, v = active }
+          Core.lastRecordAt = t
         end
       end
     end

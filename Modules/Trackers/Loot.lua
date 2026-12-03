@@ -99,6 +99,7 @@ local function AppendScalarIfChanged(stream, t, tp, value)
   local prev = stream[#stream]
   if not prev or prev.v ~= value then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
   end
 end
 
@@ -111,6 +112,7 @@ local function AppendPackedIfChanged(stream, t, tp, value)
   local prev = stream[#stream]
   if not prev or not DeepCompare(prev.v, value) then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
   end
 end
 
@@ -190,6 +192,7 @@ local function RecordObjectName(t, tp, objectGUID)
   if issecretvalue and issecretvalue(name) then return end
   if type(name) ~= "string" or name == "" or name == UNKNOWNOBJECT then return end
   objectNameStreams[objectGUID] = { { t = t, tp = tp, v = { n = 1, Core.SanitizeText(name) } } }
+  Core.lastRecordAt = t
 end
 
 ---Record the names of the game objects among a slot's loot sources.
@@ -223,6 +226,7 @@ local function ProbeLootSlot(t, tp, slot)
     -- correlated by exact timestamp, so an unchanged source must still be
     -- present when the link changes (and vice versa).
     streams.source[#streams.source + 1] = { t = t, tp = tp, v = source }
+    Core.lastRecordAt = t
     RecordObjectNames(t, tp, source)
   end
 
@@ -230,6 +234,7 @@ local function ProbeLootSlot(t, tp, slot)
   if linkOk then
     -- Likewise preserve every successful link sample for exact-time matching.
     streams.link[#streams.link + 1] = { t = t, tp = tp, v = link }
+    Core.lastRecordAt = t
   end
 
   local typeOk, slotType = SafeScalarCall(GetLootSlotType, slot)
