@@ -280,10 +280,10 @@ describe("extractAll (quest/item/object entities)", () => {
       expect(questFixes).toContain("[questKeys.requiredRaces] = raceIDs.NONE,");
     });
 
-    it("should export the Horde races that play Paladins for a quest a single Undead Paladin saw", () => {
+    it("should export the Horde and Paladins for a quest a single Undead Paladin saw", () => {
       const questFixes = run(sawQuest(1, [UNDEAD], [PALADIN]));
 
-      expect(questFixes).toContain("[questKeys.requiredRaces] = raceIDs.ORC + raceIDs.UNDEAD,");
+      expect(questFixes).toContain("[questKeys.requiredRaces] = raceIDs.ALL_HORDE,");
       expect(questFixes).toContain("[questKeys.requiredClasses] = classIDs.PALADIN,");
     });
 
