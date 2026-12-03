@@ -62,6 +62,10 @@ impl Signal for Absence {
         "complete offer lists without a quest -> blockers/exclusivity"
     }
 
+    fn lists_covered_pairs(&self) -> bool {
+        true
+    }
+
     fn run(&self, input: &SignalInput) -> Result<Findings> {
         let params = AbsenceParams::default();
         let result = analyze(input.episodes, input.catalog, params, input.scratch)?;
@@ -70,6 +74,7 @@ impl Signal for Absence {
             index,
             candidates,
             covered_quest_ids,
+            covered_pairs,
             ..
         } = result;
         Ok(Findings {
@@ -77,6 +82,7 @@ impl Signal for Absence {
             params: to_json(&params),
             covered_quest_ids,
             copies: None,
+            covered_pairs: Some(covered_pairs),
             candidates,
             reports: vec![("absence-summary", to_json(&summary))],
         })
@@ -89,6 +95,9 @@ struct AbsenceResult {
     candidates: Vec<RelationCandidate>,
     /// Quests with at least one blocked moment that passed gating, ascending.
     covered_quest_ids: Vec<QuestId>,
+    /// The pairs of covered quests it can claim an exclusive pair or a breadcrumb between
+    /// ([`classify::strongly_tied_pairs`]). Elsewhere its silence says nothing.
+    covered_pairs: Vec<(QuestId, QuestId)>,
 }
 
 /// The absence signal end to end, over the episodes of Forever builds. The blocked moments, which
@@ -122,11 +131,13 @@ fn analyze(episodes: &dyn Episodes, catalog: &QuestCatalog, params: AbsenceParam
     std::fs::remove_dir(&dir).with_context(|| format!("removing {}", dir.display()))?;
     let mut covered_quest_ids: Vec<QuestId> = blocked.quests.keys().copied().collect();
     covered_quest_ids.sort_unstable();
+    let covered_pairs = classify::strongly_tied_pairs(&locality, &index, &covered_quest_ids);
     Ok(AbsenceResult {
         index,
         blocked,
         candidates,
         covered_quest_ids,
+        covered_pairs,
     })
 }
 
@@ -303,6 +314,34 @@ mod tests {
 
     fn skipped(result: &AbsenceResult, reason: SkipReason) -> usize {
         result.blocked.skipped.get(&reason).copied().unwrap_or(0)
+    }
+
+    /// One giver offers X and Y (two copies of one name) and W side by side, another giver Z far
+    /// away; each later drops out of its giver's list (which still offers a quest of its own, or it
+    /// would read as a gossip sub-menu). absence covers all four, but can only claim an exclusive
+    /// pair or a breadcrumb between strongly tied quests: X and Y, not W, which only shares their
+    /// list, and not Z.
+    #[test]
+    fn covers_only_the_pairs_of_covered_quests_it_ties_strongly() {
+        const W: QuestId = 1004;
+        const Z: QuestId = 3001;
+        let visit = |giver: GiverRef, quests: &[QuestId], stays: QuestId| QuestEpisode {
+            offers: vec![gossip(10.0, giver, quests, &[]), gossip(20.0, giver, &[stays], &[])],
+            ..make_episode()
+        };
+        let episodes = [visit(GIVER, &[X, Y, W, 1003], 1003), visit(npc(200), &[Z, 3002], 3002)];
+        let catalog = catalog([
+            named(X, "Path of Ash"),
+            named(Y, "Path of Ash"),
+            named(W, "Path of Embers"),
+            named(1003, "Stays Here"),
+            named(Z, "Far Away"),
+            named(3002, "Stays There"),
+        ]);
+        let result = run(&episodes, &catalog);
+
+        assert_eq!(result.covered_quest_ids, [X, Y, W, Z]);
+        assert_eq!(result.covered_pairs, [(X, Y)]);
     }
 
     #[test]
@@ -714,6 +753,7 @@ mod tests {
         let per_character = findings(&PerCharacter(&episodes));
         assert_eq!(per_character.candidates, one_bucket.candidates);
         assert_eq!(per_character.covered_quest_ids, one_bucket.covered_quest_ids);
+        assert_eq!(per_character.covered_pairs, one_bucket.covered_pairs);
         assert_eq!(per_character.input_count, one_bucket.input_count);
         assert_eq!(per_character.reports, one_bucket.reports);
 
@@ -721,6 +761,7 @@ mod tests {
         let in_segments = findings_in_segments(&InMemory(&episodes), 64);
         assert_eq!(in_segments.candidates, one_bucket.candidates);
         assert_eq!(in_segments.covered_quest_ids, one_bucket.covered_quest_ids);
+        assert_eq!(in_segments.covered_pairs, one_bucket.covered_pairs);
         assert_eq!(in_segments.reports, one_bucket.reports);
     }
 

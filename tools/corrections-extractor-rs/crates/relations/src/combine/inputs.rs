@@ -3,7 +3,7 @@
 
 use super::copies::{Copies, Families};
 use super::edges::{truth_lookup, QuestDomains, Truth};
-use super::features::Coverage;
+use super::features::{Coverage, SignalCoverage};
 use crate::model::{CandidateFile, GroundTruth, QuestCatalog, QuestId};
 use crate::signals::registry;
 use crate::text::js_trim;
@@ -41,14 +41,26 @@ pub fn prepare_inputs<'a>(all_files: &'a [CandidateFile], catalog: &'a QuestCata
     if let Some(file) = all_files.iter().find(|file| signals.iter().all(|signal| signal.name() != file.signal)) {
         bail!("the candidate file of {:?} is not from a signal; remove it from candidates/", file.signal);
     }
-    // Without its copies, a file from an older run would be combined as if there were none.
-    let lists_copies = |name: &str| signals.iter().any(|signal| signal.name() == name && signal.lists_copies());
-    if let Some(file) = all_files.iter().find(|file| file.copies.is_none() && lists_copies(&file.signal)) {
-        bail!(
-            "the candidate file of {:?} lists no copies, so it is from an older run; run signal:{} again",
-            file.signal,
-            file.signal
-        );
+    // Without the lists its signal writes, a file from an older run would be combined as if they
+    // were empty.
+    for file in all_files {
+        let Some(signal) = signals.iter().find(|signal| signal.name() == file.signal) else {
+            continue;
+        };
+        let missing = if signal.lists_copies() && file.copies.is_none() {
+            Some("copies")
+        } else if signal.lists_covered_pairs() && file.covered_pairs.is_none() {
+            Some("covered pairs")
+        } else {
+            None
+        };
+        if let Some(what) = missing {
+            bail!(
+                "the candidate file of {:?} lists no {what}, so it is from an older run; run signal:{} again",
+                file.signal,
+                file.signal
+            );
+        }
     }
     // Signal-name order decides edge order, and with it every tie in the model and resolution.
     // This is the one place that orders the files; callers may pass them in any order, as names
@@ -60,10 +72,7 @@ pub fn prepare_inputs<'a>(all_files: &'a [CandidateFile], catalog: &'a QuestCata
     }
     let copies = Copies::new(files.iter().flat_map(|file| file.copies.iter().flatten().copied()));
     Ok(Inputs {
-        coverage: files
-            .iter()
-            .map(|file| (file.signal.as_str(), file.covered_quest_ids.iter().copied().collect()))
-            .collect(),
+        coverage: files.iter().map(|file| (file.signal.as_str(), SignalCoverage::of(file))).collect(),
         families: Families::new(catalog, &copies),
         copies,
         files,
@@ -94,6 +103,10 @@ mod tests {
             covered_quest_ids: vec![],
             // As each signal writes it: a list, possibly empty, where the signal lists copies.
             copies: registry().iter().any(|known| known.name() == signal && known.lists_copies()).then(Vec::new),
+            covered_pairs: registry()
+                .iter()
+                .any(|known| known.name() == signal && known.lists_covered_pairs())
+                .then(Vec::new),
             candidates: vec![],
         }
     }
@@ -123,20 +136,24 @@ mod tests {
         );
     }
 
-    /// cooccurrence's file from a run before December 3, 2026 has no copies: combined, 98362 would
-    /// need both blessings again.
+    /// Files from runs before December 3, 2026: cooccurrence's has no copies (combined, 98362 would
+    /// need both blessings again), absence's no covered pairs (its silence would count everywhere).
     #[test]
-    fn refuses_a_file_without_the_copies_its_signal_lists() {
-        let stale = [parse(
-            r#"{"signal": "cooccurrence", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "candidates": []}"#,
-        )];
-        let error = prepare_inputs(&stale, &QuestCatalog::default(), &GroundTruth::default())
-            .err()
-            .expect("a file without its copies");
-        assert!(error.to_string().contains("signal:cooccurrence"), "{error}");
-        let none_found = [parse(
-            r#"{"signal": "cooccurrence", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "copies": [], "candidates": []}"#,
-        )];
+    fn refuses_a_file_without_the_lists_its_signal_writes() {
+        let refused = |json: &str| {
+            let error = prepare_inputs(&[parse(json)], &QuestCatalog::default(), &GroundTruth::default())
+                .err()
+                .expect("a file from an older run");
+            error.to_string()
+        };
+        let older =
+            |signal: &str| format!(r#"{{"signal": "{signal}", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "candidates": []}}"#);
+        assert!(refused(&older("cooccurrence")).contains("no copies"));
+        assert!(refused(&older("absence")).contains("no covered pairs"));
+        let none_found = [
+            parse(r#"{"signal": "cooccurrence", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "copies": [], "candidates": []}"#),
+            parse(r#"{"signal": "absence", "generatedAt": "", "inputCount": 1, "params": null, "coveredQuestIds": [], "coveredPairs": [], "candidates": []}"#),
+        ];
         assert!(prepare_inputs(&none_found, &QuestCatalog::default(), &GroundTruth::default()).is_ok());
     }
 

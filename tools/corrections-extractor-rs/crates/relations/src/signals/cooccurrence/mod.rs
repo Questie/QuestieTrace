@@ -107,6 +107,7 @@ impl Signal for Cooccurrence {
             params: to_json(&params),
             covered_quest_ids: covered,
             copies: Some(copies),
+            covered_pairs: None,
             candidates,
             reports: vec![("cooccurrence-summary", report)],
         })

@@ -167,6 +167,23 @@ recordings anyway. Apply the same rule wherever masks decide who "could take" a 
 - Two quests completed only by disjoint sets of races, one of them with no race mask: no `exclusiveTo`. This fails today.
 - A true choose-one pair completed by the same races, never both: still `exclusiveTo`. This guards today's behaviour.
 
+**What the recordings showed instead (December 3): not a mask problem, nothing changed here.**
+
+- 94493 is not a Skyelf quest. It was accepted and turned in by characters of every race (1-8, 95, 96: 369 characters
+  completed it), so `raceIDs.NONE` is right. The undead and tauren completers of 94493 and of 1171 share race/class
+  cells.
+- The exclusion test already counts a cell only when its characters completed **each** quest of the pair
+  (`PairCounter::pair` skips a cell where either count is 0), with masks widened by completions. The fix above is what
+  the code does; the first test above passes today (`races_that_each_did_their_own_quest_are_expected_to_have_nothing_in_common`).
+- The pair is a chance "never together": 41 Horde completers of 94493 who reached 1171's level, 7.2 expected to have
+  done 1171, none had. The signal tested 2,379,157 pairs and emitted 25; at that many tests, a few such pairs are
+  expected by chance, which is why it scores every one of them 0.1. Combine accepted only this one of the 25, and only
+  because absence's silence added +1.6 (problem 4). With problem 4 fixed it is at 0.878, below the threshold of 0.9
+  (with the silence weight refitted, cooccurrence's own claim now adds a little more than it did).
+- In the recordings, no character who had completed 94493 was ever offered 1171 (two sessions offered 1171 at all,
+  both to characters without 94493): the pair never met where absence could have seen it.
+- So there is no code change for problem 3. "Related" below still holds for the masks in general.
+
 ## Problem 4: a signal's silence counted where it could not have seen the relation
 
 **The case.** Cooccurrence itself scored the 94493–1171 exclusion **0.1**. It reached 0.937 because combine added
@@ -178,16 +195,39 @@ for it and **every quest of the edge** is in the signal's coverage. Coverage is 
 meet in one observation: a giver's list that lacks one while the other is in the log or completed. These two never meet,
 so absence could not have said anything, and its silence is no evidence.
 
-**The fix.** Coverage per signal and edge, not per quest: a signal is silent on an edge only when it could have observed
-that edge. For absence, the pair must have met in at least one gated observation (X offered by a giver at a moment the
-character held or had completed Y, or the reverse). Each signal states its own coverage of a pair. The weight learned
-for "silent" is then refitted, since today it was learned partly on pairs the signal could not see.
+**The fix** (done). Coverage per signal and pair, not per quest: a signal is silent on an exclusive pair or a breadcrumb
+only when it could have claimed that pair. A signal that can say which pairs it could claim lists them
+(`coveredPairs` in its candidates file, `Signal::lists_covered_pairs`); without the list, any two covered quests count,
+as before. absence lists the pairs of covered quests it ties strongly (`classify::strongly_tied_pairs`: the same name
+or an observed hand-off, either way round and through completion bundles, exactly as its scoring ties them). Its
+scores make those the only pairs it can claim between: an exclusiveTo between weakly tied quests (a shared giver or
+list) scores at most 0.03, below its minimum of 0.05, one between unrelated quests at most 0.1, and a breadcrumb takes
+an observed lead-in; on the archive of December 1 every two-sided candidate it emitted (210 exclusiveTo, 231
+breadcrumbs) was strongly tied. That is narrower than "met in one gated observation", which would have meant shipping
+tens of millions of pairs. A first version listed every related pair, weak ties included; a reviewer pointed out that
+absence can never claim an exclusiveTo there, so its silence on them was as empty as on 94493 and 1171. The weights
+are fitted on every run, so "absence silent" is refitted on the pairs it could see. One-sided edges (prerequisites,
+chains) keep per-quest coverage.
 
-**Tests.**
+**Result on the archive of December 1** (absence and combine re-run): 94493's exclusiveTo 1171 is gone (0.937 → 0.878),
+conflicts with the authored data 4 → 3. absence's candidates are unchanged; it lists 7,869 covered pairs. The refitted
+weights: "absence silent" 1.58 → 1.48 for exclusive pairs, 0.36 → 1.14 for breadcrumbs (it now only counts where absence
+could claim a breadcrumb). Every other change is on a Classic quest with inherited data, an edge between 0.80 and 0.90
+crossing the threshold of 0.9 one way or the other with the refit: 25 relations no longer written, 33 newly written
+(exclusive groups such as Desperate Prayer's and More Components of Importance's, and 11 breadcrumbs with their implied
+chains). Held-out metrics: inherited exclusiveTo precision 0.683 → 0.692 and recall 0.781 → 0.799, authored exclusiveTo
+FP 23 → 22; inherited breadcrumbForQuestId TP 87 → 88, but breadcrumbs FP 7 → 8 and nextQuestInChain TP 1196 → 1194
+(chains implied by two breadcrumbs that fell just below the threshold): two rows slightly worse.
 
-- An `exclusiveTo` claim from cooccurrence on two quests that never share a giver: absence is not marked silent. This
-  fails today.
-- The same pair offered by one giver: absence's silence still counts.
+**Tests.** The first failed before the fix:
+
+- An `exclusiveTo` claim from cooccurrence on two quests absence never relates: absence is not marked silent; on a pair
+  it relates, its silence still counts; a signal without a list covers any two of its quests; prerequisites stay per
+  quest (`counts_silence_on_a_pair_only_where_the_signal_could_have_claimed_that_pair`).
+- absence lists two same-name quests as a covered pair, not a quest only listed next to them, nor one from another
+  giver (`covers_only_the_pairs_of_covered_quests_it_ties_strongly`); a breadcrumb keyed from the higher id matches its
+  pair; the pairs are the same read one character or one segment at a time.
+- combine refuses an absence file without its covered pairs, as for cooccurrence's copies.
 
 ## How to check the fixes
 

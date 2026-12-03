@@ -83,6 +83,7 @@ pub fn relations_as_candidates(name: &str, relations: &BTreeMap<QuestId, Relatio
         params: serde_json::json!({}),
         covered_quest_ids,
         copies: None,
+        covered_pairs: None,
         candidates,
     }
 }
