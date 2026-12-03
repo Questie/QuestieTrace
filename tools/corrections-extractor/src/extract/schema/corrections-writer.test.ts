@@ -289,6 +289,8 @@ describe("required races and classes", () => {
     [0, "raceIDs.NONE"],
     [1 + 4 + 8 + 64 + 4294967296, "raceIDs.ALL_ALLIANCE"],
     [2 + 16 + 32 + 128 + 8589934592, "raceIDs.ALL_HORDE"],
+    [32, "raceIDs.TAUREN"],
+    [4 + 4294967296, "raceIDs.DWARF + raceIDs.SKYBORNE_ALLIANCE"],
     [4294967296 + 8589934592, "raceIDs.SKYBORNE_ALLIANCE + raceIDs.SKYBORNE_HORDE"],
     [16 + 1024, "raceIDs.UNDEAD + 1024"],
   ])("should render race mask %d as %s", (mask, expected) => {
