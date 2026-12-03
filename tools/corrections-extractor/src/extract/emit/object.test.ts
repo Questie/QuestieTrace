@@ -42,4 +42,13 @@ describe("emitObjectRecords", () => {
     const records = emitObjectRecords({ name: new Map(), spawns: new Map(), zoneID: new Map() });
     expect(records.size).toBe(0);
   });
+
+  it("should export nothing of an ignored object", () => {
+    const records = emitObjectRecords({
+      name: new Map([[7983211, fact(7983211, "Ignored")]]),
+      spawns: new Map([[7983211, fact(7983211, { 1: [[41.6, 48.33]] })]]),
+      zoneID: new Map([[7983211, fact(7983211, 1)]]),
+    });
+    expect(records.has(7983211)).toBe(false);
+  });
 });

@@ -7,6 +7,7 @@
 // their aggregated Facts too - no other code needs to change.
 
 import type { Fact } from "../aggregate";
+import { IGNORED_NPC_IDS, withoutIgnoredEntities } from "./ignored";
 import { emitRecords } from "./records";
 
 export interface NpcFacts {
@@ -36,9 +37,10 @@ function withoutSpawnAnywhere<T>(facts: Map<number, Fact<T>>): Map<number, Fact<
 }
 
 export function emitNpcRecords(facts: NpcFacts): Map<number, Record<string, unknown>> {
+  const kept = Object.fromEntries(Object.entries(facts).map(([field, values]) => [field, withoutIgnoredEntities(values, IGNORED_NPC_IDS)])) as NpcFacts;
   return emitRecords({
-    ...facts,
-    spawns: withoutSpawnAnywhere(facts.spawns),
-    zoneID: withoutSpawnAnywhere(facts.zoneID),
+    ...kept,
+    spawns: withoutSpawnAnywhere(kept.spawns),
+    zoneID: withoutSpawnAnywhere(kept.zoneID),
   });
 }
