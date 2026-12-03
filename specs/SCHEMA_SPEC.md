@@ -444,14 +444,18 @@ All tuple-returning functions MUST have `n` on every stored value.
 **Thinned position (schema 23+).** The Position tracker samples every 0.2 s and on movement, but keeps a sample only where it is needed:
 
 - where the direction or the speed changes, and around a stop or "no position";
-- the sample in effect at the `t` of anything else recorded in the session (an event, or an entry of any other stream), which includes every start and stop in `IsPlayerMoving`.
+- the sample in effect at the `t` of anything else recorded in the session (an event, or an entry of any other stream), which includes every start and stop in `IsPlayerMoving`;
+- every sample taken while `IsPlayerMoving` is false. Momentum after a stop (a jump, a fall, a knockback) moves the player for up to about half a second after the game says they stopped.
 
 Every dropped sample lies within 0.0001 per axis of the line between the samples kept around it, at its time, and on the same map as both. Reading "the position at or before `t`" for the `t` of a recorded entry therefore gives the same answer as from an unthinned stream.
 
 To place the player at any other time `t`, take the samples A (at or before `t`) and B (after it). Unless both have a position on the same map (`C_Map.GetBestMapForUnit` at their times), the player is at A. Otherwise `IsPlayerMoving` at or before `t` tells what the gap is:
 
-- `false`: the player stands at A (a stop, also one before a teleport such as a hearthstone).
-- `true`: a straight run at constant speed. Interpolate linearly in `t` from A to B, starting at A's time or, if the player started moving after A, at that `true` entry's time.
+- `false`: the player stands at A (a stop, also one before a teleport such as a hearthstone). Every sample taken while not moving is kept, so any movement then, such as momentum after a stop, has its own samples, as in an unthinned stream.
+- `true`, and still `true` until B: a straight run at constant speed. Interpolate linearly in `t` from A to B, starting at A's time or, if the player started moving after A, at that `true` entry's time.
+- `true`, but `false` again before B: the player stands at A. A stop records the position, so with no sample between A and the stop the player was still at A when they stopped: moving against a wall, or a teleport on the same map after the stop.
+
+While the player presses a movement key without changing position (against a wall, or rooted), the interpolation spreads the first step of moving on over the whole gap: off by at most one tick's travel.
 
 A session without `IsPlayerMoving` (below schema 23, or a client without the function) cannot tell a straight run from standing still; there, interpolating spreads the first step of moving on over a stop, and slides the player over the map before a teleport on the same map.
 

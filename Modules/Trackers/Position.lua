@@ -102,7 +102,9 @@ end
 -- - corners, where the direction or the speed changes, so the heading and the speed between two kept samples are,
 --   within LINE_TOLERANCE, those of every sample dropped between them;
 -- - the sample in effect whenever anything else is recorded, because consumers read the position at or before the
---   `t` of other entries (Core.lastRecordAt).
+--   `t` of other entries (Core.lastRecordAt);
+-- - every sample taken while IsPlayerMoving is false. Momentum after a stop (a jump, a fall, a knockback) still moves
+--   the player, and consumers read a gap while not moving as standing still, so none of it may be dropped.
 -- Each dropped sample lies within LINE_TOLERANCE, per axis, of the line between its kept neighbours at its time.
 --
 -- The newest sample is always the last entry, so stopping, saving or exporting a capture never loses it. While that
@@ -141,7 +143,9 @@ end
 ---@param mapID number The map the coordinates are on
 ---@param x number
 ---@param y number
-local function RecordPosition(t, tp, mapID, x, y)
+---@param moving boolean IsPlayerMoving when the sample was taken; true on a client without it, where thinning cannot
+--- depend on it.
+local function RecordPosition(t, tp, mapID, x, y, moving)
   local last = streamPosition[#streamPosition]
   if lastIsProvisional then
     -- Anything recorded at or after the provisional entry's time reads it as the position then.
@@ -162,10 +166,12 @@ local function RecordPosition(t, tp, mapID, x, y)
 
   streamPosition[#streamPosition + 1] = { t = t, tp = tp, v = { x = x, y = y } }
 
-  -- The new entry is provisional on the line from the entry before it, unless that has no position, is on another map
-  -- or is from the same frame, which leaves no time to take a speed over.
+  -- The new entry is provisional on the line from the entry before it, unless the player is not moving, or that entry
+  -- has no position, is on another map or is from the same frame, which leaves no time to take a speed over. A sample
+  -- taken while not moving is therefore never replaced; the first one may replace the run's last sample, as any
+  -- sample on its line does, and the stop recorded in the same frame then keeps it.
   local start = last and last.v
-  if start and t > last.t and mapID == lastMapID then
+  if moving and start and t > last.t and mapID == lastMapID then
     lastIsProvisional = true
     lineStartT, lineStartX, lineStartY = last.t, start.x, start.y
     minSpeedX, maxSpeedX, minSpeedY, maxSpeedY = -math.huge, math.huge, -math.huge, math.huge
@@ -222,6 +228,11 @@ local function SampleAll(capture, refreshExploredMap)
     SampleExploredMap(t, tp, mapID)
   end
 
+  -- Moving state, read once: it decides whether the position may be thinned, and is recorded below.
+  ---@type boolean?
+  local moving = nil
+  if streamMoving then moving = IsPlayerMoving() end
+
   -- Position (parameterized by "player")
   ---@type number?, number?
   local x, y = nil, nil
@@ -240,7 +251,7 @@ local function SampleAll(capture, refreshExploredMap)
   local prevValue = prevPos and prevPos.v
   if mapID and x and y then
     if not prevValue or prevValue.x ~= x or prevValue.y ~= y then
-      RecordPosition(t, tp, mapID, x, y)
+      RecordPosition(t, tp, mapID, x, y, moving ~= false)
     end
   elseif not prevPos or prevValue then
     -- No position: this also keeps the last one, as its line ends here.
@@ -274,8 +285,6 @@ local function SampleAll(capture, refreshExploredMap)
 
   -- Moving: also a record, so a stop keeps the position in effect when it happened
   if streamMoving then
-    ---@type boolean
-    local moving = IsPlayerMoving()
     if not streamMoving[#streamMoving] or streamMoving[#streamMoving].v ~= moving then
       streamMoving[#streamMoving + 1] = { t = t, tp = tp, v = moving }
       Core.lastRecordAt = t
