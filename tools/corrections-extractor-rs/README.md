@@ -4,6 +4,9 @@ A Rust port of [corrections-extractor](../corrections-extractor/README.md): it r
 
 Every tool for packs, the backfill and the compactor among them, is listed with its command in [PACKS.md](PACKS.md).
 
+[FUTURE.md](FUTURE.md) lists the improvements still open (incremental runs, cooccurrence's memory, ...), with the
+numbers behind them and when each becomes worth doing.
+
 ## Requirements
 
 - Rust 1.86 or newer (`cargo`)
