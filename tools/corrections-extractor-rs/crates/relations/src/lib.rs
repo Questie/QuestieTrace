@@ -17,6 +17,7 @@ pub mod combine;
 pub mod config;
 mod eligibility;
 pub mod episode_store;
+pub mod index;
 pub mod ingest;
 pub mod io;
 pub mod model;

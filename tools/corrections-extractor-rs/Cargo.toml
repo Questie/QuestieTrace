@@ -28,6 +28,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 zstd = "0.14"
+# The episode index (relations); bundled, so builds need no system SQLite.
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.release]
 lto = "fat"

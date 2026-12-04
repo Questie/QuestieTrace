@@ -25,8 +25,24 @@ pub struct Config {
     /// RELATIONS_SPILL_SEGMENT_BYTES: how much of what a signal spilled it reads back at a time
     /// (see [`Config::scratch`]); small values make tests cross many segments.
     pub spill_segment_bytes: Option<String>,
+    /// RELATIONS_INDEX_SORT_BYTES and RELATIONS_INDEX_CACHE_BYTES: the episode index's sort buffer
+    /// and SQLite page cache (see [`Config::index_options`]).
+    pub index_sort_bytes: Option<String>,
+    pub index_cache_bytes: Option<String>,
     /// When this run started (ISO 8601), written as `generatedAt` everywhere.
     pub generated_at: String,
+}
+
+/// A byte count from the environment, or `default` when it is unset; below `minimum` is an error.
+fn bytes_at_least(value: &Option<String>, name: &str, default: usize, minimum: usize) -> Result<usize> {
+    match value {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|&bytes| bytes >= minimum)
+            .with_context(|| format!("{name}={value:?} is not a number of bytes of at least {minimum}")),
+    }
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -45,8 +61,20 @@ impl Config {
             require_forever_version: std::env::var("RELATIONS_REQUIRE_FOREVER_VERSION").is_ok_and(|v| v == "1"),
             bucket_bytes: std::env::var("RELATIONS_BUCKET_BYTES").ok().filter(|value| !value.is_empty()),
             spill_segment_bytes: std::env::var("RELATIONS_SPILL_SEGMENT_BYTES").ok().filter(|value| !value.is_empty()),
+            index_sort_bytes: std::env::var("RELATIONS_INDEX_SORT_BYTES").ok().filter(|value| !value.is_empty()),
+            index_cache_bytes: std::env::var("RELATIONS_INDEX_CACHE_BYTES").ok().filter(|value| !value.is_empty()),
             generated_at,
         }
+    }
+
+    /// How much memory the episode index may use while ingest builds it: sort buffers of 128 MiB
+    /// (two at most) and about 512 MiB for SQLite unless the environment says otherwise. A sort
+    /// buffer below 1 MiB is refused: each buffer becomes a file the final merge holds open.
+    pub fn index_options(&self) -> Result<crate::index::IndexOptions> {
+        Ok(crate::index::IndexOptions {
+            sort_buffer_bytes: bytes_at_least(&self.index_sort_bytes, "RELATIONS_INDEX_SORT_BYTES", 128 << 20, 1 << 20)?,
+            cache_bytes: bytes_at_least(&self.index_cache_bytes, "RELATIONS_INDEX_CACHE_BYTES", 512 << 20, 1 << 20)?,
+        })
     }
 
     /// Bytes of encoded episodes after which the store ends a bucket at the next character.
@@ -87,6 +115,11 @@ impl Config {
 
     pub fn episodes(&self) -> PathBuf {
         self.relations_dir.join("episodes.jsonl")
+    }
+
+    /// The episode index: the episodes as SQLite tables (see [`crate::index`]).
+    pub fn episode_index(&self) -> PathBuf {
+        self.relations_dir.join("episodes.sqlite")
     }
 
     /// The episodes as the steps read them, one bucket of characters at a time (see

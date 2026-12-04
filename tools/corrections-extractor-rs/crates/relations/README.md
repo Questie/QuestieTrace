@@ -55,7 +55,7 @@ Every step is also a command of its own that reads what the previous steps wrote
 
 | Command | Reads | Writes (in `RELATIONS_DIR`) |
 |---|---|---|
-| `ingest` | trace-data | `episodes/` (the episode store), `episodes.jsonl`, `reports/ingest.json` |
+| `ingest` | trace-data | `episodes/` (the episode store), `episodes.jsonl`, `episodes.sqlite` (the episode index), `reports/ingest.json` |
 | `catalog` | QuestieDB (+ trace modules) | `catalog.json`, `groundtruth.json`, `reports/catalog.json` |
 | `signal:<name>` | episodes, catalog | `candidates/<name>.json`, `reports/<name>-*.json` |
 | `combine` | all candidates, catalog, ground truth, episodes | `relations.json`, `reports/combine-metrics.json`, the deliverables |
@@ -76,6 +76,44 @@ and keep only what they add up across characters. absence is the exception: its 
 faster than the episodes, so it writes them to `$RELATIONS_DIR/signal-scratch` and reads them back one
 segment of quests at a time (`RELATIONS_SPILL_SEGMENT_BYTES`). `episodes.jsonl` is the same episodes as
 JSON lines, for people and the TypeScript tools.
+
+### The episode index
+
+`episodes.sqlite` answers trace questions in SQL: who took a quest, of which class and faction, who
+reached the step before, which giver offered it. Ingest builds it from the same episodes it streams to
+the store (`src/index`), so it decodes nothing of its own:
+
+- `sessions`: one row per episode, with a dense `sid` and `character_id` in ingest's order, the
+  pseudonymous `session_key` and `character_key`, the build, locale, race, class, faction, lowest and
+  highest level, duration.
+- `session_sources`: the submissions that held each session.
+- `session_quests`: one row per session, quest, stage and giver, with the first time it was seen.
+  Stages are `offered` and `activeAtGiver` (offer lists), `detail`, `accepted`, `progress`,
+  `complete`, `turnedIn`, `abandoned`, `removed` (quest events), `inLog` (quest log) and
+  `completedAdded` (completed-quest changes; the history at capture start is left out). The table is
+  clustered by quest; `session_quests_by_session` indexes it by session.
+- `stages`, `giver_kinds`: the names of the codes. `ingest_failures`: every submission ingest could
+  not read. `meta`: counts, values that could not be stored, and ingest's report.
+
+Unknown values are NULL, so a level filter reads `max_level >= 58 OR max_level IS NULL`. A row with no
+giver has giver kind 0 (`none`), because the clustered key cannot hold NULL.
+
+```sql
+-- Who turned in The Challenge, by faction and class
+SELECT s.faction, s.class_id, COUNT(DISTINCT s.character_id)
+FROM session_quests q JOIN sessions s USING (sid)
+WHERE q.quest_id = 9015 AND q.stage = (SELECT stage FROM stages WHERE name = 'turnedIn')
+GROUP BY 1, 2;
+```
+
+Its memory is bounded and does not grow with the archive: quest rows are sorted through runs on disk
+(at most two buffers of `RELATIONS_INDEX_SORT_BYTES`, 128 MiB by default, one filling while the other
+is written) and SQLite gets about `RELATIONS_INDEX_CACHE_BYTES` (512 MiB): its page cache while rows go
+in, then shared among its sort threads while the indexes are built. Both spill to `RELATIONS_DIR`
+(`index-sort/` and SQLite's temporary files), never `/tmp`. A writer thread owns the file, so the episode pass only hands rows over; filling the
+quest table and building the indexes happen after the last episode, and `pipeline` lets that run
+while the signals do, waiting for it at the end. The file is written as `episodes.sqlite.partial` and
+renamed when complete.
 
 ## How it is built
 
