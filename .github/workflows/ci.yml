@@ -107,6 +107,44 @@ jobs:
       - name: Run tests
         run: npm test
 
+  rust-tests:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
+    defaults:
+      run:
+        working-directory: tools/corrections-extractor-rs
+    env:
+      # The toolchain the extractors are developed with. Bump it on purpose: a new release can add
+      # clippy lints that would otherwise fail pushes that changed nothing.
+      RUST_TOOLCHAIN: 1.95.0
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Cache builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/corrections-extractor-rs
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # Tests that need a QuestieDB checkout, Lua or an S3 server are #[ignore]d with the reason.
+      - name: Run tests
+        run: cargo test --locked --workspace
+
   changelog:
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
@@ -129,7 +167,7 @@ jobs:
 
   notify:
     runs-on: ubuntu-latest
-    needs: [luacheck, unit-tests, tool-tests, changelog]
+    needs: [luacheck, unit-tests, tool-tests, rust-tests, changelog]
     if: failure()
 
     steps:
