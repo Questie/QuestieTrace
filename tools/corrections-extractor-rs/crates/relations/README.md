@@ -115,6 +115,43 @@ quest table and building the indexes happen after the last episode, and `pipelin
 while the signals do, waiting for it at the end. The file is written as `episodes.sqlite.partial` and
 renamed when complete.
 
+### Replacing episodes.jsonl
+
+`episodes.jsonl` (24 GB for the archive of December 2, 2026; about 1 GB per day of packs) is written
+for people and the TypeScript tools. No step of this pipeline reads it; they read the episode store.
+Its readers are the TypeScript pipeline this crate replaces, `examples/compare.rs` (the parity gate
+against that pipeline) and ad-hoc analysis. The index is meant to take its place, but today it keeps
+less than an episode holds:
+
+| Episode field | In the index today |
+|---|---|
+| key, contributor, character, submission ids, session name and order, build, locale, race, class, faction, duration | In full (`sessions`, `session_sources`) |
+| `levels` | Lowest and highest level only |
+| `quest_events` | The first time of each quest, stage and giver; not every event, nor their order |
+| `offers` | Which quests each giver offered or had active, first time; not each list, its source (gossip, greeting, detail), `listComplete`, `trivial`/`frequency`/`repeatable`, or unresolved titles |
+| `quest_log` | The first time each quest was in the log; not when it left |
+| `completed` | Quests completed during the session, first time; not the history at capture start (`initial`), removals (daily and weekly resets), or which API it came from (`source`) |
+| `quest_info` | Not stored |
+| Times | Whole milliseconds; the episodes keep the recorded seconds exactly |
+
+To replace it fully:
+
+1. **Add the missing tables**, keyed by `sid` and written by the writer thread as episodes arrive (in
+   `sid` order, so they need no sort): `level_changes`, `quest_events` with a sequence number for
+   order, `offers` with `offer_quests` and their unresolved titles, `quest_log_changes`,
+   `completed_changes` with removals, `completed_initial`, and `quest_info`. Store times exactly
+   (`REAL` seconds) in these tables. `completed_initial` is the bulk of the JSONL: every quest a
+   character ever completed, again in every session. Store it compactly (sorted, delta-encoded quest
+   ids per session) or once per character with its changes.
+2. **Prove it lossless**: a test, and a check on a day of packs, that rebuild every episode from the
+   index and compare it with what ingest wrote, field by field.
+3. **Measure** the size and the episode pass. The added work must stay hidden behind the signals in
+   `pipeline`, and memory must stay bounded, as now.
+4. **Move the readers**: ad-hoc analysis to SQL; `examples/compare.rs` retires with the TypeScript
+   pipeline.
+5. **Stop writing `episodes.jsonl`**: that saves its serialization in the episode pass and 24 GB per
+   dump.
+
 ## How it is built
 
 ```
