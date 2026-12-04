@@ -14,7 +14,7 @@
 //! are therefore never written to one key, whatever a listing shows and whenever an upload
 //! arrives, and an upload that is repeated stores the same bytes again.
 
-use crate::bucket::{delete_unchanged, md5_hex, pack_intent_key, packs_prefix, submission_id, submission_name, Bucket, Listed, LOOSE};
+use crate::bucket::{delete_unchanged, md5_hex, pack_intent_key, submission_id, submission_name, Bucket, Listed, LOOSE, PACKS};
 use crate::Config;
 use anyhow::{anyhow, bail, Context, Result};
 use jiff::Timestamp;
@@ -233,7 +233,7 @@ fn pack(
         .finish(config.options.level)
         .map_err(|message| anyhow!("the pack does not read back: {message}"))?;
     let pack_md5 = md5_hex(&pack);
-    report.key = pack_key(&config.writer, now, &pack_md5);
+    report.key = pack_key(now, &pack_md5);
     report.pack_bytes = pack.len() as u64;
 
     // Record, upload, confirm, delete.
@@ -250,11 +250,11 @@ fn pack(
     Ok(Some(report))
 }
 
-/// The key of a pack: `packs/<writer>/YYYY/MM/DD/HH-<md5>.pack`, from the hour of the run in
-/// UTC and the checksum the pack had when it was written. A pack that is later rewritten
-/// without a removed submission keeps its key, so the name is not a checksum to verify by.
-fn pack_key(writer: &str, now: Timestamp, pack_md5: &str) -> String {
-    format!("{}{}-{pack_md5}.pack", packs_prefix(writer), now.strftime("%Y/%m/%d/%H"))
+/// The key of a pack: `packs/YYYY/MM/DD/HH-<md5>.pack`, from the hour of the run in UTC and
+/// the checksum the pack had when it was written. A pack that is later rewritten without a
+/// removed submission keeps its key, so the name is not a checksum to verify by.
+fn pack_key(now: Timestamp, pack_md5: &str) -> String {
+    format!("{PACKS}{}-{pack_md5}.pack", now.strftime("%Y/%m/%d/%H"))
 }
 
 /// Steps 3 and 4 after the upload: confirms the bucket holds the pack the intent names, then
@@ -338,7 +338,7 @@ mod tests {
         // the order received.
         let pack_key = pack_keys(&bucket).pop().unwrap();
         let pack = bucket.object(&pack_key).unwrap();
-        assert_eq!(pack_key, format!("packs/live/2026/11/24/22-{}.pack", md5_hex(&pack)));
+        assert_eq!(pack_key, format!("packs/2026/11/24/22-{}.pack", md5_hex(&pack)));
         assert_eq!(names_in(&bucket, &pack_key), files.keys().cloned().collect::<Vec<_>>());
         assert_eq!(PackReader::open(&pack).unwrap().entries()[1].submission_id, id(1));
         assert_eq!(packed(&bucket, &files).len(), 3);
@@ -400,7 +400,7 @@ mod tests {
         };
         assert_eq!(key_of(3, 0), key_of(3, 0));
         assert_ne!(key_of(3, 0), key_of(4, 0));
-        assert!(key_of(3, 0).starts_with("packs/live/2026/11/24/22-") && key_of(3, 1).starts_with("packs/live/2026/11/24/21-"));
+        assert!(key_of(3, 0).starts_with("packs/2026/11/24/22-") && key_of(3, 1).starts_with("packs/2026/11/24/21-"));
     }
 
     #[test]
@@ -497,8 +497,8 @@ mod tests {
         let (bucket, _) = bucket_with(3, 49);
         for unreadable in [
             &b"not json"[..],
-            br#"{"schema_version":2,"pack":"packs/live/x.pack","pack_md5":"00","loose":[]}"#,
-            br#"{"schema_version":1,"pack":"packs/live/x.pack","pack_md5":"00","loose":[],"also_delete":[]}"#,
+            br#"{"schema_version":2,"pack":"packs/x.pack","pack_md5":"00","loose":[]}"#,
+            br#"{"schema_version":1,"pack":"packs/x.pack","pack_md5":"00","loose":[],"also_delete":[]}"#,
         ] {
             bucket.store("intents/live/pack.json", unreadable, now());
             run(&bucket, &config(u64::MAX), now()).unwrap_err();
@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn another_writer_has_its_own_packs_and_intent() {
+    fn another_writer_has_its_own_intent() {
         let (bucket, files) = bucket_with(2, 49);
         let backfill = Config {
             writer: "backfill".into(),
@@ -590,11 +590,7 @@ mod tests {
 
         let packed_now = run(&bucket, &backfill, now()).unwrap();
 
-        assert!(
-            packed_now.packs[0].key.starts_with("packs/backfill/2026/11/24/22-"),
-            "{}",
-            packed_now.packs[0].key
-        );
+        assert!(packed_now.packs[0].key.starts_with("packs/2026/11/24/22-"), "{}", packed_now.packs[0].key);
         assert_eq!(packed(&bucket, &files).len(), 2);
         assert_eq!(bucket.object("intents/live/pack.json").unwrap(), b"the live writer's");
     }

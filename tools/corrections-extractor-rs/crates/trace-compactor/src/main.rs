@@ -26,8 +26,8 @@ run     works on the intake's removal requests, then packs every loose submissio
         archive bucket stored more than the settle window ago and deletes what it packed. A
         run that was stopped is finished first. Only one run may work on a bucket at a time,
         whatever its writer name.
-        --writer NAME       names the packs, packs/NAME/..., and this writer's record of the
-                            pack it is storing. Default: live
+        --writer NAME       names this writer's record of the pack it is storing. Every
+                            writer's packs go to packs/YYYY/MM/DD/HH-<md5>.pack. Default: live
         --settle-hours N    how long a loose submission waits. Default: 48
         --pack-input-mib N  the most loose JSON one pack is built from. Default: 2048
         --build-input-mib N the most loose JSON being built at one moment. Default: 64
@@ -55,7 +55,7 @@ ARCHIVE_S3_BUCKET, ARCHIVE_S3_ACCESS_KEY_ID and ARCHIVE_S3_SECRET_ACCESS_KEY. Th
 be allowed to read, write and delete in that bucket.
 
 backfill  packs the old archive, one JSON object per submission, into a local directory:
-        DIR/packs/backfill/YYYY/MM/DD/HH-<md5>.pack, by the hour received. It packs what is
+        DIR/packs/YYYY/MM/DD/HH-<md5>.pack, by the hour received. It packs what is
         in no pack under DIR yet, so it can be stopped and run again, and it writes nothing
         to where it reads from.
         --out DIR           where the packs go

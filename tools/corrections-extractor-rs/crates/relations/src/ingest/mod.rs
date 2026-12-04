@@ -634,8 +634,8 @@ mod tests {
         assert_eq!(frame.entry.exports.iter().map(|(encoding, _)| *encoding).collect::<Vec<_>>(), [Encoding::Value]);
         let mut writer = PackWriter::new();
         writer.add(frame);
-        std::fs::create_dir_all(packed.join("packs/live")).unwrap();
-        std::fs::write(packed.join("packs/live/a.pack"), writer.finish(options.level).unwrap()).unwrap();
+        std::fs::create_dir_all(packed.join("packs")).unwrap();
+        std::fs::write(packed.join("packs/a.pack"), writer.finish(options.level).unwrap()).unwrap();
 
         let distilled = |directory: &Path| {
             let listed = source::list(directory).unwrap();

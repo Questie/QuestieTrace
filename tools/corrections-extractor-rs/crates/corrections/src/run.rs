@@ -494,7 +494,7 @@ mod tests {
                 let file = std::fs::read(checkout.dir.0.join("submissions").join(key)).unwrap();
                 writer.add(build_frame(key, &file, &options, &mut scratch).unwrap());
             }
-            let path = packed.0.join(format!("packs/live/{pack}.pack"));
+            let path = packed.0.join(format!("packs/{pack}.pack"));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, writer.finish(options.level).unwrap()).unwrap();
         }

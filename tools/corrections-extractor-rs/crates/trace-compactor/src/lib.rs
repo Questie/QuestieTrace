@@ -23,10 +23,10 @@ use jiff::{SignedDuration, Timestamp};
 use trace_pack::pack::PackOptions;
 
 pub struct Config {
-    /// Names this writer's packs and its pack intent: `live` for the compactor on the server.
-    /// The names keep two writers' keys apart. They do not make two processes safe together:
-    /// only one may run against a bucket at a time, whatever their names, because a removal
-    /// rewrites packs of every writer.
+    /// Names this writer's pack intent: `live` for the compactor on the server. Every writer
+    /// stores its packs under the same `packs/`. The name does not make two processes safe
+    /// together: only one may run against a bucket at a time, whatever their names, because a
+    /// removal rewrites packs of every writer.
     pub writer: String,
     /// How long a loose object waits before it is packed, counted from when the bucket
     /// stored it.

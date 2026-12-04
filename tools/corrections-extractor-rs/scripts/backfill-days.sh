@@ -8,7 +8,7 @@
 # Usage: BIN=... OUT=... ALSO_PACKED=... RCLONE_CONF=... scripts/backfill-days.sh FIRST_DAY LAST_DAY
 #   FIRST_DAY, LAST_DAY  such as 2026-11-13; the days are those of the submissions' names, in UTC
 #   BIN                  the trace-compactor binary
-#   OUT                  where the packs go, OUT/packs/backfill/...; the log is OUT/backfill-days.log
+#   OUT                  where the packs go, OUT/packs/YYYY/...; the log is OUT/backfill-days.log
 #   ALSO_PACKED          a directory whose packs count as packed
 #   RCLONE_CONF          an rclone config with one S3 remote, whose key may read the old bucket
 #   BUCKET               the old bucket (default trace-intake-ovh)
