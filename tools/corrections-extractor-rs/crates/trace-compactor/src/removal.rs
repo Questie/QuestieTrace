@@ -321,7 +321,7 @@ mod tests {
         let pack_before = bucket.object(&pack).unwrap();
         request(&bucket, 1);
         // Folder markers, which some tools create, are neither packs nor requests.
-        for marker in ["packs/", "packs/live/", REMOVAL_REQUESTS, "removals/requested/2026/"] {
+        for marker in ["packs/", "packs/2026/", REMOVAL_REQUESTS, "removals/requested/2026/"] {
             bucket.store(marker, b"", now());
         }
 
@@ -348,7 +348,7 @@ mod tests {
     fn every_copy_of_a_submission_is_removed_wherever_it_is() {
         // In two packs and in loose/: what a copy the intake made twice can lead to.
         let (bucket, files, pack) = bucket_with_a_pack(3);
-        let second = "packs/backfill/2026/11/08/18-0.pack";
+        let second = "packs/2026/11/08/18-0.pack";
         bucket.store(second, &bucket.object(&pack).unwrap(), now());
         bucket.store(&format!("{LOOSE}{}", name(1)), &files[&name(1)], hours_ago(1));
         request(&bucket, 1);
@@ -485,7 +485,7 @@ mod tests {
     fn a_pack_whose_index_cannot_be_read_stops_the_removals_and_not_the_packing() {
         let (bucket, mut files, _) = bucket_with_a_pack(2);
         bucket.store(&format!("{LOOSE}{}", name(1)), &files[&name(1)], hours_ago(1));
-        let unreadable = "packs/backfill/2026/11/08/18-0.pack";
+        let unreadable = "packs/2026/11/08/18-0.pack";
         bucket.store(unreadable, b"this is not a pack, so what it holds is unknown", now());
         request(&bucket, 1);
         let (settled_name, settled_file) = submission(40, "settled");

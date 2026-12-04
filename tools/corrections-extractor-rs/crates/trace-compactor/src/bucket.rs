@@ -23,14 +23,10 @@ pub const REMOVAL_INTENTS: &str = "removals/started/";
 /// written here and one is written only when the submission is gone.
 pub const REMOVAL_RECEIPTS: &str = "removals/done/";
 
-/// Every writer's packs.
+/// Every pack, whichever writer stored it: `packs/YYYY/MM/DD/HH-<md5>.pack`. A pack's name
+/// ends in the checksum it was written with, so two writers cannot store different packs
+/// under one key.
 pub const PACKS: &str = "packs/";
-
-/// Where a writer's packs go. Each writer has its own prefix and its own intent, so the
-/// compactor on the server and a backfill elsewhere cannot write the same key.
-pub fn packs_prefix(writer: &str) -> String {
-    format!("{PACKS}{writer}/")
-}
 
 /// The submission name in a loose key: what follows `loose/`. A pack's index keeps it. None
 /// for a key that names no object of its own, such as the folder marker some tools create.

@@ -22,7 +22,7 @@ usage:
   trace-pack verify --trace-data DIR --packs DIR [--only PREFIX] [--exact-tp | --tp-schema N,N,...]
   trace-pack list   PACK
 
-build   writes DIR/packs/backfill/YYYY/MM/DD/HH-1.pack, one per hour received. It never
+build   writes DIR/packs/YYYY/MM/DD/HH-1.pack, one per hour received. It never
         replaces a pack that exists.
         --only PREFIX    only submissions whose key starts with it, such as 2026-11/2026-11-08_18
         --limit N        at most N submissions, the newest first
@@ -152,7 +152,7 @@ fn build(arguments: &Arguments) -> Result<()> {
 
     let mut totals = Totals::default();
     for ((year, month, day, hour), mut files) in hours {
-        let directory = out.join("packs/backfill").join(year).join(month).join(day);
+        let directory = out.join("packs").join(year).join(month).join(day);
         let path = directory.join(format!("{hour}-1.pack"));
         if path.exists() {
             bail!("{} exists already; a pack is never replaced", path.display());

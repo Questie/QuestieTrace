@@ -196,8 +196,8 @@ mod tests {
         }
         let (first, _) = pack_of(&[files[2].clone(), files[0].clone()], &options());
         let (second, _) = pack_of(&[files[1].clone()], &options());
-        scratch.write("packed/packs/backfill/2026/12/01/00-x.pack", &first);
-        scratch.write("packed/packs/live/2026/11/10/19-y.pack", &second);
+        scratch.write("packed/packs/2026/12/01/00-x.pack", &first);
+        scratch.write("packed/packs/2026/11/10/19-y.pack", &second);
         (scratch.0.join("checkout"), scratch.0.join("packed"))
     }
 
@@ -236,8 +236,8 @@ mod tests {
         let files = submissions();
         let (both, _) = pack_of(&files[..2], &options());
         let (again, _) = pack_of(&files[1..2], &options());
-        scratch.write("packs/live/a.pack", &both);
-        scratch.write("packs/live/b.pack", &again);
+        scratch.write("packs/a.pack", &both);
+        scratch.write("packs/b.pack", &again);
 
         let listed = list(&scratch.0).unwrap();
 
@@ -252,8 +252,8 @@ mod tests {
         let files = submissions();
         let (first, _) = pack_of(&files[..1], &options());
         let (second, _) = pack_of(&files[1..], &options());
-        scratch.write("disk-a/packs/backfill/a.pack", &first);
-        scratch.write("disk-b/packs/backfill/b.pack", &second);
+        scratch.write("disk-a/packs/a.pack", &first);
+        scratch.write("disk-b/packs/b.pack", &second);
         let joined = scratch.0.join("joined/packs");
         std::fs::create_dir_all(&joined).unwrap();
         for disk in ["disk-a", "disk-b"] {
@@ -274,7 +274,7 @@ mod tests {
         let (mut pack, _) = pack_of(&files[..2], &options());
         let first = PackReader::open(&pack).unwrap().entries()[0].clone();
         pack[(first.offset + first.length / 2) as usize] ^= 1;
-        scratch.write("packs/live/a.pack", &pack);
+        scratch.write("packs/a.pack", &pack);
 
         let listed = list(&scratch.0).unwrap();
         let mut inflater = Inflater::new();
@@ -294,12 +294,12 @@ mod tests {
 
         // Both: which one a tool reads must not depend on which it looks for first.
         let (checkout, _) = both(&scratch);
-        scratch.write("checkout/packs/live/a.pack", b"x");
+        scratch.write("checkout/packs/a.pack", b"x");
         assert_eq!(list(&checkout).unwrap_err().kind(), io::ErrorKind::InvalidInput);
 
         // A pack that does not open fails the listing: part of an archive is not the archive.
         let scratch = Scratchpad::new("bad-pack");
-        scratch.write("packs/live/a.pack", b"not a pack");
+        scratch.write("packs/a.pack", b"not a pack");
         assert!(list(&scratch.0).unwrap_err().to_string().contains("a.pack"));
     }
 }

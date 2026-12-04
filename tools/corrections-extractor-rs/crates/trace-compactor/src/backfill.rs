@@ -5,7 +5,7 @@
 //! of the output directory yet, one pack per hour the submissions were received in:
 //!
 //! ```text
-//! <out>/packs/backfill/YYYY/MM/DD/HH-<md5>.pack
+//! <out>/packs/YYYY/MM/DD/HH-<md5>.pack
 //! ```
 //!
 //! It deletes nothing and writes nothing to the source. It can be stopped at any moment and
@@ -29,9 +29,9 @@ use trace_pack::record::Encoding;
 /// Where the old archive's bucket keeps its submissions.
 const SUBMISSIONS: &str = "submissions/";
 
-/// Where a run writes, under the output directory. `backfill` is this writer's name: the
-/// compactor on the server writes under `packs/live/`.
-const PACKS: &str = "packs/backfill";
+/// Where a run writes, under the output directory: the layout of `packs/` in the bucket, where
+/// the compactor on the server stores its packs too.
+const PACKS: &str = "packs";
 
 pub struct Config {
     /// The directory the packs go to. Uploading `<out>/packs` is another tool's job.
@@ -484,8 +484,8 @@ mod tests {
         assert_eq!(
             hours,
             [
-                ("packs/backfill/2026/11/08/18", &vec![files[0].0.clone(), files[1].0.clone()]),
-                ("packs/backfill/2026/11/08/19", &vec![files[2].0.clone()]),
+                ("packs/2026/11/08/18", &vec![files[0].0.clone(), files[1].0.clone()]),
+                ("packs/2026/11/08/19", &vec![files[2].0.clone()]),
             ]
         );
         assert_eq!(report.packs.iter().map(|pack| pack.submissions).collect::<Vec<_>>(), [2, 1]);
@@ -514,7 +514,7 @@ mod tests {
         assert_eq!((report.packs.len(), report.packs[0].submissions, report.already_packed), (1, 1, 2));
         let packs = scratch.packs(&files);
         assert_eq!(packs.len(), 2);
-        assert!(packs.keys().all(|key| key.starts_with("packs/backfill/2026/11/08/18-")));
+        assert!(packs.keys().all(|key| key.starts_with("packs/2026/11/08/18-")));
         assert_eq!(packs[&report.packs[0].key], [files[2].0.clone()]);
     }
 
@@ -702,7 +702,7 @@ mod tests {
         let files = [received(18, 1, "aa"), received(18, 2, "bb"), received(19, 1, "cc")];
         let first_disk = scratch.0.join("first-disk");
         run(&local(scratch.checkout(&files[..2])), &config(first_disk.clone()), now(), &|_| {}).unwrap();
-        let before = std::fs::read_dir(first_disk.join("packs/backfill/2026/11/08")).unwrap().count();
+        let before = std::fs::read_dir(first_disk.join("packs/2026/11/08")).unwrap().count();
         let second_disk = Config {
             also_packed: vec![first_disk.clone()],
             ..config(scratch.out())
@@ -712,7 +712,7 @@ mod tests {
 
         assert_eq!((report.already_packed, report.packs.len()), (2, 1));
         assert_eq!(scratch.packs(&files).into_values().collect::<Vec<_>>(), [vec![files[2].0.clone()]]);
-        assert_eq!(std::fs::read_dir(first_disk.join("packs/backfill/2026/11/08")).unwrap().count(), before);
+        assert_eq!(std::fs::read_dir(first_disk.join("packs/2026/11/08")).unwrap().count(), before);
 
         // A mistyped directory holds no packs. Taking that for "nothing is packed" would pack
         // the whole archive again.
@@ -779,7 +779,7 @@ mod tests {
         let scratch = Scratchpad::new("part");
         let files = [received(18, 5, "aa")];
         let source = local(scratch.checkout(&files));
-        let day = scratch.out().join("packs/backfill/2026/11/08");
+        let day = scratch.out().join("packs/2026/11/08");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::write(day.join("18-0000.pack.part"), b"half a pack").unwrap();
 
