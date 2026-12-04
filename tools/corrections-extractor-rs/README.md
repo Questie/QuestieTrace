@@ -45,10 +45,16 @@ To port the TypeScript tool's newer changes, follow [PARITY.md](PARITY.md).
 
 ## Development
 
+CI (`rust-tests` in `.github/workflows/ci.yml`) runs these on every push, with Rust 1.95.0:
+
 ```sh
-cargo test
-cargo clippy --all-targets
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 ```
+
+Tests that need a QuestieDB checkout and Lua 5.1, or an S3 server, are `#[ignore]`d with the reason;
+run them with `cargo test -- --ignored` where those exist.
 
 To see where a run holds its memory, `scripts/measure-memory.sh OUTDIR -- <command>` records the
 peak and, every 2 seconds, the memory next to the step the command was at.
