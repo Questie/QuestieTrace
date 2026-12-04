@@ -110,10 +110,17 @@ Its memory is bounded and does not grow with the archive: quest rows are sorted 
 (at most two buffers of `RELATIONS_INDEX_SORT_BYTES`, 128 MiB by default, one filling while the other
 is written) and SQLite gets about `RELATIONS_INDEX_CACHE_BYTES` (512 MiB): its page cache while rows go
 in, then shared among its sort threads while the indexes are built. Both spill to `RELATIONS_DIR`
-(`index-sort/` and SQLite's temporary files), never `/tmp`. A writer thread owns the file, so the episode pass only hands rows over; filling the
-quest table and building the indexes happen after the last episode, and `pipeline` lets that run
-while the signals do, waiting for it at the end. The file is written as `episodes.sqlite.partial` and
-renamed when complete.
+(`index-sort/` and SQLite's temporary files), never `/tmp`. A writer thread owns the file, so the
+episode pass only hands rows over; filling the quest table and building the indexes happen after the
+last episode, and `pipeline` lets that run while the signals do, waiting for it at the end. The file
+is written as `episodes.sqlite.partial` and renamed when complete.
+
+On the archive of December 1 (606k submissions, 3.1M episodes, run on 12 threads) the index is
+9.2 GB: 3,133,599 sessions of 193,055 characters and 210,300,387 quest rows, sorted through 32 runs.
+It was finished 154 s after the last episode (73 s for the quest table, 81 s for the indexes) while
+the signals ran, so `pipeline` waited 0 s for it, and the run still peaked at 8.6 GiB, in
+cooccurrence. Every session, source and quest and stage count matched an independent derivation from
+`episodes.jsonl`.
 
 ### Replacing episodes.jsonl
 
