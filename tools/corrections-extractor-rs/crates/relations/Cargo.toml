@@ -17,6 +17,7 @@ spill.workspace = true
 anyhow.workspace = true
 indexmap.workspace = true
 rayon.workspace = true
+rusqlite.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 # Report objects built with json! keep the order they were written in, whatever else the build

@@ -47,7 +47,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new((submission_id, error): &(String, SubmissionError)) -> Self {
+    pub(super) fn new((submission_id, error): &(String, SubmissionError)) -> Self {
         let error = match error {
             SubmissionError::Unreadable(reason) => reason.clone(),
             SubmissionError::Crashed => "panicked while reading (a bug; see the run's log)".into(),

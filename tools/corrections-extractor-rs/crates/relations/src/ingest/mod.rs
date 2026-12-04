@@ -10,8 +10,8 @@
 //!    from the beta (`origin`) dropped. The sessions kept are spilled again, partitioned by
 //!    contributor.
 //! 3. Partition by partition, in contributor order, sessions are grouped into characters and
-//!    ordered (`characters`), and the episodes streamed to episodes.jsonl and the episode store,
-//!    then reports/ingest.json is written (`report`).
+//!    ordered (`characters`), and the episodes streamed to episodes.jsonl, the episode store and
+//!    the episode index (`crate::index`), then reports/ingest.json is written (`report`).
 //!
 //! Ingest holds one partition at a time, never every session: memory stays flat as the archive
 //! grows. Nothing is cached between runs: every run decodes every submission.
@@ -31,6 +31,7 @@ mod test_trace;
 
 use crate::config::Config;
 use crate::episode_store::StoreWriter;
+use crate::index::{IndexWriter, PendingIndex};
 use crate::io;
 use crate::model::QuestEpisode;
 use anyhow::{bail, Context, Result};
@@ -39,7 +40,7 @@ use distill::{DistillStats, EpisodeIdentity};
 use merge::{MergedSession, SessionMerger, SubmissionInfo};
 use origin::Era;
 use rayon::prelude::*;
-use report::{EpisodeSummary, IngestReport, Skipped, Tally};
+use report::{EpisodeSummary, Failure, IngestReport, Skipped, Tally};
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use spill::{contributor_partition, copy_partition, KeptSession, Partitions, SpilledCopy, Written};
@@ -56,10 +57,12 @@ use trace_data::{Arena, Inflater};
 use trace_pack::source::{self, StoredSubmission};
 
 /// What ingest reports. The episodes themselves are already written by [`run`]: as JSON lines
-/// for people and the TS tools, and as the episode store the steps read.
+/// for people and the TS tools, and as the episode store the steps read. The episode index is
+/// still being finished on its own thread: wait for `index` before relying on episodes.sqlite.
 pub struct IngestOutput {
     /// reports/ingest.json
     pub report: serde_json::Value,
+    pub index: PendingIndex,
 }
 
 impl IngestOutput {
@@ -76,6 +79,8 @@ fn short_hash(text: &str) -> String {
 pub fn run(config: &Config) -> Result<IngestOutput> {
     let started = Instant::now();
     let trace_data_dir = config.trace_data_dir()?;
+    // Checked now, not after the hour of decoding that comes before the index is created.
+    let index_options = config.index_options()?;
     let mut files = source::list(trace_data_dir).with_context(|| format!("listing {}/submissions", trace_data_dir.display()))?;
     if files.is_empty() {
         bail!("{}/submissions has no submissions", trace_data_dir.display());
@@ -112,7 +117,8 @@ pub fn run(config: &Config) -> Result<IngestOutput> {
     copies.remove()?;
     eprintln!("ingest: merged in {:.0}s, building episodes", started.elapsed().as_secs_f64());
 
-    let summary = write_episodes(config, &kept)?;
+    let mut index = IndexWriter::create(&config.episode_index(), index_options)?;
+    let summary = write_episodes(config, &kept, &mut index)?;
     kept.remove()?;
     std::fs::remove_dir(&spill_dir).with_context(|| format!("removing {}", spill_dir.display()))?;
 
@@ -124,6 +130,14 @@ pub fn run(config: &Config) -> Result<IngestOutput> {
         titles: _,
     } = read;
     failures.sort_by_key(|(index, _, _)| *index);
+    // Every failure goes to the index; the report lists only the first few.
+    let failure_texts: Vec<(String, String)> = failures
+        .iter()
+        .map(|(_, submission_id, error)| {
+            let failure = Failure::new(&(submission_id.clone(), error.clone()));
+            (failure.submission_id, failure.error)
+        })
+        .collect();
     let tally = Tally {
         submissions,
         failures: failures.into_iter().map(|(_, submission_id, error)| (submission_id, error)).collect(),
@@ -143,9 +157,9 @@ pub fn run(config: &Config) -> Result<IngestOutput> {
         report.sessions.kept, report.episodes.characters, report.submissions.failed
     );
     report.sessions.log_left_out();
-    Ok(IngestOutput {
-        report: serde_json::to_value(&report)?,
-    })
+    let report = serde_json::to_value(&report)?;
+    let index = index.finish(failure_texts, &report, &config.generated_at)?;
+    Ok(IngestOutput { report, index })
 }
 
 /// Results waiting for the merge at most; workers block beyond that.
@@ -428,8 +442,8 @@ fn merge_copies(copies: &Written<SpilledCopy>, titles: &TitleIndex, dir: &Path) 
 }
 
 /// Pass 3: turns each contributor partition into episodes, in contributor order, and streams them
-/// to episodes.jsonl and the episode store.
-fn write_episodes(config: &Config, kept: &Written<KeptSession>) -> Result<EpisodeSummary> {
+/// to episodes.jsonl, the episode store and the episode index.
+fn write_episodes(config: &Config, kept: &Written<KeptSession>, index: &mut IndexWriter) -> Result<EpisodeSummary> {
     let mut store = StoreWriter::create(&config.episode_store(), config.bucket_bytes()?)?;
     let mut summary = EpisodeSummary::default();
     io::write_atomic(&config.episodes(), |out| {
@@ -439,6 +453,7 @@ fn write_episodes(config: &Config, kept: &Written<KeptSession>) -> Result<Episod
                 serde_json::to_writer(&mut *out, &episode)?;
                 out.write_all(b"\n")?;
                 store.push(&episode)?;
+                index.push(&episode)?;
             }
         }
         Ok(())

@@ -18,7 +18,8 @@ const USAGE: &str = "\
 Usage: relations <command>
 
   pipeline             every step in order: ingest, catalog, signals, combine
-  ingest               trace-data submissions -> the episode store (episodes/) and episodes.jsonl
+  ingest               trace-data submissions -> the episode store (episodes/), episodes.jsonl and
+                       the episode index (episodes.sqlite)
   catalog              QuestieDB -> catalog.json + groundtruth.json (runs QuestieDB's Lua loader)
   signal:<name>        one signal: episodes + catalog -> candidates/<name>.json
   combine              all candidates -> foreverQuestRelationTraces.lua, relations-review.md,
@@ -29,7 +30,9 @@ Usage: relations <command>
 Environment (the same as the TypeScript pipeline's):
   TRACE_DATA_DIR, QUESTIEDB_DIR, RELATIONS_TRACE_MODULES_DIR
   RELATIONS_DIR (working files, default .relations), RELATIONS_OUTPUT_DIR (default
-  $RELATIONS_DIR/output), RELATIONS_REQUIRE_FOREVER_VERSION=1";
+  $RELATIONS_DIR/output), RELATIONS_REQUIRE_FOREVER_VERSION=1
+  RELATIONS_INDEX_SORT_BYTES (default 128 MiB, two at most), RELATIONS_INDEX_CACHE_BYTES (default
+  512 MiB): the episode index's sort buffers and SQLite's memory";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,7 +53,12 @@ fn run(config: &Config, args: &[String]) -> Result<()> {
     };
     match command.as_str() {
         "pipeline" => pipeline(config),
-        "ingest" => timed("ingest", || ingest::run(config)?.write(config)),
+        "ingest" => timed("ingest", || {
+            let ingested = ingest::run(config)?;
+            ingested.write(config)?;
+            log_index(ingested.index.wait()?);
+            Ok(())
+        }),
         "catalog" => timed("catalog", || catalog::run(config)?.write(config)),
         "combine" => timed("combine", || {
             let catalog: QuestCatalog = io::read_json(&config.catalog(), "catalog")?;
@@ -112,6 +120,13 @@ fn usage() -> String {
     format!("{USAGE}\n\nSignals:\n{}", signals.join("\n"))
 }
 
+fn log_index(summary: relations::index::IndexSummary) {
+    eprintln!(
+        "index: {} sessions of {} characters, {} quest rows, finished {:.0}s after the last episode",
+        summary.sessions, summary.characters, summary.quest_rows, summary.finish_seconds
+    );
+}
+
 fn timed(step: &str, work: impl FnOnce() -> Result<()>) -> Result<()> {
     let started = Instant::now();
     work().with_context(|| format!("{step} failed"))?;
@@ -131,8 +146,11 @@ fn pipeline(config: &Config) -> Result<()> {
 
     let ingested = ingest::run(config).context("ingest failed")?;
     ingested.write(config)?;
+    // The episode index is finished on its own thread while the next steps run; nothing below
+    // reads it, so it is only waited for at the end.
+    let ingest::IngestOutput { report, index } = ingested;
     // From here on the steps read the episodes from the store, one bucket at a time.
-    drop(ingested);
+    drop(report);
     relations::release_freed_memory();
     let episodes = EpisodeStore::open(&config.episode_store())?;
     done("ingest");
@@ -168,6 +186,8 @@ fn pipeline(config: &Config) -> Result<()> {
     };
     combine::run(config, input).context("combine failed")?.write(config)?;
     done("combine");
+    log_index(index.wait().context("episode index failed")?);
+    done("index (waited for)");
     eprintln!("== pipeline done in {:.1}s", started.elapsed().as_secs_f64());
     Ok(())
 }
