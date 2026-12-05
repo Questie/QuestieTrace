@@ -1273,9 +1273,9 @@ mod tests {
         staged
     }
 
-    /// The quest module after 20 sessions of every race and class that never saw the quest, so
-    /// each is common, and then `count` sessions that saw `quest`, cycling through the races and
-    /// classes given. No session has a contributor, so each counts as its own.
+    /// The quest module after 20 sessions of every race and class that never saw the quest,
+    /// which make WARRIOR, PALADIN and MAGE every class played, and then `count` sessions that saw
+    /// `quest`, cycling through the races and classes given.
     fn seen_by(count: usize, races: &[f64], classes: &[f64], quest: i64) -> String {
         let mut sessions: Vec<StagedSession> = [HUMAN, ORC, DWARF, UNDEAD]
             .into_iter()

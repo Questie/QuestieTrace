@@ -151,7 +151,8 @@ fn better_zone(zone: &ZoneTally, best: &ZoneTally, preferred_zone: Option<f64>) 
 ///    objectives. Only samples with the winning text count.
 /// 2. The zone is `preferred_zone` (the quest's zoneOrSort) when any sample observed it;
 ///    otherwise the zone with the most observations, then the most recent, then the lowest id.
-/// 3. Within that zone the most observed coordinate pair wins; ties go to the most recent.
+/// 3. Within that zone, the position with the most completions within CLUSTER_RADIUS_YARDS
+///    wins; ties go to the most recent sample.
 pub fn merge(observations: &[Observation<QuestTriggerEndValue>], preferred_zone: Option<f64>) -> Option<QuestTriggerEndValue> {
     let confidence = observations.iter().map(|o| o.confidence).max().unwrap_or(Confidence::Low);
     let observations: Vec<&Observation<QuestTriggerEndValue>> = observations.iter().filter(|o| o.confidence == confidence).collect();
