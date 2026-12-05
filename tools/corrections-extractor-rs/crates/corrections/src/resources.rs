@@ -1,6 +1,7 @@
-//! The DB2 CSV exports the TypeScript tool ships in `extract/resources/`, compiled in from
-//! there so both tools read one copy. A newer build means a new file name: update the paths
-//! here (the build fails until then).
+//! The DB2 CSV exports the TypeScript tool ships in `extract/resources/` (the tables observers
+//! read) and `extract/merge/resources/` (those only a merge reads), compiled in from there so
+//! both tools read one copy. A newer build means a new file name: update the paths here (the
+//! build fails until then).
 
 use crate::js;
 use std::collections::HashMap;
@@ -8,18 +9,14 @@ use std::sync::LazyLock;
 
 macro_rules! resource {
     ($file:literal) => {
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../corrections-extractor/src/extract/resources/",
-            $file
-        ))
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../corrections-extractor/src/extract/", $file))
     };
 }
 
-const AREA_TABLE: &str = resource!("AreaTable.1.60.1.70009.csv");
-const QUEST_SORT: &str = resource!("QuestSort.1.60.1.70009.csv");
-const QUEST_XP: &str = resource!("QuestXP.1.60.1.70862.csv");
-const UI_MAP: &str = resource!("UiMap.1.60.1.70009.csv");
+const AREA_TABLE: &str = resource!("resources/AreaTable.1.60.1.70009.csv");
+const QUEST_SORT: &str = resource!("resources/QuestSort.1.60.1.70009.csv");
+const QUEST_XP: &str = resource!("merge/resources/QuestXP.1.60.1.70862.csv");
+const UI_MAP: &str = resource!("resources/UiMap.1.60.1.70009.csv");
 
 /// csv.ts `parseCsv`: the subset of CSV the DB2 exports use (quoted fields, "" escapes).
 fn parse_csv(csv: &str) -> Vec<Vec<String>> {
