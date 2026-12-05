@@ -55,7 +55,8 @@ function evaluateRaceMask(expression: string): number | undefined {
 export function parseForeverRaceFixes(lua: string): Map<number, number> {
   const masks = new Map<number, number>();
   let questId = 0;
-  for (const line of lua.split("\n")) {
+  for (const rawLine of lua.split("\n")) {
+    const line = rawLine.replace(/--.*$/, "");
     const start = line.match(/^\s*\[(\d+)\] = \{/);
     if (start) questId = Number(start[1]);
     const races = line.match(/\[questKeys\.requiredRaces\] = (.+),\s*$/);
