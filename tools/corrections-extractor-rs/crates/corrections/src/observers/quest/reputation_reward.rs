@@ -581,8 +581,9 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
     if rewards.is_empty() {
         return None;
     }
-    // Faction ids are integers: total_cmp orders them like `a[0] - b[0]`.
-    rewards.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Gains come before losses, each sorted by faction id (integers: total_cmp orders them like
+    // `a[0] - b[0]`).
+    rewards.sort_by(|a, b| (b.1 > 0.0).cmp(&(a.1 > 0.0)).then_with(|| a.0.total_cmp(&b.0)));
     Some(rewards)
 }
 
@@ -1203,7 +1204,7 @@ mod tests {
             vote(3, A, [(92.0, -5000.0), (93.0, 1000.0)], []),
             vote(4, A, [(92.0, -5000.0), (93.0, 1000.0)], []),
         ];
-        assert_eq!(merge(&observations), Some(vec![(92.0, -5000.0), (93.0, 1000.0)]));
+        assert_eq!(merge(&observations), Some(vec![(93.0, 1000.0), (92.0, -5000.0)]));
     }
 
     #[test]
@@ -1298,7 +1299,7 @@ mod tests {
             capped_vote(4, [(93.0, 1000.0)], [], &[92.0]),
             capped_vote(5, [(93.0, 1000.0)], [], &[92.0]),
         ];
-        assert_eq!(merge(&observations), Some(vec![(92.0, -5000.0), (93.0, 1000.0)]));
+        assert_eq!(merge(&observations), Some(vec![(93.0, 1000.0), (92.0, -5000.0)]));
         // Missing from most turn-ins without being capped: still dropped.
         let observations = [
             vote(1, A, [(92.0, -5000.0), (93.0, 1000.0)], []),
@@ -1321,6 +1322,15 @@ mod tests {
             capped_vote(5, [(69.0, 100.0)], [], &[47.0]),
         ];
         assert_eq!(merge(&observations), Some(vec![(47.0, 25.0), (69.0, 100.0)]));
+    }
+
+    #[test]
+    fn merge_lists_gains_before_losses_each_sorted_by_faction_id() {
+        let gains = [(92.0, -5000.0), (93.0, 1000.0), (94.0, 500.0), (95.0, -500.0)];
+        assert_eq!(
+            merge(&[vote(1, A, gains, []), vote(2, A, gains, [])]),
+            Some(vec![(93.0, 1000.0), (94.0, 500.0), (92.0, -5000.0), (95.0, -500.0)])
+        );
     }
 
     #[test]
