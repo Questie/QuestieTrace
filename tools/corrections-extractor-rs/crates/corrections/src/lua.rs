@@ -230,9 +230,24 @@ pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record
 
 /// Quest objectives: a positional `{creatureObj, objectObj, itemObj, reputationObj}` table with
 /// each id in its own table; missing positions are nil and trailing ones are dropped. Position 4
-/// (reputation) is a single `{faction, value}` pair, not a list of ids.
+/// (reputation) is a single `{faction, value}` pair, not a list of ids. Creatures matched by talk
+/// objectives carry a map icon (`creatureIcons`, by id): `{id,nil,Questie.ICON_TYPE_TALK}` (or
+/// `_EVENT`).
 fn render_objectives(entries: &[(String, Js)]) -> String {
     let position = |index: &str| -> Option<&Js> { entries.iter().find(|(k, _)| k == index).map(|(_, v)| v).filter(|v| !matches!(v, Js::Null)) };
+    let icons: &[(String, Js)] = match position("creatureIcons") {
+        Some(Js::Object(icons)) => icons,
+        _ => &[],
+    };
+    // `obj.creatureIcons?.[id]`: looked up by the id's string.
+    let render_id = |index: usize, id: &Js| -> String {
+        let rendered = lua_value(id);
+        let icon = (index == 0).then(|| icons.iter().find(|(key, _)| *key == rendered)).flatten();
+        match icon {
+            Some((_, Js::Str(icon))) => format!("{{{rendered},nil,Questie.ICON_TYPE_{}}}", icon.to_uppercase()),
+            _ => format!("{{{rendered}}}"),
+        }
+    };
     let mut positions: Vec<Option<&Js>> = vec![position("1"), position("2"), position("3"), position("4")];
     while positions.len() > 1 && positions.last().is_some_and(Option::is_none) {
         positions.pop();
@@ -243,7 +258,7 @@ fn render_objectives(entries: &[(String, Js)]) -> String {
         .map(|(index, p)| match p {
             None => "nil".into(),
             Some(Js::Array(pair)) if index == 3 => format!("{{{}}}", pair.iter().map(lua_value).collect::<Vec<_>>().join(",")),
-            Some(Js::Array(ids)) => format!("{{{}}}", ids.iter().map(|id| format!("{{{}}}", lua_value(id))).collect::<Vec<_>>().join(",")),
+            Some(Js::Array(ids)) => format!("{{{}}}", ids.iter().map(|id| render_id(index, id)).collect::<Vec<_>>().join(",")),
             Some(other) => lua_value(other),
         })
         .collect();
@@ -504,6 +519,13 @@ mod tests {
         assert!(quest_lua(&[(92743, objectives(vec![("3", &[254392.0]), ("4", &[93.0, 3000.0])]))])
             .contains("[questKeys.objectives] = {nil,nil,{{254392}},{93,3000}},"));
         assert!(quest_lua(&[(1, objectives(vec![("4", &[93.0, 3000.0])]))]).contains("[questKeys.objectives] = {nil,nil,nil,{93,3000}},"));
+        // A creature matched by a talk objective carries its map icon.
+        let icons = Js::object([("256627".to_owned(), Js::str("talk"))]);
+        let talked = record(vec![(
+            "objectives",
+            Js::object([("1".to_owned(), ids(&[256627.0, 299.0])), ("creatureIcons".to_owned(), icons)]),
+        )]);
+        assert!(quest_lua(&[(91697, talked)]).contains("[questKeys.objectives] = {{{256627,nil,Questie.ICON_TYPE_TALK},{299}}},"));
     }
 
     #[test]

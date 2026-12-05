@@ -115,6 +115,7 @@ dependencies = [
  "libdeflater",
  "libmimalloc-sys",
  "mimalloc",
+ "regex",
  "rustc-hash",
  "ryu-js",
  "serde",

@@ -10,7 +10,7 @@ use crate::observation::{Confidence, Observation, SessionId};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
 use crate::observers::quest::finished_by::FinishedByFinisher;
-use crate::observers::quest::objectives::{ObjectiveKind, ObjectiveSlot};
+use crate::observers::quest::objectives::{CreatureIcon, ObjectiveKind, ObjectiveSlot};
 use crate::observers::quest::quest_xp::QuestXpValue;
 use crate::observers::quest::reputation_reward::ReputationTurnInValue;
 use crate::observers::quest::started_by::StartedByStarter;
@@ -156,7 +156,8 @@ codec_enum!(SpawnToken {
     QuestPoi = 3,
     Loot = 4,
 });
-codec_struct!(ObjectiveSlot { kind, index, id, value });
+codec_enum!(CreatureIcon { Talk = 0, Event = 1 });
+codec_struct!(ObjectiveSlot { kind, index, id, value, icon });
 codec_struct!(QuestTriggerEndValue { text, locations });
 codec_struct!(ReputationTurnInValue {
     player_faction,
@@ -294,6 +295,7 @@ mod tests {
             index,
             id: Num(id),
             value: None,
+            icon: None,
         };
         round_trip(&[vec![
             slot(ObjectiveKind::Item, 0, 25000.0),
@@ -302,6 +304,10 @@ mod tests {
             ObjectiveSlot {
                 value: Some(Num(3000.0)),
                 ..slot(ObjectiveKind::Reputation, 1, 93.0)
+            },
+            ObjectiveSlot {
+                icon: Some(CreatureIcon::Event),
+                ..slot(ObjectiveKind::Monster, 4, 251902.0)
             },
         ]]);
         round_trip(&[QuestTriggerEndValue {

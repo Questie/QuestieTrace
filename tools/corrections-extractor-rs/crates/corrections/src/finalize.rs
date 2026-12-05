@@ -236,11 +236,16 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     quests.field("objectives", &quest_objectives, |value| {
         let reputation: Vec<f64> = value.reputation.map(|(faction, standing)| vec![faction, standing]).unwrap_or_default();
         let positions = [("1", &value.creatures), ("2", &value.objects), ("3", &value.items), ("4", &reputation)];
+        let icons = (!value.creature_icons.is_empty()).then(|| {
+            let icons = value.creature_icons.iter().map(|&(id, icon)| (format_number(id), Js::str(icon.name())));
+            ("creatureIcons".to_owned(), Js::object(icons))
+        });
         Js::object(
             positions
                 .into_iter()
                 .filter(|(_, list)| !list.is_empty())
-                .map(|(key, list)| (key.to_owned(), Js::nums(list.iter().copied()))),
+                .map(|(key, list)| (key.to_owned(), Js::nums(list.iter().copied())))
+                .chain(icons),
         )
     });
     quests.field("objectivesText", &acc.objectives_text.aggregate(), |lines| {
@@ -613,6 +618,7 @@ mod tests {
             index,
             id: Num(id),
             value: None,
+            icon: None,
         }
     }
 
