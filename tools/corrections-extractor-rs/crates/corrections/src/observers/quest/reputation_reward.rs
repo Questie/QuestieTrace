@@ -34,11 +34,13 @@
 //!   presence.
 //! - Turn-ins without any other change are ignored.
 //! - A quest is dropped when both Alliance and Horde turned it in and their results differ,
-//!   including when one side has too little data to decide.
+//!   including when one side has too little data to decide. When both sides decided,
+//!   [`merge_by_faction`] gives their rewards for the Dynamic Corrections (see faction_split.rs).
 
 use crate::aggregate::Num;
 use crate::js;
 use crate::observation::{Confidence, Observation, SessionId};
+use crate::observers::quest::faction_split::FactionValues;
 use crate::probes::{locale_at, player_faction_at, player_race_at, Faction};
 use indexmap::{IndexMap, IndexSet};
 use std::collections::{HashMap, HashSet};
@@ -590,6 +592,15 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
 /// `JSON.stringify(a) === JSON.stringify(b)` for merged rewards: undefined alike, numbers alike
 /// when they print alike (±0 as 0, NaN and ±Infinity as null).
 fn json_equal(a: &Option<QuestReputationRewardValue>, b: &Option<QuestReputationRewardValue>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => print_alike(a, b),
+        _ => false,
+    }
+}
+
+/// `JSON.stringify(a) === JSON.stringify(b)` for two rewards (see [`json_equal`]).
+pub fn print_alike(a: &QuestReputationRewardValue, b: &QuestReputationRewardValue) -> bool {
     let number_equal = |x: f64, y: f64| {
         if x.is_finite() && y.is_finite() {
             x == y
@@ -597,23 +608,32 @@ fn json_equal(a: &Option<QuestReputationRewardValue>, b: &Option<QuestReputation
             !x.is_finite() && !y.is_finite()
         }
     };
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| number_equal(x.0, y.0) && number_equal(x.1, y.1)),
-        _ => false,
-    }
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| number_equal(x.0, y.0) && number_equal(x.1, y.1))
 }
 
 /// The quest's reputation reward; None when no reliable reward could be derived.
 pub fn merge(observations: &[Observation<ReputationTurnInValue>]) -> Option<QuestReputationRewardValue> {
-    let of_faction = |faction: Faction| observations.iter().filter(|obs| obs.value.player_faction == faction).collect::<Vec<_>>();
-    let (alliance_observations, horde_observations) = (of_faction(Faction::Alliance), of_faction(Faction::Horde));
+    let (alliance_observations, horde_observations) = (of_faction(observations, Faction::Alliance), of_faction(observations, Faction::Horde));
     let alliance = merge_for_player_faction(&alliance_observations);
     let horde = merge_for_player_faction(&horde_observations);
     if !alliance_observations.is_empty() && !horde_observations.is_empty() && !json_equal(&alliance, &horde) {
         return None;
     }
     alliance.or(horde)
+}
+
+/// TS `mergeReputationRewardByFaction`: the reward of each player faction on its own, for quests
+/// that reward different factions per side.
+pub fn merge_by_faction(observations: &[Observation<ReputationTurnInValue>]) -> FactionValues<QuestReputationRewardValue> {
+    FactionValues {
+        alliance: merge_for_player_faction(&of_faction(observations, Faction::Alliance)),
+        horde: merge_for_player_faction(&of_faction(observations, Faction::Horde)),
+    }
+}
+
+/// The turn-ins of characters of `faction`.
+fn of_faction(observations: &[Observation<ReputationTurnInValue>], faction: Faction) -> Vec<&Observation<ReputationTurnInValue>> {
+    observations.iter().filter(|obs| obs.value.player_faction == faction).collect()
 }
 
 #[cfg(test)]
@@ -1337,5 +1357,24 @@ mod tests {
     fn merge_sorts_rewards_by_faction_id() {
         let observations = [vote(1, H, [(87.0, -25.0), (68.0, 100.0)], []), vote(2, H, [(87.0, -25.0), (68.0, 100.0)], [])];
         assert_eq!(merge(&observations), Some(vec![(68.0, 100.0), (87.0, -25.0)]));
+    }
+
+    #[test]
+    fn merges_the_turn_ins_of_each_player_faction_on_their_own() {
+        let votes = [
+            vote(1, Faction::Alliance, [(2566.0, 75.0)], []),
+            vote(2, Faction::Alliance, [(2566.0, 75.0)], []),
+            vote(3, Faction::Horde, [(2587.0, 75.0)], []),
+            vote(4, Faction::Horde, [(2587.0, 75.0)], []),
+        ];
+        assert_eq!(
+            merge_by_faction(&votes),
+            FactionValues {
+                alliance: Some(vec![(2566.0, 75.0)]),
+                horde: Some(vec![(2587.0, 75.0)]),
+            }
+        );
+        // The static merge cannot hold both.
+        assert_eq!(merge(&votes), None);
     }
 }

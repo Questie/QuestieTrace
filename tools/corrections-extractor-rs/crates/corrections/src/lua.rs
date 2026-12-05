@@ -203,7 +203,55 @@ pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record
     lines.push(format!("    local {keys_local} = QuestieDB.{keys_local}"));
     lines.push(String::new());
     lines.push("    return {".into());
+    lines.extend(render_records(records, keys_local, questie_field_name));
+    lines.push("    }".into());
+    lines.push("end".into());
+    lines.join("\n")
+}
 
+/// corrections-writer.ts `writeQuestieDynamicCorrectionsLua`: a Dynamic Corrections module, whose
+/// `:LoadDynamic()` returns the corrections of the player's faction, for values that differ between
+/// Alliance and Horde (see `observers/quest/faction_split.rs`). Unlike the static module, fields
+/// keep their plain names: a faction's value replaces the base value instead of adding to it, which
+/// would keep the other faction's NPCs.
+pub fn write_dynamic_corrections(module: &str, keys_local: &str, alliance: &[(i64, Record)], horde: &[(i64, Record)], header: &Header) -> String {
+    fn plain_field_name(field: &str) -> &str {
+        field
+    }
+    let mut lines: Vec<String> = vec![
+        format!("---@class {module}"),
+        format!("local {module} = QuestieLoader:CreateModule(\"{module}\")"),
+        String::new(),
+        "---@type QuestieDB".into(),
+        "local QuestieDB = QuestieLoader:ImportModule(\"QuestieDB\")".into(),
+        String::new(),
+    ];
+    lines.extend(header.lines());
+    lines.push("-- Dynamic Corrections: the values of the player's faction, where Alliance and Horde differ.".into());
+    lines.push(format!("function {module}:LoadDynamic()"));
+    lines.push(format!("    local {keys_local} = QuestieDB.{keys_local}"));
+    lines.push(String::new());
+    lines.push("    local questFixesHorde = {".into());
+    lines.extend(render_records(horde, keys_local, plain_field_name));
+    lines.push("    }".into());
+    lines.push(String::new());
+    lines.push("    local questFixesAlliance = {".into());
+    lines.extend(render_records(alliance, keys_local, plain_field_name));
+    lines.push("    }".into());
+    lines.push(String::new());
+    lines.push("    if UnitFactionGroup(\"Player\") == \"Horde\" then".into());
+    lines.push("        return questFixesHorde".into());
+    lines.push("    else".into());
+    lines.push("        return questFixesAlliance".into());
+    lines.push("    end".into());
+    lines.push("end".into());
+    lines.join("\n")
+}
+
+/// corrections-writer.ts `renderRecords`: the `[id] = { [keys.field] = value, ... },` lines of
+/// `records` in ascending id order, with each field named by `field_name`.
+fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&str) -> &str) -> Vec<String> {
+    let mut lines = Vec::new();
     let mut sorted: Vec<&(i64, Record)> = records.iter().collect();
     sorted.sort_by_key(|(id, _)| *id);
     for (id, record) in sorted {
@@ -219,13 +267,11 @@ pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record
                 ("objectives", Js::Object(entries)) => render_objectives(entries),
                 _ => lua_value(value),
             };
-            lines.push(format!("            [{keys_local}.{}] = {rendered},", questie_field_name(field)));
+            lines.push(format!("            [{keys_local}.{}] = {rendered},", field_name(field)));
         }
         lines.push("        },".into());
     }
-    lines.push("    }".into());
-    lines.push("end".into());
-    lines.join("\n")
+    lines
 }
 
 /// Quest objectives: a positional `{creatureObj, objectObj, itemObj, reputationObj}` table with
@@ -416,6 +462,64 @@ mod tests {
         let lua = npc_lua(&[(1, record(vec![])), (2, record(vec![("name", Js::str("Has Data"))]))]);
         assert!(!lua.contains("[1] = {"));
         assert!(lua.contains("[2] = {"));
+    }
+
+    #[test]
+    fn writes_a_load_dynamic_function_returning_the_corrections_of_the_players_faction_with_full_field_values() {
+        let record = |reputation: f64, finisher: f64| -> Record {
+            vec![
+                ("reputationReward".to_owned(), Js::Array(vec![Js::nums([reputation, 75.0])])),
+                (
+                    "finishedBy".to_owned(),
+                    Js::object([("creatures".to_owned(), Js::nums([finisher])), ("objects".to_owned(), Js::nums([]))]),
+                ),
+            ]
+        };
+        let lua = write_dynamic_corrections(
+            "ForeverQuestDynamicTraces",
+            "questKeys",
+            &[(94212, record(2566.0, 256390.0))],
+            &[(94212, record(2587.0, 256386.0))],
+            &HEADER,
+        );
+
+        let expected = [
+            "---@class ForeverQuestDynamicTraces",
+            "local ForeverQuestDynamicTraces = QuestieLoader:CreateModule(\"ForeverQuestDynamicTraces\")",
+            "",
+            "---@type QuestieDB",
+            "local QuestieDB = QuestieLoader:ImportModule(\"QuestieDB\")",
+            "",
+            "-- Generated by QuestieTrace extract (tools/corrections-extractor)",
+            "-- Source trace files: 1",
+            "-- Sessions aggregated: 1",
+            "-- Generated at: 2020-01-01T00:00:00.000Z",
+            "-- Dynamic Corrections: the values of the player's faction, where Alliance and Horde differ.",
+            "function ForeverQuestDynamicTraces:LoadDynamic()",
+            "    local questKeys = QuestieDB.questKeys",
+            "",
+            "    local questFixesHorde = {",
+            "        [94212] = {",
+            "            [questKeys.reputationReward] = {{2587,75}},",
+            "            [questKeys.finishedBy] = {{256386}},",
+            "        },",
+            "    }",
+            "",
+            "    local questFixesAlliance = {",
+            "        [94212] = {",
+            "            [questKeys.reputationReward] = {{2566,75}},",
+            "            [questKeys.finishedBy] = {{256390}},",
+            "        },",
+            "    }",
+            "",
+            "    if UnitFactionGroup(\"Player\") == \"Horde\" then",
+            "        return questFixesHorde",
+            "    else",
+            "        return questFixesAlliance",
+            "    end",
+            "end",
+        ];
+        assert_eq!(lua, expected.join("\n"));
     }
 
     #[test]

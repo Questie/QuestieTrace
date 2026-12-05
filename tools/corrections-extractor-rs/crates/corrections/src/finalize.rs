@@ -8,12 +8,13 @@
 use crate::accumulator::{Accumulator, LookupAccumulator};
 use crate::aggregate::{Num, ScalarSummary};
 use crate::js::format_number;
-use crate::lua::{write_corrections, write_lookup, write_quest_xp, Header, Js, LookupTable, Record};
+use crate::lua::{write_corrections, write_dynamic_corrections, write_lookup, write_quest_xp, Header, Js, LookupTable, Record};
 use crate::observation::Confidence;
 use crate::observe::{MaxIds, MAX_IDS};
 use crate::observers::item::drops_merge;
 use crate::observers::npc::{friendly_to_faction, level, rank, spawns_merge};
 use crate::observers::object::spawns_merge as object_spawns_merge;
+use crate::observers::quest::faction_split::{givers_by_faction, is_faction_split, FactionValues, SessionFactions};
 use crate::observers::quest::required_races::{merge_quest_factions, merge_required_races, summarize_reactions, ReactionSummary};
 use crate::observers::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
 use crate::observers::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
@@ -85,6 +86,47 @@ fn only_defined<T>(values: IndexMap<i64, Option<T>>) -> IndexMap<i64, T> {
 /// Two merged values per entity as two maps, in the same entity order.
 fn unzip<A, B>(merged: IndexMap<i64, (A, B)>) -> (IndexMap<i64, A>, IndexMap<i64, B>) {
     merged.into_iter().map(|(id, (a, b))| ((id, a), (id, b))).unzip()
+}
+
+fn started_by_js(value: &started_by::StartedByValue) -> Js {
+    Js::object([
+        ("creatures".to_owned(), ids(&value.creatures)),
+        ("objects".to_owned(), ids(&value.objects)),
+        ("items".to_owned(), ids(&value.items)),
+    ])
+}
+
+fn finished_by_js(value: &finished_by::FinishedByValue) -> Js {
+    Js::object([("creatures".to_owned(), ids(&value.creatures)), ("objects".to_owned(), ids(&value.objects))])
+}
+
+fn reputation_reward_js(rewards: &reputation_reward::QuestReputationRewardValue) -> Js {
+    Js::Array(rewards.iter().map(|&(faction, amount)| Js::nums([faction, amount])).collect())
+}
+
+/// index.ts `factionSplitQuestValues`: the quest fields whose Alliance and Horde values differ, as
+/// one record per quest and faction.
+#[derive(Default)]
+struct FactionSplits {
+    alliance: IndexMap<i64, Record>,
+    horde: IndexMap<i64, Record>,
+}
+
+impl FactionSplits {
+    /// Adds `field` to the records of the quests whose factions decided on values that do not
+    /// `print_alike`.
+    fn add<R>(&mut self, field: &str, values: IndexMap<i64, FactionValues<R>>, print_alike: impl Fn(&R, &R) -> bool, js: impl Fn(&R) -> Js) {
+        for (quest_id, values) in values {
+            if !is_faction_split(&values, &print_alike) {
+                continue;
+            }
+            let (Some(alliance), Some(horde)) = (values.alliance, values.horde) else {
+                continue;
+            };
+            self.alliance.entry(quest_id).or_default().push((field.to_owned(), js(&alliance)));
+            self.horde.entry(quest_id).or_default().push((field.to_owned(), js(&horde)));
+        }
+    }
 }
 
 /// A quest's starters or finishers as exported: creatures and objects (starters also items).
@@ -159,7 +201,21 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     };
 
     let zone_or_sort = acc.zone_or_sort.aggregate();
-    let finished_by = only_defined(acc.finished_by.finish()?.merge(finished_by::merge)?);
+    // Each quest's factions, and for the quests above the Classic maximum the faction each session
+    // saw it as: their starters and finishers are merged once per faction too, for the Dynamic
+    // Corrections. Quests known from Classic already have their faction corrections in QuestieDB.
+    let (quest_factions, session_factions) = unzip(acc.quest_factions.finish()?.merge(|observations| {
+        let new_quest = observations[0].entity_id > max.quest;
+        (merge_quest_factions(observations), new_quest.then(|| SessionFactions::new(observations)))
+    })?);
+    let session_factions = only_defined(session_factions);
+    let by_faction = |id: i64| (id > max.quest).then(|| session_factions.get(&id));
+    let (finished_by, finished_by_factions) = unzip(acc.finished_by.finish()?.merge(|observations| {
+        let id = observations[0].entity_id;
+        let factions = by_faction(id).map(|factions| givers_by_faction(observations, factions, finished_by::merge));
+        (finished_by::merge(observations), factions)
+    })?);
+    let finished_by = only_defined(finished_by);
     // Quest turn-in POIs are spawns of the quest's single finisher: they join its spawn
     // observations, after those (TS `store.groups([key, extraKey])`), in fold order.
     let (mut npc_spawns, mut object_spawns) = (acc.npc_spawns, acc.object_spawns);
@@ -181,18 +237,18 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         .filter_map(|(quest_id, merged)| merged.map(|(xp, level)| (quest_id, level, xp)))
         .collect();
 
-    let (started_by, non_npc_starter) = unzip(
-        acc.started_by
-            .finish()?
-            .merge(|observations| (started_by::merge(observations), started_by::has_non_npc_starter(observations)))?,
-    );
+    let (started_by, started_by_factions) = unzip(acc.started_by.finish()?.merge(|observations| {
+        let id = observations[0].entity_id;
+        let factions = by_faction(id).map(|factions| givers_by_faction(observations, factions, started_by::merge));
+        ((started_by::merge(observations), started_by::has_non_npc_starter(observations)), factions)
+    })?);
+    let (started_by, non_npc_starter) = unzip(started_by);
     let started_by = only_defined(started_by);
     let (friendly_to_faction, npc_reactions) = unzip(
         acc.npc_friendly_to_faction
             .finish()?
             .merge(|observations| (friendly_to_faction::merge(observations), summarize_reactions(observations)))?,
     );
-    let quest_factions = acc.quest_factions.finish()?.merge(merge_quest_factions)?;
     let required_races = required_races(&started_by, &non_npc_starter, &npc_reactions, &quest_factions);
 
     // Forever reveals a quest's objectives in stages: the highest count two sessions saw.
@@ -277,21 +333,29 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             .map(|(zone, coordinates)| (*zone, coordinates.iter().map(|&(x, y)| [x, y]).collect()));
         Js::Array(vec![Js::str(&value.text), zone_coordinates(locations)])
     });
-    quests.field("startedBy", &started_by, |value| {
-        Js::object([
-            ("creatures".to_owned(), ids(&value.creatures)),
-            ("objects".to_owned(), ids(&value.objects)),
-            ("items".to_owned(), ids(&value.items)),
-        ])
-    });
+    quests.field("startedBy", &started_by, started_by_js);
     quests.field("requiredRaces", &required_races, |mask| Js::Num(*mask as f64));
-    quests.field("finishedBy", &finished_by, |value| {
-        Js::object([("creatures".to_owned(), ids(&value.creatures)), ("objects".to_owned(), ids(&value.objects))])
-    });
-    quests.field(
+    quests.field("finishedBy", &finished_by, finished_by_js);
+    let (reputation_reward, reputation_reward_factions) = unzip(acc.reputation_reward.finish()?.merge(|observations| {
+        let new_quest = observations[0].entity_id > max.quest;
+        (
+            reputation_reward::merge(observations),
+            new_quest.then(|| reputation_reward::merge_by_faction(observations)),
+        )
+    })?);
+    quests.field("reputationReward", &only_defined(reputation_reward), reputation_reward_js);
+
+    // Values that differ between Alliance and Horde go into Dynamic Corrections of each faction, in
+    // this order of fields. The static quest corrections leave them out, but the NPCs and objects
+    // keep both factions' relations.
+    let mut faction_splits = FactionSplits::default();
+    faction_splits.add("finishedBy", only_defined(finished_by_factions), |a, b| a == b, finished_by_js);
+    faction_splits.add("startedBy", only_defined(started_by_factions), |a, b| a == b, started_by_js);
+    faction_splits.add(
         "reputationReward",
-        &only_defined(acc.reputation_reward.finish()?.merge(reputation_reward::merge)?),
-        |rewards| Js::Array(rewards.iter().map(|&(faction, amount)| Js::nums([faction, amount])).collect()),
+        only_defined(reputation_reward_factions),
+        reputation_reward::print_alike,
+        reputation_reward_js,
     );
 
     // Quest givers and enders stand still, so they get a single spawn per zone.
@@ -386,6 +450,19 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         }
     }
     let (npc_relations, object_relations) = invert_quest_relations(&exported_relations);
+    let static_quests: Vec<(i64, Record)> = exported_quests
+        .into_iter()
+        .filter_map(|(id, record)| {
+            let kept: Record = match faction_splits.alliance.get(&id) {
+                Some(split) => record
+                    .into_iter()
+                    .filter(|(field, _)| !split.iter().any(|(split_field, _)| split_field == field))
+                    .collect(),
+                None => record,
+            };
+            (!kept.is_empty()).then_some((id, kept))
+        })
+        .collect();
 
     let exported_items: Vec<(i64, Record)> = items.below_max_dropped(max.item).into_iter().collect();
     let (lookups, lookup_items_missing) = finalize_lookups(&acc.lookups);
@@ -405,7 +482,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             ),
             (
                 "foreverQuestTraces.lua",
-                write_corrections("ForeverQuestTraces", "questKeys", &exported_quests, &header),
+                write_corrections("ForeverQuestTraces", "questKeys", &static_quests, &header),
             ),
             (
                 "foreverItemTraces.lua",
@@ -421,6 +498,16 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
                 ),
             ),
             ("xpDB-traces.lua", write_quest_xp(&quest_xp_rows, &header)),
+            (
+                "foreverQuestDynamicTraces.lua",
+                write_dynamic_corrections(
+                    "ForeverQuestDynamicTraces",
+                    "questKeys",
+                    &faction_splits.alliance.into_iter().collect::<Vec<_>>(),
+                    &faction_splits.horde.into_iter().collect::<Vec<_>>(),
+                    &header,
+                ),
+            ),
         ],
         lookups,
         items_missing_from_csv,
@@ -610,7 +697,9 @@ mod tests {
     use crate::observers::item::object_drops::ObjectDrop;
     use crate::observers::npc::friendly_to_faction::FactionReactionValue;
     use crate::observers::quest::finished_by::FinishedByFinisher;
+    use crate::observers::quest::givers::MIN_GIVER_SESSIONS;
     use crate::observers::quest::objectives::{ObjectiveKind, ObjectiveSlot};
+    use crate::observers::quest::reputation_reward::ReputationTurnInValue;
     use crate::observers::quest::started_by::StartedByStarter;
     use crate::observers::quest::trigger_end::QuestTriggerEndValue;
     use crate::observers::quest::turn_in_poi::TurnInPoiValue;
@@ -1065,5 +1154,81 @@ mod tests {
         // Once, though both the corrections and the enUS lookup miss it.
         assert_eq!(bundle.items_missing_from_csv, [999999]);
         assert!(item_lookup(&bundle, "enUS").contains("[999999] = \"Brand New Item\","));
+    }
+
+    /// The Craftsman's Writ of the faction-dependent tests: Alliance and Horde turn it in at
+    /// different NPCs and gain reputation with different factions.
+    const WRIT: i64 = 94212;
+
+    /// A session of a character of `faction` that turned in `quest` at `finisher` and gained 75
+    /// reputation with `reputation`.
+    fn turn_in(faction: Faction, finisher: i64, reputation: f64, quest: i64) -> StagedSession {
+        let turn_in = ReputationTurnInValue {
+            player_faction: faction,
+            gains: [(reputation, 75.0)].into(),
+            spillover: Default::default(),
+            capped: vec![],
+        };
+        StagedSession {
+            quest_factions: vec![obs(quest, faction)],
+            finished_by: vec![obs(quest, FinishedByFinisher::Creature(finisher))],
+            reputation_reward: vec![obs(quest, turn_in)],
+            ..StagedSession::default()
+        }
+    }
+
+    /// Enough turn-ins of one faction for its finisher to be exported.
+    fn turn_ins(faction: Faction, finisher: i64, reputation: f64, quest: i64) -> Vec<StagedSession> {
+        (0..MIN_GIVER_SESSIONS).map(|_| turn_in(faction, finisher, reputation, quest)).collect()
+    }
+
+    fn writ_turned_in(alliance: (i64, f64), horde: (i64, f64), quest: i64) -> Bundle {
+        let mut sessions = turn_ins(Faction::Alliance, alliance.0, alliance.1, quest);
+        sessions.extend(turn_ins(Faction::Horde, horde.0, horde.1, quest));
+        finalized(sessions)
+    }
+
+    #[test]
+    fn exports_values_that_differ_between_alliance_and_horde_as_dynamic_corrections_of_each_faction() {
+        let bundle = writ_turned_in((256390, 2566.0), (256386, 2587.0), WRIT);
+        let dynamic = module(&bundle, "foreverQuestDynamicTraces.lua");
+
+        assert!(dynamic.contains("function ForeverQuestDynamicTraces:LoadDynamic()"), "{dynamic}");
+        let horde = "    local questFixesHorde = {\n        [94212] = {\n            [questKeys.finishedBy] = {{256386}},\n            [questKeys.reputationReward] = {{2587,75}},\n";
+        let alliance = "    local questFixesAlliance = {\n        [94212] = {\n            [questKeys.finishedBy] = {{256390}},\n            [questKeys.reputationReward] = {{2566,75}},\n";
+        assert!(dynamic.contains(horde) && dynamic.contains(alliance), "{dynamic}");
+        assert_eq!(record(module(&bundle, "foreverQuestTraces.lua"), WRIT), None);
+        // The NPCs keep both finishers' quest relations.
+        let npcs = module(&bundle, "foreverNpcTraces.lua");
+        for npc in [256390, 256386] {
+            assert!(
+                npcs.contains(&format!("[{npc}] = {{\n            [npcKeys.questEnds_add] = {{{WRIT}}},")),
+                "{npcs}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_values_both_factions_agree_on_in_the_static_corrections() {
+        let agreed = writ_turned_in((256390, 2566.0), (256390, 2566.0), WRIT);
+        let quest = record(module(&agreed, "foreverQuestTraces.lua"), WRIT).expect("the writ's record");
+        assert!(quest.contains("[questKeys.finishedBy_add] = {{256390}},"), "{quest}");
+        assert!(quest.contains("[questKeys.reputationReward] = {{2566,75}},"), "{quest}");
+        assert_eq!(record(module(&agreed, "foreverQuestDynamicTraces.lua"), WRIT), None);
+
+        // Of a split quest, only the fields that differ move.
+        let split = writ_turned_in((256390, 2566.0), (256390, 2587.0), WRIT);
+        let quest = record(module(&split, "foreverQuestTraces.lua"), WRIT).expect("the writ's record");
+        assert!(quest.contains("[questKeys.finishedBy_add] = {{256390}},"), "{quest}");
+        assert!(!quest.contains("reputationReward"), "{quest}");
+        let dynamic = module(&split, "foreverQuestDynamicTraces.lua");
+        assert!(dynamic.contains("[questKeys.reputationReward] = {{2587,75}},"), "{dynamic}");
+        assert!(!dynamic.contains("questKeys.finishedBy"), "{dynamic}");
+    }
+
+    #[test]
+    fn exports_no_dynamic_corrections_of_quests_known_from_classic() {
+        let bundle = writ_turned_in((256390, 2566.0), (256386, 2587.0), 1393);
+        assert!(!module(&bundle, "foreverQuestDynamicTraces.lua").contains("[1393] = {"));
     }
 }

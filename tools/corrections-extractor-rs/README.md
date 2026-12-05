@@ -39,7 +39,7 @@ rclone sync ovhcloud-uk:intake-archive-bucket/packs ../../../trace-packs/packs \
 
 The key, the rclone remote and why the sync compares sizes are in trace-intake's [docs/dataset.md](https://github.com/Questie/trace-intake/blob/ovh-migration/docs/dataset.md#packs). The first sync is about 425 GiB (2026-12-05); the compactor adds about one pack an hour.
 
-The output files are those of the TypeScript tool: `forever{Npc,Quest,Item,Object}Traces.lua`, `xpDB-traces.lua`, `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`, which is written last and marks a complete run.
+The output files are those of the TypeScript tool: `forever{Npc,Quest,Item,Object}Traces.lua`, `foreverQuestDynamicTraces.lua`, `xpDB-traces.lua`, `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`, which is written last and marks a complete run.
 
 ## Parity with the TypeScript tool
 
