@@ -1121,20 +1121,49 @@ fn progress_match_strength(text: &str, npc_name: &str) -> Option<MatchStrength> 
 
 /// One session's observations reduced to what the merge reads: per quest, each slot once (the
 /// merge counts sessions per slot, so a slot seen again in the same session adds nothing), in
-/// the order first seen. All `observations` must come from one session.
+/// the order first seen, which gives a candidate the name of its first match. The merge takes an
+/// objective's text from its last progress match, so an index whose last progress slot was first
+/// seen before another of its progress slots gets it again at the end (a text that came back:
+/// A, B, A must read A). All `observations` must come from one session.
 pub fn per_session(observations: Vec<Observation<Vec<ObjectiveMatch>>>) -> Vec<Observation<Vec<ObjectiveSlot>>> {
-    let mut by_quest: IndexMap<i64, (Observation<()>, IndexSet<ObjectiveSlot>)> = IndexMap::new();
+    let mut by_quest: IndexMap<i64, SessionSlots> = IndexMap::new();
     for observation in observations {
-        let slots = observation.value.iter().filter_map(ObjectiveMatch::slot);
-        let (_, seen) = by_quest
-            .entry(observation.entity_id)
-            .or_insert_with(|| (observation.clone().map(|_| ()), IndexSet::new()));
-        seen.extend(slots);
+        let quest = by_quest.entry(observation.entity_id).or_insert_with(|| SessionSlots {
+            first: observation.clone().map(|_| ()),
+            seen: IndexSet::new(),
+            last_progress: IndexMap::new(),
+        });
+        for slot in observation.value.iter().filter_map(ObjectiveMatch::slot) {
+            let (index, progressed) = (slot.index, slot.progress.is_some());
+            let (position, _) = quest.seen.insert_full(slot);
+            if progressed {
+                quest.last_progress.insert(index, position);
+            }
+        }
     }
     by_quest
         .into_values()
-        .map(|(first, slots)| first.map(|()| slots.into_iter().collect()))
+        .map(|SessionSlots { first, seen, last_progress }| {
+            let mut slots: Vec<ObjectiveSlot> = seen.into_iter().collect();
+            let came_back: Vec<ObjectiveSlot> = last_progress
+                .into_iter()
+                .filter(|&(index, position)| slots[position + 1..].iter().any(|slot| slot.index == index && slot.progress.is_some()))
+                .map(|(_, position)| slots[position].clone())
+                .collect();
+            slots.extend(came_back);
+            first.map(|()| slots)
+        })
         .collect()
+}
+
+/// One quest's slots in one session, as per_session gathers them.
+struct SessionSlots {
+    /// The quest's first observation, whose session, time and confidence the result keeps.
+    first: Observation<()>,
+    /// In the order first seen.
+    seen: IndexSet<ObjectiveSlot>,
+    /// Objective index -> the position in `seen` of the progress slot seen there last.
+    last_progress: IndexMap<usize, usize>,
 }
 
 /// Share of the contributors who completed an objective that its progress matches must account
@@ -2575,6 +2604,30 @@ mod tests {
     }
 
     #[test]
+    fn per_session_keeps_the_text_of_an_objectives_last_progress_match() {
+        // Each of 5 sessions sees index 0 progress with Elrick, then with Pinto under another text,
+        // then with Elrick again: the objective is Elrick's talk objective, as its last text says.
+        let observations: Vec<Observation<Vec<ObjectiveSlot>>> = (1..=5)
+            .flat_map(|session| {
+                let at = |found: ObjectiveMatch, t: f64| Observation {
+                    entity_id: 33,
+                    value: vec![found],
+                    confidence: Confidence::Low,
+                    t,
+                    session: SessionId(session),
+                };
+                per_session(vec![
+                    at(by_progress("Elrick", "0/1 Speak with Elrick", 1.0, 0), 5.0),
+                    at(by_progress("Pinto", "0/1 Pinto Horse", 2.0, 0), 30.0),
+                    at(by_progress("Elrick", "1/1 Speak with Elrick", 1.0, 0), 60.0),
+                ])
+            })
+            .collect();
+        let merged = merged(&observations);
+        assert_eq!((merged.creatures, merged.creature_icons), (vec![1.0], vec![(1.0, CreatureIcon::Talk)]));
+    }
+
+    #[test]
     fn per_session_keeps_each_slot_of_a_quest_once_and_merges_alike() {
         let at = |entity_id: i64, matches: Vec<ObjectiveMatch>, t: f64| Observation {
             entity_id,
@@ -2594,7 +2647,7 @@ mod tests {
             reduced.iter().map(slots).collect::<Vec<_>>(),
             [(33, 1.0, vec![(0, 750.0), (1, 751.0), (1, 752.0)]), (44, 2.0, vec![(0, 900.0)])]
         );
-        // The merge cannot tell: it counts sessions per slot.
+        // The merge cannot tell: it counts sessions per slot (progress texts aside, see below).
         let quest_33: Vec<_> = observations
             .iter()
             .filter(|o| o.entity_id == 33)
