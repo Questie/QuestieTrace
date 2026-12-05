@@ -208,8 +208,15 @@ struct FactionSplits {
 
 impl FactionSplits {
     /// Adds `field` to the records of the quests whose factions decided on values that do not
-    /// `print_alike`.
-    fn add<R>(&mut self, field: &str, values: IndexMap<i64, FactionValues<R>>, print_alike: impl Fn(&R, &R) -> bool, js: impl Fn(&R) -> Js) {
+    /// `print_alike`, and returns those values: (quest, Alliance's, Horde's).
+    fn add<R>(
+        &mut self,
+        field: &str,
+        values: IndexMap<i64, FactionValues<R>>,
+        print_alike: impl Fn(&R, &R) -> bool,
+        js: impl Fn(&R) -> Js,
+    ) -> Vec<(i64, R, R)> {
+        let mut split = Vec::new();
         for (quest_id, values) in values {
             if !is_faction_split(&values, &print_alike) {
                 continue;
@@ -219,8 +226,47 @@ impl FactionSplits {
             };
             self.alliance.entry(quest_id).or_default().push((field.to_owned(), js(&alliance)));
             self.horde.entry(quest_id).or_default().push((field.to_owned(), js(&horde)));
+            split.push((quest_id, alliance, horde));
         }
+        split
     }
+}
+
+/// index.ts `withFactionGivers`: the exported quest relations with the starters and finishers of
+/// each faction's split values added, so NPCs and objects keep the relations of givers only one
+/// faction's sessions accept. Each side becomes the ascending union of all.
+fn with_faction_givers(
+    mut relations: IndexMap<i64, (Option<Relation>, Option<Relation>)>,
+    split_starters: &[(i64, started_by::StartedByValue, started_by::StartedByValue)],
+    split_finishers: &[(i64, finished_by::FinishedByValue, finished_by::FinishedByValue)],
+) -> IndexMap<i64, (Option<Relation>, Option<Relation>)> {
+    fn union(side: &mut Option<Relation>, givers: impl IntoIterator<Item = (Vec<i64>, Vec<i64>)>) {
+        let mut creatures: Vec<i64> = side.iter().flat_map(|relation| relation.creatures.iter().copied()).collect();
+        let mut objects: Vec<i64> = side.iter().flat_map(|relation| relation.objects.iter().copied()).collect();
+        let mut any = side.is_some();
+        for (giver_creatures, giver_objects) in givers {
+            any = true;
+            creatures.extend(giver_creatures);
+            objects.extend(giver_objects);
+        }
+        if !any {
+            return;
+        }
+        for ids in [&mut creatures, &mut objects] {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        *side = Some(Relation { creatures, objects });
+    }
+    for (quest_id, alliance, horde) in split_starters {
+        let (starts, _) = relations.entry(*quest_id).or_insert((None, None));
+        union(starts, [alliance, horde].map(|value| (value.creatures.clone(), value.objects.clone())));
+    }
+    for (quest_id, alliance, horde) in split_finishers {
+        let (_, ends) = relations.entry(*quest_id).or_insert((None, None));
+        union(ends, [alliance, horde].map(|value| (value.creatures.clone(), value.objects.clone())));
+    }
+    relations
 }
 
 /// index.ts `matchedObjectiveCount`: the objectives matched to an id, the reputation pair as one.
@@ -534,8 +580,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     // this order of fields. The static quest corrections leave them out, but the NPCs and objects
     // keep both factions' relations.
     let mut faction_splits = FactionSplits::default();
-    faction_splits.add("finishedBy", only_defined(finished_by_factions), |a, b| a == b, finished_by_js);
-    faction_splits.add("startedBy", only_defined(started_by_factions), |a, b| a == b, started_by_js);
+    let split_finishers = faction_splits.add("finishedBy", only_defined(finished_by_factions), |a, b| a == b, finished_by_js);
+    let split_starters = faction_splits.add("startedBy", only_defined(started_by_factions), |a, b| a == b, started_by_js);
     faction_splits.add(
         "reputationReward",
         only_defined(reputation_reward_factions),
@@ -641,6 +687,9 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             exported_relations.insert(id, (starts, ends));
         }
     }
+    // The static quest corrections leave split values out, but the NPCs and objects keep both
+    // factions' relations, also those of givers that only one faction's sessions accept.
+    let exported_relations = with_faction_givers(exported_relations, &split_starters, &split_finishers);
     let (npc_relations, object_relations) = invert_quest_relations(&exported_relations);
     let static_quests: Vec<(i64, Record)> = exported_quests
         .into_iter()
@@ -1590,6 +1639,19 @@ mod tests {
                 "{npcs}"
             );
         }
+    }
+
+    #[test]
+    fn keeps_the_quest_relation_of_a_finisher_only_its_own_factions_turn_ins_accept() {
+        // Too few of all turn-ins for the Horde finisher to pass the giver share of both factions
+        // together.
+        let mut sessions: Vec<StagedSession> = (0..1100).map(|_| turn_in(Faction::Alliance, 256390, 2566.0, WRIT)).collect();
+        sessions.extend(turn_ins(Faction::Horde, 256386, 2587.0, WRIT));
+        let npcs = module(&finalized(sessions), "foreverNpcTraces.lua").to_owned();
+        assert!(
+            npcs.contains(&format!("[256386] = {{\n            [npcKeys.questEnds_add] = {{{WRIT}}},")),
+            "{npcs}"
+        );
     }
 
     #[test]
