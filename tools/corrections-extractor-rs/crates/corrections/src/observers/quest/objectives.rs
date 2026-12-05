@@ -543,11 +543,20 @@ fn is_kill_objective(name: &str) -> bool {
             .any(|word| ends_with_whitespace_and(name, word))
 }
 
+/// Objectives that have the player watch something happen, which get the event icon like "Listen
+/// to": `/^(watch|observe|witness) /i`.
+fn is_watch_objective(name: &str) -> bool {
+    ["watch ", "observe ", "witness "].iter().any(|prefix| starts_with_ascii_ci(name, prefix))
+}
+
 /// The map icon of a creature matched by an objective's progress (TS merge `progressIcon`):
-/// "talk" or "event" for talk objectives, none for kills, "interact" for every other action
-/// ("Pinto Horse", "Brie found").
+/// "talk" or "event" for talk objectives, "event" for watching something, none for kills,
+/// "interact" for every other action ("Pinto Horse", "Brie found").
 fn progress_icon(text: &str) -> Option<CreatureIcon> {
     let name = js::trim(strip_objective_progress(text));
+    if is_watch_objective(name) {
+        return Some(CreatureIcon::Event);
+    }
     talk_objective_icon(name).or_else(|| (!is_kill_objective(name)).then_some(CreatureIcon::Interact))
 }
 
@@ -1714,6 +1723,8 @@ mod tests {
             ("Poultice Delivered to Maruke: 0/1", "Maruke", Some(CreatureIcon::Interact)),
             ("0/8 Scourge Invaders slain", "Scourge Invader", None),
             ("0/3 Destroy the Gnoll Tents", "Gnoll Tent", None),
+            ("0/1 Watch Ott craft the blade", "Ott", Some(CreatureIcon::Event)),
+            ("0/1 Witness the Stormpike Apocalypse", "Stormpike Apocalypse", Some(CreatureIcon::Event)),
         ];
         for (text, npc, icon) in cases {
             let merged = merge(&[obs(vec![by_progress(npc, text, 7.0, 0)], 1.0, 1)]);
