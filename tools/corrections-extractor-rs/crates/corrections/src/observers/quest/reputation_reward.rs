@@ -548,7 +548,7 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
         // Another amount that is no bonus contradicts the base when seen in enough sessions of its
         // own (sessions can see both, when they turned the quest in more than once).
         let contradicted = counted.iter().any(|(amount, sessions)| {
-            amount.0 != base && sessions.len() >= MIN_SESSIONS && sessions.len() as f64 > counted_sessions as f64 * (1.0 - MIN_AMOUNT_SHARE)
+            amount.0 != base && sessions.len() >= MIN_SESSIONS && ((counted_sessions - sessions.len()) as f64) < counted_sessions as f64 * MIN_AMOUNT_SHARE
         });
         if contradicted {
             continue;
@@ -1212,6 +1212,21 @@ mod tests {
         let mut observations: Vec<_> = (0..50).map(|session| vote(session, H, [(68.0, 100.0)], [])).collect();
         observations.extend([vote(50, H, [(68.0, 50.0)], []), vote(51, H, [(68.0, 50.0)], [])]);
         assert_eq!(merge(&observations), Some(vec![(68.0, 100.0)]));
+    }
+
+    #[test]
+    fn merge_keeps_the_base_amount_next_to_a_lower_one_seen_in_exactly_a_fifth_of_the_sessions() {
+        // Sessions 1 and 2 saw both amounts: 2 of 10 sessions saw 50, 10 of 10 saw 100.
+        let mut observations: Vec<_> = (0..10).map(|session| vote(session, H, [(68.0, 100.0)], [])).collect();
+        observations.extend([vote(1, H, [(68.0, 50.0)], []), vote(2, H, [(68.0, 50.0)], [])]);
+        assert_eq!(merge(&observations), Some(vec![(68.0, 100.0)]));
+    }
+
+    #[test]
+    fn merge_drops_the_base_amount_next_to_a_lower_one_seen_in_more_than_a_fifth_of_the_sessions() {
+        let mut observations: Vec<_> = (0..10).map(|session| vote(session, H, [(68.0, 100.0)], [])).collect();
+        observations.extend([1, 2, 3].map(|session| vote(session, H, [(68.0, 50.0)], [])));
+        assert_eq!(merge(&observations), None);
     }
 
     #[test]
