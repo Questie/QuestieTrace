@@ -1126,6 +1126,98 @@ describe("faction-dependent quest values", () => {
     expect(bundle.npcFixes).toContain("[256386] = {");
   });
 
+  it("should still split the finishers by faction when the Alliance's is ignored", () => {
+    const bundle = run([...sessions("A", 6110000, 2566), ...sessions("H", 256386, 2566)]);
+
+    for (const output of Object.values(bundle)) expect(JSON.stringify(output)).not.toContain("6110000");
+    expect(bundle.questFixes).not.toContain("256386");
+    expect(bundle.questDynamicFixes).toContain(["    local questFixesHorde = {", `        [${WRIT}] = {`, "            [questKeys.finishedBy] = {{256386}},"].join("\n"));
+    expect(bundle.questDynamicFixes).toContain(["    local questFixesAlliance = {", "    }"].join("\n"));
+  });
+
+  it("should still split the starters by faction when the Alliance's is ignored", () => {
+    const starterSessions = (faction: "A" | "H", starter: number): StagedSession[] =>
+      Array.from({ length: MIN_GIVER_SESSIONS }, (_, i) => {
+        const provenance = { session: `${faction}-start-${i}`, t: 1 };
+        return {
+          sessionKey: `${faction}-start-${i}`,
+          sessionTime: 100,
+          scalars: [],
+          observations: [
+            ["questFactions", [{ entityId: WRIT, value: faction, confidence: "high", provenance }]],
+            ["startedBy", [{ entityId: WRIT, value: { creatureId: starter }, confidence: "high", provenance }]],
+          ],
+        } satisfies StagedSession;
+      });
+    const bundle = run([...starterSessions("A", 6110000), ...starterSessions("H", 256386)]);
+
+    for (const output of Object.values(bundle)) expect(JSON.stringify(output)).not.toContain("6110000");
+    expect(bundle.questFixes).not.toContain("256386");
+    expect(bundle.questDynamicFixes).toContain(["    local questFixesHorde = {", `        [${WRIT}] = {`, "            [questKeys.startedBy] = {{256386}},"].join("\n"));
+  });
+
+  describe("finishers that are ignored", () => {
+    const finisherSessions = (finisher: { creatureId?: number; objectId?: number }, count: number, prefix: string): StagedSession[] =>
+      Array.from({ length: count }, (_, i) => {
+        const provenance = { session: `${prefix}-${i}`, t: 1 };
+        return {
+          sessionKey: `${prefix}-${i}`,
+          sessionTime: 100,
+          scalars: [],
+          observations: [
+            ["finishedBy", [{ entityId: WRIT, value: finisher, confidence: "high", provenance }]],
+            ["turnInPoi", [{ entityId: WRIT, value: { zoneID: 12, x: 43.79, y: 65.9 }, confidence: "high", provenance }]],
+          ],
+        } satisfies StagedSession;
+      });
+
+    it("should export nothing for a quest whose only finisher is an ignored NPC", () => {
+      const bundle = run(finisherSessions({ creatureId: 6110000 }, MIN_GIVER_SESSIONS, "npc"));
+
+      for (const output of Object.values(bundle)) expect(JSON.stringify(output)).not.toContain("6110000");
+    });
+
+    it("should export nothing for a quest whose only finisher is an ignored object", () => {
+      const bundle = run(finisherSessions({ objectId: 7983211 }, MIN_GIVER_SESSIONS, "object"));
+
+      for (const output of Object.values(bundle)) expect(JSON.stringify(output)).not.toContain("7983211");
+    });
+
+    it("should export a finisher the ignored one's many sessions would have left out", () => {
+      // 5 of 2,000 sessions is below MIN_GIVER_SHARE of the strongest giver, which the ignored one would be
+      const bundle = run([...finisherSessions({ creatureId: 6110000 }, 2000, "ignored"), ...finisherSessions({ creatureId: 256386 }, MIN_GIVER_SESSIONS, "real")]);
+
+      expect(bundle.questFixes).toContain("[questKeys.finishedBy_add] = {{256386}},");
+    });
+  });
+
+  describe("turn-in points of a quest with an ignored finisher", () => {
+    const poiSession = (sessionKey: string, finisher: number): StagedSession => {
+      const provenance = { session: sessionKey, t: 1 };
+      return {
+        sessionKey,
+        sessionTime: 100,
+        scalars: [],
+        observations: [
+          ["finishedBy", [{ entityId: WRIT, value: { creatureId: finisher }, confidence: "high", provenance }]],
+          ["turnInPoi", [{ entityId: WRIT, value: { zoneID: 12, x: 43.79, y: 65.9 }, confidence: "high", provenance }]],
+        ],
+      };
+    };
+    const poiSessions = (finisher: number) => Array.from({ length: MIN_GIVER_SESSIONS }, (_, i) => poiSession(`poi${finisher}-${i}`, finisher));
+
+    it("should place the turn-in point at the single finisher", () => {
+      expect(run(poiSessions(256386)).npcFixes).toContain("[npcKeys.spawns] = {[12]={{43.79,65.9}}}");
+    });
+
+    it("should not place it at the finisher left once the ignored one is removed, as there were two", () => {
+      const bundle = run([...poiSessions(6110000), ...poiSessions(256386)]);
+
+      expect(bundle.npcFixes).not.toContain("npcKeys.spawns");
+      expect(bundle.npcFixes).toContain("[256386] = {");
+    });
+  });
+
   it("should name the quests of the Dynamic Corrections in a comment", () => {
     const provenance = { session: "named", t: 1 };
     const named: StagedSession = {
