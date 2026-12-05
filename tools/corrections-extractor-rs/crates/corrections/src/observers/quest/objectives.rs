@@ -1251,17 +1251,6 @@ pub fn merge(
         if candidates.is_empty() {
             continue;
         }
-        // The progress matches must explain enough of the objective's completions, unless the
-        // objective names one of their NPCs.
-        let contributors = candidates.values().flat_map(|candidate| &candidate.contributors).collect::<HashSet<_>>().len();
-        let named = candidates.values().any(|candidate| names_npc(text, &candidate.name));
-        let too_few = match completed {
-            None => contributors < PROGRESS_MIN_CONTRIBUTORS,
-            Some(completed) => !named && (contributors as f64) < completed as f64 * PROGRESS_MIN_EXPLAINED,
-        };
-        if too_few {
-            continue;
-        }
         // NPCs standing among the ones the objective is about share fewer of its words (94888:
         // Rog'mar Scouts among the Farholde Scouts to rescue).
         let most_shared = candidates
@@ -1272,6 +1261,26 @@ pub fn merge(
         let (mut ranked, less_shared): (Candidates, Candidates) = candidates
             .into_iter()
             .partition(|(_, candidate)| shared_words(text, &candidate.name) == most_shared);
+        // An NPC the objective names is trusted however few completions it explains; one it does
+        // not must explain enough of them on its own.
+        if let Some(completed) = completed {
+            if ranked.iter().any(|(_, candidate)| names_npc(text, &candidate.name)) {
+                ranked.retain(|(_, candidate)| {
+                    names_npc(text, &candidate.name) || candidate.contributors.len() as f64 >= completed as f64 * PROGRESS_MIN_EXPLAINED
+                });
+            }
+        }
+        // The progress matches must explain enough of the objective's completions, unless the
+        // objective names one of their NPCs.
+        let contributors = ranked.iter().flat_map(|(_, candidate)| &candidate.contributors).collect::<HashSet<_>>().len();
+        let named = ranked.iter().any(|(_, candidate)| names_npc(text, &candidate.name));
+        let too_few = match completed {
+            None => contributors < PROGRESS_MIN_CONTRIBUTORS,
+            Some(completed) => !named && (contributors as f64) < completed as f64 * PROGRESS_MIN_EXPLAINED,
+        };
+        if too_few {
+            continue;
+        }
         let by_contributors =
             |a: &(Num, Candidate), b: &(Num, Candidate)| b.1.contributors.len().cmp(&a.1.contributors.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0));
         ranked.sort_by(by_contributors);
@@ -2185,6 +2194,19 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn does_not_let_an_npc_the_objective_does_not_name_pass_along_with_one_it_names() {
+        // Both share one word with the text, but only the agent is what it is about.
+        let text = "0/1 Find the Agent in Theramore";
+        let completions = HashMap::from([(text[4..].to_owned(), 460)]);
+        let quest = [
+            progressed(1.0, "Agent Smith", text, 10, 0, 0),
+            progressed(4979.0, "Theramore Guard", text, 7, 0, 100),
+        ]
+        .concat();
+        assert_eq!(merge(&quest, |session| ContributorId(session.0), &completions).creatures, [1.0]);
     }
 
     #[test]
