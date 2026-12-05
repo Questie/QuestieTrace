@@ -156,7 +156,7 @@ codec_enum!(SpawnToken {
     QuestPoi = 3,
     Loot = 4,
 });
-codec_enum!(CreatureIcon { Talk = 0, Event = 1 });
+codec_enum!(CreatureIcon { Talk = 0, Event = 1, Interact = 2 });
 codec_struct!(ObjectiveSlot { kind, index, id, value, icon });
 codec_struct!(QuestTriggerEndValue { text, locations });
 codec_struct!(ReputationTurnInValue {

@@ -620,12 +620,13 @@ mod tests {
     }
 
     #[test]
-    fn ignores_a_monster_objective_whose_name_matches_an_npc_the_mouse_was_over() {
+    fn does_not_count_npcs_only_under_the_mouse_as_seen() {
         let moused_over = json!({
             "UnitGUID": { "mouseover": stream([(8.0, json!("Creature-0-5208-0-7-299-000123"))]) },
             "UnitName": { "mouseover": stream([(8.0, packed(&[json!("Pouch thrown into the sea")]))]) },
         });
-        assert_eq!(observed(pouch_session(None, moused_over)), []);
+        let texts: Vec<String> = observed(pouch_session(None, moused_over)).into_iter().map(|o| o.1.text).collect();
+        assert_eq!(texts, ["Pouch thrown into the sea"]);
     }
 
     #[test]

@@ -65,23 +65,26 @@ pub struct ObjectiveMatch {
     pub value: Option<f64>,
     /// Position in the C_QuestLog.GetQuestObjectives result (0-based).
     pub index: usize,
-    /// Monster objectives completed by talking to the NPC: the map icon for it.
+    /// Monster objectives matched by their progress (see [`progress_matches`]): the map icon, none
+    /// for kills.
     pub icon: Option<CreatureIcon>,
 }
 
-/// The map icon of a creature matched by a talk objective.
+/// The map icon of a creature matched by its progress.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum CreatureIcon {
     Talk,
     Event,
+    Interact,
 }
 
 impl CreatureIcon {
-    /// As TS writes it: `"talk"`, `"event"`.
+    /// As TS writes it: `"talk"`, `"event"`, `"interact"`.
     pub fn name(self) -> &'static str {
         match self {
             CreatureIcon::Talk => "talk",
             CreatureIcon::Event => "event",
+            CreatureIcon::Interact => "interact",
         }
     }
 }
@@ -373,9 +376,9 @@ fn collect_link_evidence(session: &Session) -> Vec<Evidence> {
     evidence
 }
 
-/// Normalized names of the NPCs the player targeted, moused over or talked to in the session.
+/// Normalized names of the NPCs the player targeted or talked to in the session.
 pub(crate) fn observed_npc_names(session: &Session) -> HashSet<String> {
-    collect_unit_evidence(session, &["target", "npc", "questnpc", "mouseover"])
+    collect_unit_evidence(session)
         .into_iter()
         .filter(|evidence| evidence.kind == EvidenceKind::Npc)
         .map(|evidence| evidence.normalized_name)
@@ -394,9 +397,9 @@ pub(crate) fn monster_objective_names_npc(npc_names: &HashSet<String>, text: &st
 
 const UNIT_EVIDENCE_TOKENS: [&str; 3] = ["target", "npc", "questnpc"];
 
-fn collect_unit_evidence(session: &Session, tokens: &[&str]) -> Vec<Evidence> {
+fn collect_unit_evidence(session: &Session) -> Vec<Evidence> {
     let mut evidence = Vec::new();
-    for &token in tokens {
+    for token in UNIT_EVIDENCE_TOKENS {
         let Some(guid_stream) = get_stream(session, "UnitGUID", &[KeyRef::Str(token)]) else {
             continue;
         };
@@ -459,16 +462,28 @@ fn candidate_for_objective(kind: ObjectiveKind, name: &str, evidence: &[Evidence
     best.map(|(id, _)| id)
 }
 
-// Talk objectives are "monster" objectives credited by talking to an NPC, e.g. "0/1 Speak with
-// Elrick and learn more" or "0/1 Elder Mistpaw met". Their text is no NPC name. When it has the
-// full name (two or more words) of an NPC seen in the session before the completion ("Listen to
-// Rathiril Sunlance"), that NPC is matched: a quest giver can speak for a while after the quest
-// was accepted. Otherwise the NPC is the one the player had the mouse over (or targeted, or talked
-// to) right before the objective completed whose name shares the most words with the text. On real traces, that NPC is recorded
-// mostly within 8 seconds before the completion, but up to 20 seconds when the dialog was read.
-const TALK_TOKENS: [&str; 4] = ["mouseover", "target", "npc", "questnpc"];
-/// Longest time (seconds) between the NPC being seen and the talk objective completing.
-const TALK_WINDOW_SECONDS: f64 = 30.0;
+// Progress matches: "monster" objectives whose text names no NPC exactly, e.g. "0/1 Pinto Horse"
+// (the NPC is "Pinto"), "0/1 Speak with Elrick and learn more" or "0/5 Kodos Tamed" (two "Tamed
+// Kodo" NPCs). Each time such an objective progresses, the NPC the player interacted with since its
+// previous sample - targeted, talked to - whose name shares the most words with the text made it
+// progress. On real traces that NPC is the target within a few seconds before a kill or click, but
+// up to a minute before a talk objective completes, as the conversation comes right after the quest
+// was accepted. The mouse is not an interaction, so NPCs only under it never count. An NPC whose
+// full name (two or more words) the text has counts when seen any time before the progress ("Listen
+// to Rathiril Sunlance": he speaks for a while after giving the quest). Every NPC that made an
+// objective progress is kept; several of them are one objective credited by several NPCs.
+//
+// The map icon says what the player does: "talk" and "event" for talk objectives, "interact" for
+// other actions such as "Pinto Horse" or "Poultice Delivered to Maruke", none for kills.
+
+/// Unit tokens of an interaction: the mouse over an NPC is none.
+const INTERACTION_TOKENS: [&str; 3] = ["target", "npc", "questnpc"];
+/// How long (seconds) before the previous objective sample an interaction still counts: both are
+/// recorded in the same moment.
+const PREVIOUS_SAMPLE_SLACK_SECONDS: f64 = 1.0;
+/// How long (seconds) after the progress an interaction still counts: the dialog token is sampled
+/// in the same moment.
+const PROGRESS_SLACK_SECONDS: f64 = 1.0;
 const NAME_STOPWORDS: [&str; 3] = ["the", "of", "and"];
 
 /// Whether `s` starts with `prefix`, ASCII letters in either case. The TS patterns are ASCII
@@ -477,14 +492,29 @@ fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
+/// Whether `s` ends with whitespace followed by `word` (`/\s<word>$/i`).
+fn ends_with_whitespace_and(s: &str, word: &str) -> bool {
+    s.len() > word.len()
+        && s.as_bytes()[s.len() - word.len()..].eq_ignore_ascii_case(word.as_bytes())
+        && s[..s.len() - word.len()].chars().next_back().is_some_and(js::is_whitespace)
+}
+
+/// Whether `s` has whitespace, `word`, then whitespace or its end (`/\s<word>(\s|$)/i`).
+fn has_whitespace_word(s: &str, word: &str) -> bool {
+    s.char_indices().any(|(at, c)| {
+        let rest = &s[at + c.len_utf8()..];
+        js::is_whitespace(c) && starts_with_ascii_ci(rest, word) && rest[word.len()..].chars().next().is_none_or(js::is_whitespace)
+    })
+}
+
 /// The map icon of a talk objective (`TALK_OBJECTIVES`), or None when the objective text is no
 /// talk objective: `/^listen to /i` is an event, `/^(speak|talk) (with|to) |^report (back )?to
-/// |^meet |^return to |\smet$/i` a talk.
+/// |^meet |^return to |\smet(\s|$)|^(obtain|receive|recieve) instructions from /i` a talk.
 pub(crate) fn talk_objective_icon(name: &str) -> Option<CreatureIcon> {
     if starts_with_ascii_ci(name, "listen to ") {
         return Some(CreatureIcon::Event);
     }
-    const TALK_PREFIXES: [&str; 8] = [
+    const TALK_PREFIXES: [&str; 11] = [
         "speak with ",
         "speak to ",
         "talk with ",
@@ -493,43 +523,58 @@ pub(crate) fn talk_objective_icon(name: &str) -> Option<CreatureIcon> {
         "report back to ",
         "meet ",
         "return to ",
+        "obtain instructions from ",
+        "receive instructions from ",
+        "recieve instructions from ",
     ];
-    let met = name.len() >= 3
-        && name.as_bytes()[name.len() - 3..].eq_ignore_ascii_case(b"met")
-        && name[..name.len() - 3].chars().next_back().is_some_and(js::is_whitespace);
-    (met || TALK_PREFIXES.iter().any(|prefix| starts_with_ascii_ci(name, prefix))).then_some(CreatureIcon::Talk)
+    let talk = has_whitespace_word(name, "met") || TALK_PREFIXES.iter().any(|prefix| starts_with_ascii_ci(name, prefix));
+    talk.then_some(CreatureIcon::Talk)
+}
+
+/// `/^(kill|slay|destroy|defeat) |\s(slain|killed|destroyed|defeated)$/i`.
+fn is_kill_objective(name: &str) -> bool {
+    ["kill ", "slay ", "destroy ", "defeat "]
+        .iter()
+        .any(|prefix| starts_with_ascii_ci(name, prefix))
+        || ["slain", "killed", "destroyed", "defeated"]
+            .iter()
+            .any(|word| ends_with_whitespace_and(name, word))
+}
+
+/// The map icon of an objective matched by its progress: none for kills.
+fn progress_icon(name: &str) -> Option<CreatureIcon> {
+    talk_objective_icon(name).or_else(|| (!is_kill_objective(name)).then_some(CreatureIcon::Interact))
 }
 
 /// `/[^\p{L}'-]+/u`: what separates the words of a name.
 static WORD_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\p{L}'-]+").expect("a valid pattern"));
 
-/// The words of a name or text: lowercased, at least three UTF-16 units long, stopwords left out.
+/// The words of a name or text: lowercased, at least three UTF-16 units long, stopwords left out,
+/// and without a plural "s" ("Kodos" is "kodo").
 fn name_words(text: &str) -> Vec<String> {
     WORD_SEPARATOR
         .split(&text.to_lowercase())
         .filter(|word| word.encode_utf16().count() >= 3 && !NAME_STOPWORDS.contains(word))
-        .map(str::to_owned)
+        .map(|word| match word.strip_suffix('s') {
+            Some(singular) if word.encode_utf16().count() > 3 && !word.ends_with("ss") => singular.to_owned(),
+            _ => word.to_owned(),
+        })
         .collect()
 }
 
-/// The NPC a talk objective was matched to: its id and name, and the objective's icon.
-struct TalkMatch {
-    id: f64,
-    name: String,
-    icon: CreatureIcon,
-}
-
-/// An NPC recorded on one of the talk tokens, with when it was recorded.
+/// An NPC the player interacted with, with when it was recorded.
 struct NpcSighting {
     id: f64,
     name: String,
     t: f64,
+    /// Whether it was the target, which wins over the dialog tokens on a tie.
+    targeted: bool,
 }
 
-/// Every NPC recorded on the talk tokens in the session, token by token.
+/// Every NPC the player interacted with in the session, token by token.
 fn npc_sightings(session: &Session) -> Vec<NpcSighting> {
     let mut sightings = Vec::new();
-    for token in TALK_TOKENS {
+    for token in INTERACTION_TOKENS {
         for entry in get_stream(session, "UnitGUID", &[KeyRef::Str(token)]).unwrap_or(&[]) {
             let Some(guid) = entry_v(entry).and_then(Value::as_str) else { continue };
             let parsed = parse_guid(Some(guid));
@@ -541,7 +586,12 @@ fn npc_sightings(session: &Session) -> Vec<NpcSighting> {
             }
             let t = entry_t(entry);
             if let Some(name) = unit_name_at(session, token, t).filter(|name| !name.is_empty()) {
-                sightings.push(NpcSighting { id, name, t });
+                sightings.push(NpcSighting {
+                    id,
+                    name,
+                    t,
+                    targeted: token == "target",
+                });
             }
         }
     }
@@ -550,8 +600,8 @@ fn npc_sightings(session: &Session) -> Vec<NpcSighting> {
 
 /// The NPC with the longest name of two or more words that `text` has in full, among the sightings
 /// up to `until`; of NPCs sharing that name, the one seen last. One-word names ("Peasant", "Guard")
-/// are too generic to be matched without the time window.
-fn npc_named_in(sightings: &[NpcSighting], text: &str, until: f64) -> Option<(f64, String)> {
+/// are too generic to be matched outside the progress window.
+fn npc_named_in<'s>(sightings: &'s [NpcSighting], text: &str, until: f64) -> Option<&'s NpcSighting> {
     let normalized = format!(" {} ", name_words(text).join(" "));
     // (sighting, length of its name's words in UTF-16 units)
     let mut best: Option<(&NpcSighting, usize)> = None;
@@ -568,35 +618,51 @@ fn npc_named_in(sightings: &[NpcSighting], text: &str, until: f64) -> Option<(f6
             best = Some((sighting, length));
         }
     }
-    best.map(|(sighting, _)| (sighting.id, sighting.name.clone()))
+    best.map(|(sighting, _)| sighting)
 }
 
-/// The NPC seen between `from` and `to` whose name shares the most words with `text`; the latest
-/// on ties.
-fn talk_partner(sightings: &[NpcSighting], text: &str, from: f64, to: f64) -> Option<(f64, String)> {
+/// The NPC seen between `from` and `to` whose name shares the most words with `text`; the target,
+/// then the latest on ties.
+fn progress_partner<'s>(sightings: &'s [NpcSighting], text: &str, from: f64, to: f64) -> Option<&'s NpcSighting> {
     let text_words: HashSet<String> = name_words(text).into_iter().collect();
     let mut best: Option<(&NpcSighting, usize)> = None;
     for sighting in sightings {
         if sighting.t < from || sighting.t > to {
             continue;
         }
-        let score = name_words(&sighting.name).iter().filter(|word| text_words.contains(*word)).count();
+        let shared: HashSet<String> = name_words(&sighting.name).into_iter().filter(|word| text_words.contains(word)).collect();
+        let score = shared.len();
         if score == 0 {
             continue;
         }
-        if best.is_none_or(|(best, best_score)| score > best_score || (score == best_score && sighting.t > best.t)) {
+        let better = best.is_none_or(|(best, best_score)| {
+            score > best_score
+                || if score == best_score && sighting.targeted != best.targeted {
+                    sighting.targeted
+                } else {
+                    score == best_score && sighting.t > best.t
+                }
+        });
+        if better {
             best = Some((sighting, score));
         }
     }
-    best.map(|(sighting, _)| (sighting.id, sighting.name.clone()))
+    best.map(|(sighting, _)| sighting)
 }
 
-/// Talk objectives of one quest's objective stream, by their text without progress, matched at
-/// their completion.
-fn talk_objective_matches(session: &Session, stream: &[Value], sightings: &OnceCell<Vec<NpcSighting>>) -> HashMap<String, TalkMatch> {
-    let mut matches: HashMap<String, TalkMatch> = HashMap::new();
-    // Objective text -> (finished, t) of its previous sample.
-    let mut previous: HashMap<String, (bool, f64)> = HashMap::new();
+/// An NPC that made a monster objective progress, and the objective's icon.
+struct ProgressMatch {
+    id: f64,
+    name: String,
+    icon: Option<CreatureIcon>,
+}
+
+/// Per monster objective of one quest's objective stream (by its text without progress), the NPCs
+/// that made it progress.
+fn progress_matches(session: &Session, stream: &[Value], sightings: &OnceCell<Vec<NpcSighting>>) -> HashMap<String, Vec<ProgressMatch>> {
+    let mut matches: HashMap<String, Vec<ProgressMatch>> = HashMap::new();
+    // Objective text -> (fulfilled, t) of its previous sample.
+    let mut previous: HashMap<String, (f64, f64)> = HashMap::new();
     for entry in stream {
         let t = entry_t(entry);
         if locale_at(session, t).is_some_and(|locale| locale != "enUS") {
@@ -606,26 +672,32 @@ fn talk_objective_matches(session: &Session, stream: &[Value], sightings: &OnceC
             if objective.as_object().is_none() || objective.get("type").and_then(Value::as_str) != Some("monster") {
                 continue;
             }
-            if objective.get("numRequired").and_then(Value::as_num) != Some(1.0) {
-                continue;
-            }
             let Some(text) = objective.get("text").and_then(Value::as_str).filter(|text| !text.contains(REDACTED_NAME)) else {
                 continue;
             };
-            let name = js::trim(strip_objective_progress(text));
-            let Some(icon) = talk_objective_icon(name) else { continue };
-
             let finished = objective.get("finished").and_then(Value::as_bool) == Some(true);
-            let before = previous.insert(name.to_owned(), (finished, t));
-            let Some((false, before_t)) = before else { continue };
-            if !finished || matches.contains_key(name) {
+            let fulfilled = objective
+                .get("numFulfilled")
+                .and_then(Value::as_num)
+                .unwrap_or(if finished { 1.0 } else { 0.0 });
+            let name = js::trim(strip_objective_progress(text));
+            let before = previous.insert(name.to_owned(), (fulfilled, t));
+            let Some((before_fulfilled, before_t)) = before else { continue };
+            if name.is_empty() || fulfilled <= before_fulfilled {
                 continue;
             }
+
             let sightings = sightings.get_or_init(|| npc_sightings(session));
-            let partner =
-                npc_named_in(sightings, name, t + 1.0).or_else(|| talk_partner(sightings, name, js::max(&[before_t, t - TALK_WINDOW_SECONDS]), t + 1.0));
-            if let Some((id, partner)) = partner {
-                matches.insert(name.to_owned(), TalkMatch { id, name: partner, icon });
+            let partner = npc_named_in(sightings, name, t + PROGRESS_SLACK_SECONDS)
+                .or_else(|| progress_partner(sightings, name, before_t - PREVIOUS_SAMPLE_SLACK_SECONDS, t + PROGRESS_SLACK_SECONDS));
+            let Some(partner) = partner else { continue };
+            let found = matches.entry(name.to_owned()).or_default();
+            if !found.iter().any(|known| known.id == partner.id) {
+                found.push(ProgressMatch {
+                    id: partner.id,
+                    name: partner.name.clone(),
+                    icon: progress_icon(name),
+                });
             }
         }
     }
@@ -639,8 +711,9 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
     };
     // TS collects the evidence before this check; it is pure, so collecting after is the same.
     let item_evidence: Vec<Evidence> = collect_loot_evidence(session).into_iter().chain(collect_link_evidence(session)).collect();
-    let unit_evidence = collect_unit_evidence(session, &UNIT_EVIDENCE_TOKENS);
-    // Every NPC of the session, collected once, when a talk objective first completes.
+    let unit_evidence = collect_unit_evidence(session);
+    // Every NPC the player interacted with, collected once, when a monster objective first
+    // progresses.
     let sightings = OnceCell::new();
 
     for quest_id_key in param_keys(objectives_root) {
@@ -649,7 +722,7 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
             continue;
         }
         let stream = get_stream(session, OBJECTIVES, &[KeyRef::Str(&quest_id_key)]).unwrap_or(&[]);
-        let talk_matches = talk_objective_matches(session, stream, &sightings);
+        let npc_progress = progress_matches(session, stream, &sightings);
         for entry in stream {
             let t = entry_t(entry);
             // Older traces may not contain GetLocale: no locale is the legacy enUS default.
@@ -710,18 +783,18 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
                     });
                     continue;
                 }
-                let talk = (kind == ObjectiveKind::Monster)
-                    .then(|| talk_matches.get(js::trim(strip_objective_progress(text))))
-                    .flatten();
-                if let Some(talk) = talk {
+                if kind != ObjectiveKind::Monster {
+                    continue;
+                }
+                for progress in npc_progress.get(js::trim(strip_objective_progress(text))).into_iter().flatten() {
                     matches.push(ObjectiveMatch {
                         kind,
-                        name: talk.name.clone(),
+                        name: progress.name.clone(),
                         text: text.to_owned(),
-                        id: talk.id,
+                        id: progress.id,
                         value: None,
                         index,
-                        icon: Some(talk.icon),
+                        icon: progress.icon,
                     });
                 }
             }
@@ -882,120 +955,206 @@ mod tests {
         }
     }
 
-    /// A single-credit monster objective, `0/1` or `1/1` before `text`.
-    fn talk(text: &str, finished: bool) -> Json {
-        json!([{ "type": "monster", "text": format!("{}/1 {text}", u8::from(finished)), "finished": finished, "numRequired": 1 }])
+    /// One sample of a monster objective with `done` of `required` before `text`.
+    fn step(text: &str, done: u32, required: u32) -> Json {
+        json!({ "type": "monster", "text": format!("{done}/{required} {text}"), "finished": done == required, "numFulfilled": done, "numRequired": required })
     }
 
-    /// Quest 33's talk objective `text` completes at t=20; `units` are the NPCs the mouse was
-    /// over before, as (t, npc id, name). `samples` replaces the objective stream when given.
-    fn talk_session(text: &str, units: &[(f64, u32, &str)], samples: Option<&[(f64, bool)]>) -> Json {
-        let samples = samples.unwrap_or(&[(5.0, false), (20.0, true)]);
+    /// An NPC interacted with: (t, npc id, name, unit token).
+    type Unit<'a> = (f64, u32, &'a str, &'a str);
+
+    /// Quest 33's objective `text` goes from 0/1 at t=5 to 1/1 at t=20 (or through `samples`, one
+    /// every 15 seconds from t=5); `units` are the NPCs interacted with.
+    fn progress_session(text: &str, units: &[Unit], samples: Option<Vec<Json>>) -> Json {
+        let samples = samples.unwrap_or_else(|| vec![step(text, 0, 1), step(text, 1, 1)]);
+        let mut tokens: Vec<&str> = Vec::new();
+        for &(_, _, _, token) in units {
+            if !tokens.contains(&token) {
+                tokens.push(token);
+            }
+        }
+        let of_token = |token: &str| -> Vec<&Unit> { units.iter().filter(|unit| unit.3 == token).collect() };
+        let guids: serde_json::Map<String, Json> = tokens
+            .iter()
+            .map(|&token| {
+                (
+                    token.to_owned(),
+                    stream(
+                        of_token(token)
+                            .into_iter()
+                            .map(|&(t, id, _, _)| (t, json!(format!("Creature-0-5208-0-7-{id}-000123")))),
+                    ),
+                )
+            })
+            .collect();
+        let names: serde_json::Map<String, Json> = tokens
+            .iter()
+            .map(|&token| {
+                (
+                    token.to_owned(),
+                    stream(of_token(token).into_iter().map(|&(t, _, name, _)| (t, unit_name(name)))),
+                )
+            })
+            .collect();
         json!({
-            "C_QuestLog.GetQuestObjectives": { "33": stream(samples.iter().map(|&(t, finished)| (t, talk(text, finished)))) },
-            "UnitGUID": { "mouseover": stream(units.iter().map(|&(t, id, _)| (t, json!(format!("Creature-0-5208-0-7-{id}-000123"))))) },
-            "UnitName": { "mouseover": stream(units.iter().map(|&(t, _, name)| (t, unit_name(name)))) },
+            "C_QuestLog.GetQuestObjectives": { "33": stream(samples.into_iter().enumerate().map(|(i, sample)| (5.0 + 15.0 * i as f64, json!([sample])))) },
+            "UnitGUID": guids,
+            "UnitName": names,
         })
     }
 
-    fn talk_matches(functions: Json) -> Vec<Vec<ObjectiveMatch>> {
+    fn progress_matches_of(functions: Json) -> Vec<Vec<ObjectiveMatch>> {
         observed(functions).into_iter().map(|observation| observation.value).collect()
     }
 
+    /// The first match of the first observation, None without one.
+    fn first_match(functions: Json) -> Option<ObjectiveMatch> {
+        progress_matches_of(functions).into_iter().next()?.into_iter().next()
+    }
+
     #[test]
-    fn matches_a_talk_objective_to_the_npc_hovered_right_before_it_completed_with_the_talk_icon() {
+    fn matches_a_talk_objective_to_the_npc_targeted_right_before_it_completed_with_the_talk_icon() {
         let text = "Report to Shari Stilwell in Brill";
-        let functions = talk_session(text, &[(10.0, 1521, "Gretchen Dedmar"), (18.7, 246152, "Shari Stilwell")], None);
+        let functions = progress_session(
+            text,
+            &[(10.0, 1521, "Gretchen Dedmar", "target"), (19.6, 246152, "Shari Stilwell", "target")],
+            None,
+        );
         let talked = |prefix: &str| ObjectiveMatch {
             icon: Some(CreatureIcon::Talk),
             ..matched(ObjectiveKind::Monster, "Shari Stilwell", &format!("{prefix} {text}"), 246152.0, 0)
         };
-        assert_eq!(talk_matches(functions), [vec![talked("0/1")], vec![talked("1/1")]]);
+        assert_eq!(progress_matches_of(functions), [vec![talked("0/1")], vec![talked("1/1")]]);
     }
 
     #[test]
-    fn uses_the_event_icon_for_listen_objectives() {
-        let matches = talk_matches(talk_session("Listen to Illaya", &[(12.5, 251902, "Illaya Amberwind")], None));
+    fn matches_an_objective_named_differently_from_its_npc_with_the_interact_icon() {
+        // Quest 97045: the "Pinto Horse" objective progresses when the player interacts with "Pinto".
+        let units = [(19.6, 267678, "Pinto", "target"), (19.9, 267678, "Pinto", "npc")];
         assert_eq!(
-            matches[0],
-            [ObjectiveMatch {
-                icon: Some(CreatureIcon::Event),
-                ..matched(ObjectiveKind::Monster, "Illaya Amberwind", "0/1 Listen to Illaya", 251902.0, 0)
-            }]
+            first_match(progress_session("Pinto Horse", &units, None)),
+            Some(ObjectiveMatch {
+                icon: Some(CreatureIcon::Interact),
+                ..matched(ObjectiveKind::Monster, "Pinto", "0/1 Pinto Horse", 267678.0, 0)
+            })
         );
     }
 
     #[test]
-    fn matches_met_objectives_to_the_npc_whose_name_shares_the_most_words_with_the_text() {
-        let units = [
-            (17.0, 256650, "Elder Pinespeaker"),
-            (19.0, 256627, "Elder Mistpaw"),
-            (19.8, 249219, "Barkskin Den Watcher"),
+    fn gives_each_kind_of_objective_its_icon() {
+        let cases = [
+            ("Listen to Illaya", "Illaya Amberwind", CreatureIcon::Event),
+            ("Elder Mistpaw met", "Elder Mistpaw", CreatureIcon::Talk),
+            ("Veteran of the Third War met in Mount Hyjal", "Veteran of the Third War", CreatureIcon::Talk),
+            ("Obtain Instructions from Nazgrel", "Nazgrel", CreatureIcon::Talk),
+            ("Recieve Instructions from Randal Emerson", "Randal Emerson", CreatureIcon::Talk),
+            ("Poultice Delivered to Maruke", "Maruke", CreatureIcon::Interact),
+            ("Brie found", "Brie", CreatureIcon::Interact),
         ];
-        assert_eq!(talk_matches(talk_session("Elder Mistpaw met", &units, None))[0][0].id, 256627.0);
+        for (text, npc, icon) in cases {
+            let found = first_match(progress_session(text, &[(19.6, 1, npc, "target")], None)).map(|found| (found.id, found.icon));
+            assert_eq!(found, Some((1.0, Some(icon))), "{text}");
+        }
     }
 
     #[test]
-    fn does_not_match_a_talk_objective_whose_text_shares_no_name_word_with_the_hovered_npcs() {
+    fn gives_kill_objectives_no_icon_and_matches_the_plural_of_the_npcs_name() {
+        let tamed = first_match(progress_session("Kodos Tamed", &[(19.6, 4701, "Tamed Kodo", "npc")], None)).map(|found| (found.id, found.icon));
+        assert_eq!(tamed, Some((4701.0, Some(CreatureIcon::Interact))));
         assert_eq!(
-            talk_matches(talk_session("Speak with the worker", &[(19.0, 251320, "Peasant")], None)),
-            Vec::<Vec<ObjectiveMatch>>::new()
+            first_match(progress_session("Scourge Invaders slain", &[(19.6, 2, "Scourge Invader", "target")], None)),
+            Some(matched(ObjectiveKind::Monster, "Scourge Invader", "0/1 Scourge Invaders slain", 2.0, 0))
         );
+        // Only the plural joins these: "Murlocs" shares no other word with "Murloc".
+        let murlocs = first_match(progress_session("Murlocs slain", &[(19.6, 3, "Murloc", "target")], None)).map(|found| (found.id, found.icon));
+        assert_eq!(murlocs, Some((3.0, None)));
     }
 
     #[test]
-    fn does_not_match_npcs_hovered_more_than_30_seconds_before_the_objective_completed() {
+    fn matches_every_npc_that_made_the_objective_progress() {
+        let units = [(19.6, 4701, "Tamed Kodo", "npc"), (34.6, 4702, "Tamed Kodo", "npc")];
+        let samples = vec![step("Kodos Tamed", 0, 5), step("Kodos Tamed", 1, 5), step("Kodos Tamed", 2, 5)];
+        let matches = progress_matches_of(progress_session("Kodos Tamed", &units, Some(samples)));
+        assert_eq!(matches[0].iter().map(|found| found.id).collect::<Vec<_>>(), [4701.0, 4702.0]);
+    }
+
+    #[test]
+    fn ignores_npcs_only_under_the_mouse() {
+        let functions = progress_session("Pinto Horse", &[(19.6, 267678, "Pinto", "mouseover")], None);
+        assert_eq!(progress_matches_of(functions), Vec::<Vec<ObjectiveMatch>>::new());
+    }
+
+    #[test]
+    fn prefers_the_npc_whose_name_shares_the_most_words_with_the_text_then_the_target() {
+        let units = [
+            (17.0, 256650, "Elder Pinespeaker", "target"),
+            (19.8, 256627, "Elder Mistpaw", "npc"),
+            (19.9, 249219, "Barkskin Den Watcher", "target"),
+        ];
+        assert_eq!(
+            first_match(progress_session("Elder Mistpaw met", &units, None)).map(|found| found.id),
+            Some(256627.0)
+        );
+        let units = [(19.5, 1, "Pinto", "target"), (19.8, 2, "Pinto", "npc")];
+        assert_eq!(first_match(progress_session("Pinto Horse", &units, None)).map(|found| found.id), Some(1.0));
+    }
+
+    #[test]
+    fn does_not_match_an_objective_whose_text_shares_no_word_with_the_npcs_interacted_with() {
+        let functions = progress_session("Speak with the worker", &[(19.9, 251320, "Peasant", "npc")], None);
+        assert_eq!(progress_matches_of(functions), Vec::<Vec<ObjectiveMatch>>::new());
+    }
+
+    #[test]
+    fn matches_npcs_seen_since_the_previous_objective_sample_however_long_before_the_progress() {
+        // Quest 81765: Elrick is talked to right after accepting; the objective completes about 50
+        // seconds later.
         let text = "Speak with Elrick and learn more";
-        let functions = talk_session(text, &[(25.0, 221575, "Elrick Stormhand")], Some(&[(5.0, false), (60.0, true)]));
-        assert_eq!(talk_matches(functions), Vec::<Vec<ObjectiveMatch>>::new());
+        let units = [(4.9, 221575, "Elrick", "npc"), (60.5, 221656, "Stern-faced Bar Patron", "target")];
+        let mut functions = progress_session(text, &units, None);
+        functions["C_QuestLog.GetQuestObjectives"]["33"] = stream([(5.0, json!([step(text, 0, 1)])), (60.0, json!([step(text, 1, 1)]))]);
+        assert_eq!(first_match(functions).map(|found| found.id), Some(221575.0));
     }
 
     #[test]
-    fn does_not_match_npcs_hovered_before_the_previous_objective_sample() {
-        let text = "Speak with Elrick and learn more";
-        let functions = talk_session(text, &[(14.0, 221575, "Elrick Stormhand")], Some(&[(15.0, false), (20.0, true)]));
-        assert_eq!(talk_matches(functions), Vec::<Vec<ObjectiveMatch>>::new());
-    }
-
-    #[test]
-    fn prefers_the_npc_seen_last_when_several_share_as_many_words_with_the_text() {
-        let units = [(15.0, 1, "Talaanis Brightleaf"), (18.0, 2, "Talaanis Shadowsong")];
-        assert_eq!(talk_matches(talk_session("Speak with Talaanis", &units, None))[0][0].id, 2.0);
+    fn does_not_match_npcs_seen_more_than_a_second_before_the_previous_objective_sample() {
+        let functions = progress_session("Speak with Elrick and learn more", &[(3.5, 221575, "Elrick Stormhand", "target")], None);
+        assert_eq!(progress_matches_of(functions), Vec::<Vec<ObjectiveMatch>>::new());
     }
 
     #[test]
     fn matches_the_npc_whose_full_name_the_text_has_seen_anywhere_in_the_session() {
         // Rathiril gives the quest and speaks for about 40 seconds before the objective completes.
-        let matched = &talk_matches(talk_session("Listen to Rathiril Sunlance", &[(1.0, 251903, "Rathiril Sunlance")], None))[0][0];
-        assert_eq!((matched.id, matched.icon), (251903.0, Some(CreatureIcon::Event)));
+        let found = first_match(progress_session(
+            "Listen to Rathiril Sunlance",
+            &[(1.0, 251903, "Rathiril Sunlance", "npc")],
+            None,
+        ));
+        assert_eq!(found.map(|found| (found.id, found.icon)), Some((251903.0, Some(CreatureIcon::Event))));
     }
 
     #[test]
-    fn prefers_the_npc_whose_full_name_the_text_has_over_one_seen_closer_to_the_completion() {
-        let units = [(1.0, 246152, "Shari Stilwell"), (19.0, 2, "Brill Innkeeper")];
-        assert_eq!(talk_matches(talk_session("Report to Shari Stilwell in Brill", &units, None))[0][0].id, 246152.0);
+    fn prefers_the_npc_whose_full_name_the_text_has_over_one_seen_closer_to_the_progress() {
+        let units = [(1.0, 246152, "Shari Stilwell", "target"), (19.0, 2, "Brill Innkeeper", "target")];
+        let found = first_match(progress_session("Report to Shari Stilwell in Brill", &units, None));
+        assert_eq!(found.map(|found| found.id), Some(246152.0));
     }
 
     #[test]
-    fn takes_the_sighting_closest_before_the_completion_among_npcs_of_the_same_name() {
+    fn takes_the_latest_sighting_before_the_progress_among_npcs_of_the_same_full_name() {
         let units = [
-            (1.0, 10181, "Lady Sylvanas Windrunner"),
-            (3.0, 999, "Lady Sylvanas Windrunner"),
-            (25.0, 1, "Lady Sylvanas Windrunner"),
+            (1.0, 10181, "Lady Sylvanas Windrunner", "target"),
+            (3.0, 999, "Lady Sylvanas Windrunner", "target"),
+            (25.0, 1, "Lady Sylvanas Windrunner", "target"),
         ];
-        assert_eq!(talk_matches(talk_session("Speak with Lady Sylvanas Windrunner", &units, None))[0][0].id, 999.0);
+        let found = first_match(progress_session("Speak with Lady Sylvanas Windrunner", &units, None));
+        assert_eq!(found.map(|found| found.id), Some(999.0));
     }
 
     #[test]
-    fn only_matches_one_word_names_seen_right_before_the_completion() {
-        let functions = talk_session("Speak with the Peasant", &[(1.0, 251320, "Peasant")], None);
-        assert_eq!(talk_matches(functions), Vec::<Vec<ObjectiveMatch>>::new());
-    }
-
-    #[test]
-    fn does_not_treat_objectives_with_other_verbs_as_talk_objectives() {
-        let functions = talk_session("Obtain Instructions from Nazgrel", &[(19.0, 3230, "Nazgrel")], None);
-        assert_eq!(talk_matches(functions), Vec::<Vec<ObjectiveMatch>>::new());
+    fn only_matches_one_word_names_between_the_previous_sample_and_the_progress() {
+        let functions = progress_session("Speak with the Peasant", &[(1.0, 251320, "Peasant", "target")], None);
+        assert_eq!(progress_matches_of(functions), Vec::<Vec<ObjectiveMatch>>::new());
     }
 
     /// The first matches of a session that reads `text` as quest 92743's one reputation objective.
