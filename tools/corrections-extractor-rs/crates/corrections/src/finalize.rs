@@ -543,7 +543,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     // The order of the field calls is the order of the fields in the Lua output (TS: the order of
     // the QuestFacts / NpcFacts / ... object literals in extract/index.ts).
     let mut quests = Records::default();
-    quests.field("name", &acc.quest_name.aggregate_newest(), |name| Js::str(name));
+    let quest_names = acc.quest_name.aggregate_newest();
+    quests.field("name", &quest_names, |name| Js::str(name));
     quests.field("questLevel", &quest_level, |level| Js::Num(level.0));
     quests.field("requiredLevel", &required_level, |level| Js::Num(*level));
     quests.field("zoneOrSort", &zone_or_sort, |zone| Js::Num(zone.0));
@@ -729,6 +730,11 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         })
         .collect();
 
+    let dynamic_quest_names: HashMap<i64, String> = faction_splits
+        .alliance
+        .keys()
+        .filter_map(|id| Some((*id, quest_names.get(id)?.clone())))
+        .collect();
     let exported_items: Vec<(i64, Record)> = items.below_max_dropped(max.item).into_iter().collect();
     let (lookups, lookup_items_missing) = finalize_lookups(&acc.lookups);
     let items_missing_from_csv = merge_items_missing_from_csv(
@@ -771,6 +777,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
                     &faction_splits.alliance.into_iter().collect::<Vec<_>>(),
                     &faction_splits.horde.into_iter().collect::<Vec<_>>(),
                     &header,
+                    &dynamic_quest_names,
                 ),
             ),
             ("killCredit-review.json", kill_credit_review(&static_quests, &quest_objectives)),
@@ -1694,6 +1701,18 @@ mod tests {
             npcs.contains(&format!("[256386] = {{\n            [npcKeys.questEnds_add] = {{{WRIT}}},")),
             "{npcs}"
         );
+    }
+
+    #[test]
+    fn names_the_quests_of_the_dynamic_corrections_in_a_comment() {
+        let mut sessions = turn_ins(Faction::Alliance, 256390, 2566.0, WRIT);
+        sessions.extend(turn_ins(Faction::Horde, 256386, 2587.0, WRIT));
+        sessions.push(StagedSession {
+            quest_name: SessionScalars::new(vec![obs(WRIT, "Craftsman's Writ".to_owned())]),
+            ..StagedSession::default()
+        });
+        let dynamic = module(&finalized(sessions), "foreverQuestDynamicTraces.lua").to_owned();
+        assert!(dynamic.contains(&format!("[{WRIT}] = {{ -- Craftsman's Writ\n")), "{dynamic}");
     }
 
     #[test]

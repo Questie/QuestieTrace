@@ -4,7 +4,8 @@
 //! The TS writers render JS values, so records are handed over as [`Js`] values in exactly the
 //! shape TS builds; [`Js::object`] keeps JS property order.
 
-use crate::js::format_number;
+use crate::js::{self, format_number};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// A JS value as the TS writers see it.
@@ -203,7 +204,7 @@ pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record
     lines.push(format!("    local {keys_local} = QuestieDB.{keys_local}"));
     lines.push(String::new());
     lines.push("    return {".into());
-    lines.extend(render_records(records, keys_local, questie_field_name));
+    lines.extend(render_records(records, keys_local, questie_field_name, &HashMap::new()));
     lines.push("    }".into());
     lines.push("end".into());
     lines.join("\n")
@@ -214,7 +215,16 @@ pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record
 /// Alliance and Horde (see `observers/quest/faction_split.rs`). Unlike the static module, fields
 /// keep their plain names: a faction's value replaces the base value instead of adding to it, which
 /// would keep the other faction's NPCs.
-pub fn write_dynamic_corrections(module: &str, keys_local: &str, alliance: &[(i64, Record)], horde: &[(i64, Record)], header: &Header) -> String {
+/// `names` are the quests' names, written as a comment after each quest's id like in manual
+/// corrections.
+pub fn write_dynamic_corrections(
+    module: &str,
+    keys_local: &str,
+    alliance: &[(i64, Record)],
+    horde: &[(i64, Record)],
+    header: &Header,
+    names: &HashMap<i64, String>,
+) -> String {
     fn plain_field_name(field: &str) -> &str {
         field
     }
@@ -232,11 +242,11 @@ pub fn write_dynamic_corrections(module: &str, keys_local: &str, alliance: &[(i6
     lines.push(format!("    local {keys_local} = QuestieDB.{keys_local}"));
     lines.push(String::new());
     lines.push("    local questFixesHorde = {".into());
-    lines.extend(render_records(horde, keys_local, plain_field_name));
+    lines.extend(render_records(horde, keys_local, plain_field_name, names));
     lines.push("    }".into());
     lines.push(String::new());
     lines.push("    local questFixesAlliance = {".into());
-    lines.extend(render_records(alliance, keys_local, plain_field_name));
+    lines.extend(render_records(alliance, keys_local, plain_field_name, names));
     lines.push("    }".into());
     lines.push(String::new());
     lines.push("    if UnitFactionGroup(\"Player\") == \"Horde\" then".into());
@@ -250,7 +260,8 @@ pub fn write_dynamic_corrections(module: &str, keys_local: &str, alliance: &[(i6
 
 /// corrections-writer.ts `renderRecords`: the `[id] = { [keys.field] = value, ... },` lines of
 /// `records` in ascending id order, with each field named by `field_name`.
-fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&str) -> &str) -> Vec<String> {
+/// `names` of the entities are written as a comment after their id, on one line.
+fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&str) -> &str, names: &HashMap<i64, String>) -> Vec<String> {
     let mut lines = Vec::new();
     let mut sorted: Vec<&(i64, Record)> = records.iter().collect();
     sorted.sort_by_key(|(id, _)| *id);
@@ -258,7 +269,14 @@ fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&s
         if record.is_empty() {
             continue;
         }
-        lines.push(format!("        [{id}] = {{"));
+        // `name.replace(/\s+/g, " ").trim()`.
+        let name = names
+            .get(id)
+            .map(|name| name.split(js::is_whitespace).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" "));
+        match name.filter(|name| !name.is_empty()) {
+            Some(name) => lines.push(format!("        [{id}] = {{ -- {name}")),
+            None => lines.push(format!("        [{id}] = {{")),
+        }
         for (field, value) in record {
             if is_field_excluded(field) {
                 continue;
@@ -507,6 +525,7 @@ mod tests {
             &[(94212, record(2566.0, 256390.0))],
             &[(94212, record(2587.0, 256386.0))],
             &HEADER,
+            &HashMap::new(),
         );
 
         let expected = [
@@ -576,6 +595,21 @@ mod tests {
         let lua = quest_lua(&[(92646, record(vec![("objectives", Js::object([])), ("questLevel", Js::Num(12.0))]))]);
         assert!(!lua.contains("questKeys.objectives"), "{lua}");
         assert!(lua.contains("[questKeys.questLevel] = 12,"), "{lua}");
+    }
+
+    #[test]
+    fn names_each_dynamic_quest_in_a_comment_as_manual_corrections_do() {
+        let reward = |faction: f64| -> Record { vec![("reputationReward".to_owned(), Js::Array(vec![Js::nums([faction, 75.0])]))] };
+        let names = HashMap::from([(94212, "Craftsman's Writ - Copper Bars\nnot a line ".to_owned())]);
+        let lua = write_dynamic_corrections(
+            "ForeverQuestDynamicTraces",
+            "questKeys",
+            &[(94212, reward(2566.0))],
+            &[(94212, reward(2587.0))],
+            &HEADER,
+            &names,
+        );
+        assert_eq!(lua.matches("[94212] = { -- Craftsman's Writ - Copper Bars not a line\n").count(), 2, "{lua}");
     }
 
     #[test]
