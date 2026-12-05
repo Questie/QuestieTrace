@@ -55,9 +55,8 @@ function parseKey(key: string): [raceId: number, classId: number] {
 /**
  * @param sightings the races and classes of the characters that saw the quest
  * @param played the characters played of every race and class, whose classes together mean every class
- * @param minExpected sightings of a race expected, and not seen, to leave it out (backtests try others)
  */
-export function mergeCharacterRequirements(sightings: CharacterCounts, played: CharacterCounts, minExpected = MIN_EXPECTED_SIGHTINGS): CharacterRequirements {
+export function mergeCharacterRequirements(sightings: CharacterCounts, played: CharacterCounts): CharacterRequirements {
   const races = new Set<number>();
   const classes = new Set<number>();
   let characters = 0;
@@ -89,7 +88,7 @@ export function mergeCharacterRequirements(sightings: CharacterCounts, played: C
   const poolTotal = [...playedOf.values()].reduce((sum, count) => sum + count, 0);
   const kept = pool.filter((raceId) => {
     const share = poolTotal > 0 ? playedOf.get(raceId)! / poolTotal : 0;
-    return races.has(raceId) || poolTotal === 0 || (share > 0 && characters * share < minExpected);
+    return races.has(raceId) || poolTotal === 0 || (share > 0 && characters * share < MIN_EXPECTED_SIGHTINGS);
   });
 
   if (alliance && horde && !kept.every((raceId) => SKYBORNE.has(raceId))) return { requiredRaces: 0, requiredClasses };
