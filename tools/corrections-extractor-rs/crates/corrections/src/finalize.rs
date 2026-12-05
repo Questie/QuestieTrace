@@ -129,6 +129,11 @@ impl FactionSplits {
     }
 }
 
+/// index.ts `matchedObjectiveCount`: the objectives matched to an id, the reputation pair as one.
+fn matched_objective_count(value: &objectives::QuestObjectivesValue) -> usize {
+    value.creatures.len() + value.objects.len() + value.items.len() + usize::from(value.reputation.is_some())
+}
+
 /// A quest's starters or finishers as exported: creatures and objects (starters also items).
 struct Relation {
     creatures: Vec<i64>,
@@ -256,7 +261,14 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
 
     // Forever reveals a quest's objectives in stages: the highest count two sessions saw.
     let objective_count = acc.objective_count.aggregate_highest();
-    let merged_objectives: IndexMap<i64, objectives::QuestObjectivesValue> = acc.objectives.finish()?.merge(objectives::merge)?;
+    // Objectives left without any objective (every match of the quest was rejected) are dropped.
+    let merged_objectives: IndexMap<i64, objectives::QuestObjectivesValue> = acc
+        .objectives
+        .finish()?
+        .merge(objectives::merge)?
+        .into_iter()
+        .filter(|(_, value)| matched_objective_count(value) > 0)
+        .collect();
     // Each triggerEnd with the highest confidence of its observations; a merge that exports
     // nothing leaves the quest out.
     let merged_trigger_ends: IndexMap<i64, (trigger_end::QuestTriggerEndValue, Confidence)> = acc
@@ -277,9 +289,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     // is left, the quest cannot be told completely, so neither is exported.
     let is_credit = |id: &i64| merged_trigger_ends.get(id).is_some_and(|(_, confidence)| *confidence == Confidence::Medium);
     let covers = |id: &i64, credit: bool| {
-        let matched = merged_objectives.get(id).map_or(0, |value| {
-            value.creatures.len() + value.objects.len() + value.items.len() + usize::from(value.reputation.is_some())
-        });
+        let matched = merged_objectives.get(id).map_or(0, matched_objective_count);
         objective_count.get(id) == Some(&Num((matched + usize::from(credit)) as f64))
     };
     let quest_objectives: IndexMap<i64, objectives::QuestObjectivesValue> = merged_objectives
@@ -682,7 +692,7 @@ mod tests {
     use crate::observers::item::object_drops::ObjectDrop;
     use crate::observers::quest::finished_by::FinishedByFinisher;
     use crate::observers::quest::givers::MIN_GIVER_SESSIONS;
-    use crate::observers::quest::objectives::{ObjectiveKind, ObjectiveSlot};
+    use crate::observers::quest::objectives::{ObjectiveKind, ObjectiveMatch, ObjectiveSlot};
     use crate::observers::quest::reputation_reward::ReputationTurnInValue;
     use crate::observers::quest::started_by::StartedByStarter;
     use crate::observers::quest::trigger_end::QuestTriggerEndValue;
@@ -839,6 +849,26 @@ mod tests {
         let spawns = finisher.lines().find(|line| line.contains("[npcKeys.spawns]")).expect("spawns");
         assert!(spawns.contains("[1519]={{45.5,60.25}}"), "{finisher}");
         assert!(!spawns.contains("[12]="), "{finisher}");
+    }
+
+    #[test]
+    fn exports_only_the_trigger_end_when_the_merge_rejects_the_npc_the_objective_progressed_with() {
+        // "Tarantula Egg destroyed" while a Greater Tarantula was targeted: the egg is meant, not
+        // the spider.
+        let rejected = ObjectiveMatch {
+            kind: ObjectiveKind::Monster,
+            name: "Greater Tarantula".into(),
+            text: "0/1 Tarantula Egg destroyed".into(),
+            id: 505.0,
+            value: None,
+            index: 0,
+            progress: true,
+        };
+        let mut session = credit_session(1.0, vec![]);
+        session.objectives = objectives::per_session(vec![obs(QUEST, vec![rejected])]);
+        let quest = record(module(&finalized(vec![session]), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(!quest.contains("questKeys.objectives"), "{quest}");
+        assert!(quest.contains("[questKeys.triggerEnd] = {\"Defias Thug\""), "{quest}");
     }
 
     // describe("requiredRaces and requiredClasses")

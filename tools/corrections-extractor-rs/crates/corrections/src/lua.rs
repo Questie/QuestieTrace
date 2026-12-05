@@ -264,7 +264,11 @@ fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&s
                 continue;
             }
             let rendered = match (field.as_str(), value) {
-                ("objectives", Js::Object(entries)) => render_objectives(entries),
+                // An objectives table without any objective is never written.
+                ("objectives", Js::Object(entries)) => match render_objectives(entries) {
+                    Some(rendered) => rendered,
+                    None => continue,
+                },
                 _ => lua_value(value),
             };
             lines.push(format!("            [{keys_local}.{}] = {rendered},", field_name(field)));
@@ -279,7 +283,7 @@ fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&s
 /// (reputation) is a single `{faction, value}` pair, not a list of ids. Creatures matched by talk
 /// objectives carry a map icon (`creatureIcons`, by id): `{id,nil,Questie.ICON_TYPE_TALK}` (or
 /// `_EVENT`).
-fn render_objectives(entries: &[(String, Js)]) -> String {
+fn render_objectives(entries: &[(String, Js)]) -> Option<String> {
     let position = |index: &str| -> Option<&Js> { entries.iter().find(|(k, _)| k == index).map(|(_, v)| v).filter(|v| !matches!(v, Js::Null)) };
     let icons: &[(String, Js)] = match position("creatureIcons") {
         Some(Js::Object(icons)) => icons,
@@ -295,6 +299,9 @@ fn render_objectives(entries: &[(String, Js)]) -> String {
         }
     };
     let mut positions: Vec<Option<&Js>> = vec![position("1"), position("2"), position("3"), position("4")];
+    if positions.iter().all(Option::is_none) {
+        return None;
+    }
     while positions.len() > 1 && positions.last().is_some_and(Option::is_none) {
         positions.pop();
     }
@@ -308,7 +315,7 @@ fn render_objectives(entries: &[(String, Js)]) -> String {
             Some(other) => lua_value(other),
         })
         .collect();
-    format!("{{{}}}", rendered.join(","))
+    Some(format!("{{{}}}", rendered.join(",")))
 }
 
 /// The l10n table a lookup module fills.
@@ -520,6 +527,13 @@ mod tests {
             "end",
         ];
         assert_eq!(lua, expected.join("\n"));
+    }
+
+    #[test]
+    fn does_not_render_objectives_without_any_objective() {
+        let lua = quest_lua(&[(92646, record(vec![("objectives", Js::object([])), ("questLevel", Js::Num(12.0))]))]);
+        assert!(!lua.contains("questKeys.objectives"), "{lua}");
+        assert!(lua.contains("[questKeys.questLevel] = 12,"), "{lua}");
     }
 
     #[test]
