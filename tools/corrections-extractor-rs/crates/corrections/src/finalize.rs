@@ -71,12 +71,105 @@ fn zone_coordinates(zones: impl IntoIterator<Item = (f64, Vec<[f64; 2]>)>) -> Js
 
 /// NPCs that can be spawned anywhere in the world, so their spawns and zoneID are never exported
 /// (TS emit/npc.ts).
-const SPAWN_ANYWHERE_NPC_IDS: [i64; 1] = [
+const SPAWN_ANYWHERE_NPC_IDS: [i64; 5] = [
     271929, // Shen'dorei Windwell
+    // Profession NPCs players place
+    242498, // Engineering, tier 1
+    254695, // Engineering, tier 2
+    259224, // Mining, tier 2
+    260105, // Herbalism, tier 3
 ];
 
-fn without_spawn_anywhere<T>(values: IndexMap<i64, T>) -> IndexMap<i64, T> {
-    values.into_iter().filter(|(id, _)| !SPAWN_ANYWHERE_NPC_IDS.contains(id)).collect()
+/// Objects that can be placed anywhere in the world, so their spawns and zoneID are never exported
+/// (TS emit/object.ts).
+const SPAWN_ANYWHERE_OBJECT_IDS: [i64; 80] = [
+    // Profession objects players place
+    651953, // First Aid, tier 1
+    612091, // First Aid, tier 2
+    612110, // First Aid, tier 4
+    529161, // Cooking, tier 1
+    630660, // Cooking, tier 2
+    612073, // Cooking, tier 2
+    650137, // Cooking, tier 3
+    612132, // Cooking, tier 4
+    651954, // Fishing, tier 1
+    612090, // Fishing, tier 2
+    612092, // Fishing, tier 3
+    651948, // Alchemy, tier 1
+    612120, // Alchemy, tier 2
+    612139, // Alchemy, tier 3
+    528996, // Leatherworking, tier 1
+    612122, // Leatherworking, tier 2
+    612140, // Leatherworking, tier 3
+    651952, // Enchanting, tier 1
+    612130, // Enchanting, tier 2
+    612143, // Enchanting, tier 3
+    612145, // Engineering, tier 3
+    612350, // Tailoring, tier 1
+    612351, // Tailoring, tier 1
+    612123, // Tailoring, tier 2
+    612142, // Tailoring, tier 4
+    651950, // Blacksmithing, tier 1
+    612125, // Blacksmithing, tier 2
+    612136, // Blacksmithing, tier 3
+    651956, // Mining, tier 1
+    612134, // Mining, tier 3
+    612275, // Skinning, tier 1
+    612088, // Skinning, tier 2
+    612082, // Skinning, tier 3
+    651955, // Herbalism, tier 1
+    612087, // Herbalism, tier 2
+    // Herbs players plant
+    657380, // Silverleaf
+    657382, // Peacebloom
+    657383, // Earthroot
+    657384, // Mageroyal
+    657385, // Briarthorn
+    657386, // Bruiseweed
+    657387, // Wild Steelbloom
+    657388, // Kingsblood
+    657389, // Grave Moss
+    657390, // Liferoot
+    657391, // Fadeleaf
+    657392, // Khadgar's Whisker
+    657393, // Wintersbite
+    657394, // Stranglekelp
+    657395, // Firebloom
+    657396, // Purple Lotus
+    657397, // Goldthorn
+    657398, // Arthas' Tears
+    657399, // Sungrass
+    657400, // Blindweed
+    657401, // Ghost Mushroom
+    657402, // Gromsblood
+    657403, // Golden Sansam
+    657404, // Dreamfoil
+    657405, // Mountain Silversage
+    657406, // Icecap
+    657408, // Plaguebloom
+    657409, // Black Lotus
+    657410, // Demonsage
+    657411, // Marefoil
+    657454, // Wilted Peacebloom
+    657455, // Stunted Silverleaf
+    657456, // Peacebloom
+    657457, // Silverleaf
+    657458, // Earthroot
+    657459, // Mageroyal
+    657460, // Briarthorn
+    657461, // Bruiseweed
+    657462, // Sungrass
+    657463, // Gromsblood
+    657464, // Golden Sansam
+    657465, // Dreamfoil
+    657466, // Mountain Silversage
+    657467, // Plaguebloom
+    657468, // Arthas' Tears
+];
+
+/// `values` without the entities of `spawn_anywhere`.
+fn without_spawn_anywhere<T>(values: IndexMap<i64, T>, spawn_anywhere: &[i64]) -> IndexMap<i64, T> {
+    values.into_iter().filter(|(id, _)| !spawn_anywhere.contains(id)).collect()
 }
 
 /// The values a merge decided to export (TS `onlyDefinedFacts`).
@@ -468,7 +561,10 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             .finish()?
             .merge_parallel(|id, obs| (spawns_merge::merge_spawns(obs, quest_npc_ids.contains(&id)), spawns_merge::merge_zone_id(obs)))?,
     );
-    let (npc_spawns, npc_zones) = (without_spawn_anywhere(npc_spawns), without_spawn_anywhere(npc_zones));
+    let (npc_spawns, npc_zones) = (
+        without_spawn_anywhere(npc_spawns, &SPAWN_ANYWHERE_NPC_IDS),
+        without_spawn_anywhere(npc_zones, &SPAWN_ANYWHERE_NPC_IDS),
+    );
     let mut npcs = Records::default();
     npcs.field("name", &acc.npc_name.aggregate_newest(), |name| Js::str(name));
     // "" means the NPC has no subname, which is Questie's default.
@@ -507,6 +603,10 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             object_spawns_merge::merge_zone_id(obs),
         )
     })?);
+    let (object_spawns, object_zones) = (
+        without_spawn_anywhere(object_spawns, &SPAWN_ANYWHERE_OBJECT_IDS),
+        without_spawn_anywhere(object_zones, &SPAWN_ANYWHERE_OBJECT_IDS),
+    );
     let mut objects = Records::default();
     objects.field("name", &acc.object_name.aggregate_agreed_or_uncontested(), |name| Js::str(name));
     objects.field("spawns", &object_spawns, |spawns| zone_coordinates(spawns.iter().cloned()));
@@ -1141,6 +1241,36 @@ mod tests {
     fn exports_no_races_or_classes_for_quests_known_from_classic() {
         let quests = seen_by(40, &[UNDEAD], &[PALADIN], 1393);
         assert!(!quests.contains("requiredRaces") && !quests.contains("requiredClasses"), "{quests}");
+    }
+
+    #[test]
+    fn never_exports_spawns_of_profession_npcs_and_objects_players_place() {
+        let spawn = SpawnObservation {
+            zone_id: 40.0,
+            x: 30.01,
+            y: 86.02,
+            token: SpawnToken::Target,
+        };
+        // 30000 and 300300 stand where they spawn: the control.
+        let npcs = [242498, 254695, 259224, 260105, 30000];
+        let objects = [651953, 612073, 612350, 657380, 657468, 300300];
+        let bundle = finalized(vec![StagedSession {
+            npc_name: SessionScalars::new(npcs.iter().map(|&id| obs(id, "Profession Npc".to_owned())).collect()),
+            npc_spawns: npcs.iter().map(|&id| obs(id, spawn)).collect(),
+            object_name: SessionScalars::new(objects.iter().map(|&id| obs(id, "Peacebloom".to_owned())).collect()),
+            object_spawns: objects.iter().map(|&id| obs(id, spawn)).collect(),
+            ..StagedSession::default()
+        }]);
+        let has_spawns = |module_name: &str, id: i64| {
+            let entity = record(module(&bundle, module_name), id).expect("the entity's record");
+            assert!(entity.contains("Profession Npc") || entity.contains("Peacebloom"), "{entity}");
+            entity.contains("spawns") || entity.contains("zoneID")
+        };
+        assert_eq!(npcs.map(|id| has_spawns("foreverNpcTraces.lua", id)), [false, false, false, false, true]);
+        assert_eq!(
+            objects.map(|id| has_spawns("foreverObjectTraces.lua", id)),
+            [false, false, false, false, false, true]
+        );
     }
 
     const NPC: i64 = 30000;
