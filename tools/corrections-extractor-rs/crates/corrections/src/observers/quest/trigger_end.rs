@@ -157,6 +157,9 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
         return observations;
     };
 
+    // The names of the NPCs seen in the session, looked up once, when a monster objective first
+    // needs them.
+    let mut npc_names: Option<HashSet<String>> = None;
     for quest_id_key in param_keys(objectives_root) {
         let quest_id = js::number(&quest_id_key);
         if !quest_id.is_finite() {
@@ -168,7 +171,6 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
         // positioned sample to emit.
         let mut previous_finished: FxHashMap<String, bool> = FxHashMap::default();
         let mut previous_monster_finished: FxHashMap<String, bool> = FxHashMap::default();
-        let mut npc_names: Option<HashSet<String>> = None;
 
         for entry in get_stream(session, OBJECTIVES, &[KeyRef::Str(&quest_id_key)]).unwrap_or(&[]) {
             let t = entry_t(entry);
