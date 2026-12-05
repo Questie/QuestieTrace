@@ -9,6 +9,7 @@ use crate::accumulator::{Accumulator, LookupAccumulator};
 use crate::aggregate::{Num, ScalarSummary};
 use crate::js::format_number;
 use crate::lua::{write_corrections, write_lookup, write_quest_xp, Header, Js, LookupTable, Record};
+use crate::observation::Confidence;
 use crate::observe::{MaxIds, MAX_IDS};
 use crate::observers::item::drops_merge;
 use crate::observers::npc::{friendly_to_faction, level, rank, spawns_merge};
@@ -199,10 +200,20 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             objective_count.get(id) == Some(&Num(matched as f64))
         })
         .collect();
-    let trigger_end = acc
+    // A triggerEnd taken from monster objectives credited without an NPC (medium confidence) is
+    // dropped for a quest whose every objective was matched to an id: no objective is left that
+    // could be such a credit, so the sessions behind it just never targeted the NPC they killed.
+    let trigger_end: IndexMap<i64, trigger_end::QuestTriggerEndValue> = acc
         .trigger_end
         .finish()?
-        .merge(|obs| trigger_end::merge(obs, zone_or_sort.get(&obs[0].entity_id).map(|zone| zone.0)))?;
+        .merge(|obs| {
+            let confidence = obs.iter().map(|o| o.confidence).max().unwrap_or(Confidence::Low);
+            (trigger_end::merge(obs, zone_or_sort.get(&obs[0].entity_id).map(|zone| zone.0)), confidence)
+        })?
+        .into_iter()
+        .filter(|(id, (_, confidence))| *confidence != Confidence::Medium || !quest_objectives.contains_key(id))
+        .map(|(id, (value, _))| (id, value))
+        .collect();
     // requiredLevel never exceeds questLevel.
     let required_level: IndexMap<i64, f64> = acc
         .required_level
@@ -538,7 +549,9 @@ mod tests {
     use crate::observers::item::object_drops::ObjectDrop;
     use crate::observers::npc::friendly_to_faction::FactionReactionValue;
     use crate::observers::quest::finished_by::FinishedByFinisher;
+    use crate::observers::quest::objectives::{ObjectiveKind, ObjectiveSlot};
     use crate::observers::quest::started_by::StartedByStarter;
+    use crate::observers::quest::trigger_end::QuestTriggerEndValue;
     use crate::observers::quest::turn_in_poi::TurnInPoiValue;
     use crate::observers::spawn::{SpawnObservation, SpawnToken};
 
@@ -577,6 +590,44 @@ mod tests {
                 ..StagedSession::default()
             })
             .collect()
+    }
+
+    /// A session of quest 96659 with one credited triggerEnd (medium confidence), and the
+    /// objective count and matched objective slots given.
+    fn credit_session(objective_count: f64, matched: Vec<ObjectiveSlot>) -> StagedSession {
+        let credit = QuestTriggerEndValue {
+            text: "Defias Thug".into(),
+            locations: vec![(40.0, vec![(56.11, 61.64)])],
+        };
+        StagedSession {
+            objective_count: SessionScalars::new(vec![obs(QUEST, Num(objective_count))]),
+            objectives: if matched.is_empty() { vec![] } else { vec![obs(QUEST, matched)] },
+            trigger_end: vec![Observation::new(QUEST, credit, Confidence::Medium, 12.0)],
+            ..StagedSession::default()
+        }
+    }
+
+    fn monster_slot(index: usize, id: f64) -> ObjectiveSlot {
+        ObjectiveSlot {
+            kind: ObjectiveKind::Monster,
+            index,
+            id: Num(id),
+            value: None,
+        }
+    }
+
+    #[test]
+    fn drops_a_credit_trigger_end_of_a_quest_whose_every_objective_was_matched() {
+        let quest = |sessions| record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).unwrap_or_default();
+        // No session matched the objective to an NPC: the credit is exported.
+        assert!(quest(vec![credit_session(1.0, vec![])]).contains("[questKeys.triggerEnd] = {\"Defias Thug\",{[40]={{56.11,61.64}}}},"));
+        // Another session matched the only objective to an NPC: the credit was a kill nobody targeted.
+        let matched = quest(vec![credit_session(1.0, vec![]), credit_session(1.0, vec![monster_slot(0, 299.0)])]);
+        assert!(matched.contains("[questKeys.objectives] = {{{299}}},"), "{matched}");
+        assert!(!matched.contains("questKeys.triggerEnd"), "{matched}");
+        // Another objective stays unmatched: the credit stays.
+        let partly = quest(vec![credit_session(2.0, vec![monster_slot(1, 299.0)])]);
+        assert!(partly.contains("[questKeys.triggerEnd] = {\"Defias Thug\""), "{partly}");
     }
 
     #[test]
