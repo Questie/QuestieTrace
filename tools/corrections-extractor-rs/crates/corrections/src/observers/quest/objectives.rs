@@ -977,11 +977,11 @@ impl ObjectiveMatch {
     }
 }
 
-/// Last words of an objective text that are the done action ("Kodos Tamed", "Lost One slain"):
-/// `/(ed|slain|awoken|...|struck)$/i`.
-const PARTICIPLE_ENDINGS: [&str; 19] = [
+/// Words of an objective text that are the done action ("Kodos Tamed", "Lost One slain", "Pouch
+/// thrown into the sea"): `/(ed|slain|awoken|...|struck|thrown)$/i`.
+const PARTICIPLE_ENDINGS: [&str; 20] = [
     "ed", "slain", "awoken", "found", "met", "told", "fed", "taken", "given", "done", "seen", "beaten", "broken", "frozen", "stolen", "torn", "chosen",
-    "shown", "struck",
+    "shown", "struck", "thrown",
 ];
 
 fn is_participle(word: &str) -> bool {
@@ -1009,8 +1009,10 @@ fn merge_words(text: &str) -> Vec<String> {
 /// with the text, which can be one only standing near the real target ("Tarantula Egg destroyed"
 /// while a Greater Tarantula was targeted). So at least half of the NPC's name must be in the text,
 /// or its last word, which is the name after a title ("Confront Lorthuna" for High Priestess
-/// Lorthuna); and in a text naming a thing and what was done to it ("<thing> <done>"), the thing's
-/// last word must be in the NPC's name.
+/// Lorthuna). In a text naming a thing and what was done to it ("<thing> <done> [to/on/with ...]"),
+/// the NPC must be the thing (its last word is in the NPC's name) or be named in full after what was
+/// done ("Poultice Delivered to Maruke"): a place or object after it ("delivered to Dun Garok",
+/// "Thrown on Slime Altar") does not make an NPC named after it the one.
 fn plausible_progress_match(text: &str, npc_name: &str) -> bool {
     let name = js::trim(strip_objective_progress(text));
     let text_words: HashSet<String> = merge_words(name).into_iter().collect();
@@ -1025,10 +1027,14 @@ fn plausible_progress_match(text: &str, npc_name: &str) -> bool {
     }
     // `name.split(/\s+/)`: the name is trimmed, so no part is empty.
     let parts: Vec<&str> = name.split(js::is_whitespace).filter(|part| !part.is_empty()).collect();
-    match parts.split_last() {
-        Some((done, thing)) if !thing.is_empty() && is_participle(done) => merge_words(&thing.join(" ")).last().is_some_and(|thing| npc_words.contains(thing)),
-        _ => true,
+    let Some(done) = parts.iter().enumerate().position(|(at, part)| at > 0 && is_participle(part)) else {
+        return true;
+    };
+    if merge_words(&parts[..done].join(" ")).last().is_some_and(|thing| npc_words.contains(thing)) {
+        return true;
     }
+    let after = format!(" {} ", merge_words(&parts[done + 1..].join(" ")).join(" "));
+    after.contains(&format!(" {} ", npc_name_words.join(" ")))
 }
 
 /// One session's observations reduced to what the merge reads: per quest, each slot once (the
@@ -1943,6 +1949,9 @@ mod tests {
             ("0/1 Confront Lorthuna", "High Priestess Lorthuna"),
             ("0/1 Report to Sergeant Ulka", "Sergeant Ulka"),
             ("0/1 Speak with Sully", "Sully McCleary"),
+            ("0/1 Ghansurok baited with Nightsaber meat", "Ghansurok"),
+            ("0/1 Poultice Delivered to Maruke", "Maruke"),
+            ("0/1 Farholde Scouts rescued", "Farholde Scout"),
         ];
         for (text, npc) in cases {
             assert!(progress_kept(text, npc), "{text} matched to {npc}");
@@ -1958,6 +1967,10 @@ mod tests {
             ("0/4 Portals Banished", "Demon Portal Guardian"),
             ("0/7 Deviate Ravager slain", "Deviate Slayer"),
             ("0/1 Twilight miner convinced", "Twilight Shadowmancer"),
+            ("0/1 Fallrook Varietal delivered to Dun Garok", "Dun Garok Mountaineer"),
+            ("0/1 Warlock Bones Thrown on Slime Altar", "Noxious Slime"),
+            ("0/1 Ghansurok baited with Nightsaber meat", "Nightsaber Guardian"),
+            ("0/1 Sealed Company Request delivered to Hillsbrad council", "Hillsbrad Footman"),
         ];
         for (text, npc) in cases {
             assert!(!progress_kept(text, npc), "{text} matched to {npc}");
