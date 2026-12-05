@@ -21,6 +21,7 @@ use crate::js;
 use crate::observation::{Confidence, Observation, SessionId};
 use crate::probes::{locale_at, stream_value_at, unit_name_at};
 use indexmap::{IndexMap, IndexSet};
+use std::collections::HashSet;
 use trace_data::stream::{emulated_list, entry_t, entry_v, get_stream, param_keys, value_at, Stream};
 use trace_data::{KeyRef, Session, Value};
 
@@ -184,13 +185,19 @@ fn strip_trailing_past_tense_word(s: &str) -> &str {
     }
 }
 
+/// The objective's text without its progress counter, in either the prefix ("0/1 Name") or
+/// suffix ("Name: 0/1") layout.
+pub(crate) fn strip_objective_progress(text: &str) -> &str {
+    strip_progress_suffix(strip_progress_prefix(text))
+}
+
 /// The objective's name without its progress counter and, for kill objectives, without a
 /// trailing " slain". enUS Classic writes monster/object progress as a prefix ("0/8 Juvenile
 /// Vuldren slain", "0/1 Destroy the Demon Seed") and item progress as a suffix ("Anaya's
 /// Pendant: 0/1"); both are stripped since only one can match. " slain" is only stripped for
 /// monsters, so an item or object name ending in "slain" stays intact.
 fn objective_name(text: &str, kind: ObjectiveKind) -> Option<String> {
-    let without_suffix = strip_progress_suffix(strip_progress_prefix(text));
+    let without_suffix = strip_objective_progress(text);
     let without_kill_suffix = if kind == ObjectiveKind::Monster {
         strip_slain_suffix(without_suffix)
     } else {
@@ -306,6 +313,25 @@ fn collect_link_evidence(session: &Session) -> Vec<Evidence> {
         evidence.push(item_evidence(parsed.name, parsed.item_id, Preference::Never, None, None));
     }
     evidence
+}
+
+/// Normalized names of the NPCs the player targeted, moused over or talked to in the session.
+pub(crate) fn observed_npc_names(session: &Session) -> HashSet<String> {
+    collect_unit_evidence(session)
+        .into_iter()
+        .filter(|evidence| evidence.kind == EvidenceKind::Npc)
+        .map(|evidence| evidence.normalized_name)
+        .collect()
+}
+
+/// Whether a monster objective's text names one of `npc_names`, also without a trailing
+/// past-tense verb.
+pub(crate) fn monster_objective_names_npc(npc_names: &HashSet<String>, text: &str) -> bool {
+    let Some(name) = objective_name(text, ObjectiveKind::Monster) else {
+        return false;
+    };
+    let short_name = name_without_trailing_verb(&name, ObjectiveKind::Monster);
+    npc_names.contains(&normalize_name(&name)) || short_name.is_some_and(|short| npc_names.contains(&normalize_name(&short)))
 }
 
 fn collect_unit_evidence(session: &Session) -> Vec<Evidence> {

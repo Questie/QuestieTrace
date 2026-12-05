@@ -6,13 +6,21 @@
 //! completed sample is correlated with the player's map position. Samples repeat the finished
 //! state long after the completion, so a location is recorded only on an objective's
 //! incomplete->complete transition, or on its first sample when it is first seen finished.
+//!
+//! Some objectives of type "monster" are credited without any NPC being interacted with
+//! (Blizzard uses invisible credit NPCs, e.g. "0/1 Pouch of Tomb Dust thrown into the sea behind
+//! Stromgarde"). Their name matches no NPC the player ever saw, so they are exported here too, at
+//! medium confidence. Only a single-credit objective (numRequired 1) that is seen turning
+//! finished counts: a first completed sample says nothing about where the player was.
 
 use crate::aggregate::Num;
 use crate::js;
 use crate::observation::{Confidence, Observation};
+use crate::observers::quest::objectives::{monster_objective_names_npc, observed_npc_names, strip_objective_progress};
 use crate::probes::{locale_at, player_pos_at, player_zone_at, to_questie_map_position};
 use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
+use std::collections::HashSet;
 use trace_data::stream::emulated_list;
 use trace_data::stream::{entry_t, entry_v, get_stream, param_keys};
 use trace_data::{KeyRef, Session, Value};
@@ -150,6 +158,8 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
         // Objective text -> finished state of its previous positioned sample. Repeated completed
         // samples are stale re-reads, not completions, so only the transition emits.
         let mut previous_finished: FxHashMap<String, bool> = FxHashMap::default();
+        let mut previous_monster_finished: FxHashMap<String, bool> = FxHashMap::default();
+        let mut npc_names: Option<HashSet<String>> = None;
 
         for entry in get_stream(session, OBJECTIVES, &[KeyRef::Str(&quest_id_key)]).unwrap_or(&[]) {
             let t = entry_t(entry);
@@ -162,6 +172,37 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
 
             let objectives = emulated_list(entry_v(entry)).unwrap_or_default();
             for objective in objectives.into_iter().flatten().filter(|o| o.as_object().is_some()) {
+                if objective.get("type").and_then(Value::as_str) == Some("monster") {
+                    let (Some(finished), Some(text)) = (objective.get("finished"), objective.get("text").and_then(Value::as_str)) else {
+                        continue;
+                    };
+                    if objective.get("numRequired").and_then(Value::as_num) != Some(1.0) {
+                        continue;
+                    }
+                    let name = js::trim(strip_objective_progress(text));
+                    if name.is_empty() || ends_with_whitespace_slain(name) {
+                        continue;
+                    }
+
+                    let finished = finished.as_bool() == Some(true);
+                    let was_finished = previous_monster_finished.insert(name.to_owned(), finished);
+                    if !finished || was_finished != Some(false) {
+                        continue;
+                    }
+
+                    let npc_names = npc_names.get_or_insert_with(|| observed_npc_names(session));
+                    if monster_objective_names_npc(npc_names, text) {
+                        continue;
+                    }
+
+                    let questie = to_questie_map_position(position);
+                    let value = QuestTriggerEndValue {
+                        text: name.to_owned(),
+                        locations: vec![(zone_id + 0.0, vec![(questie.x, questie.y)])],
+                    };
+                    observations.push(Observation::new(quest_id as i64, value, Confidence::Medium, t));
+                    continue;
+                }
                 if objective.get("type").and_then(Value::as_str) != Some("event") {
                     continue;
                 }
@@ -190,11 +231,19 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
     observations
 }
 
+/// `/\sslain$/i.test(name)`: a kill objective, whose NPC is credited by killing it.
+fn ends_with_whitespace_slain(name: &str) -> bool {
+    const SLAIN: &[u8] = b"slain";
+    let Some(at) = name.len().checked_sub(SLAIN.len()) else { return false };
+    // Non-unicode /i only folds ASCII letters into "slain".
+    name.as_bytes()[at..].eq_ignore_ascii_case(SLAIN) && name[..at].chars().next_back().is_some_and(js::is_whitespace)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::observation::SessionId;
-    use crate::test_support::{session_json, stream, with_session};
+    use crate::test_support::{packed, session_json, stream, with_session};
     use serde_json::{json, Value as Json};
 
     fn observed(functions: Json) -> Vec<(i64, QuestTriggerEndValue, Confidence, f64)> {
@@ -403,5 +452,95 @@ mod tests {
     #[test]
     fn merge_of_no_samples_has_no_location() {
         assert_eq!(merge(&[], None), value("", &[]));
+    }
+
+    /// A single-credit monster objective, as GetQuestObjectives returns it.
+    fn pouch_objective(text: &str, finished: bool, num_required: u32) -> Json {
+        json!([{ "type": "monster", "text": text, "finished": finished, "numRequired": num_required, "numFulfilled": if finished { num_required } else { 0 } }])
+    }
+
+    /// A session in which "Pouch thrown into the sea" turns finished at t=10 (15.48, 70.44 in
+    /// Westfall), with `objectives` in its place when given and the functions of `extra` added.
+    fn pouch_session(objectives: Option<Json>, extra: Json) -> Json {
+        let mut functions = json!({
+            "GetLocale": { "player": stream([(0.0, json!("enUS"))]) },
+            "C_QuestLog.GetQuestObjectives": { "33": objectives.unwrap_or_else(|| stream([
+                (5.0, pouch_objective("0/1 Pouch thrown into the sea", false, 1)),
+                (10.0, pouch_objective("1/1 Pouch thrown into the sea", true, 1)),
+            ])) },
+            "C_Map.GetBestMapForUnit": { "player": stream([(0.0, json!(1436))]) },
+            "C_Map.GetPlayerMapPosition": { "player": stream([
+                (5.0, json!({ "x": 0.3, "y": 0.3 })),
+                (10.0, json!({ "x": 0.1548, "y": 0.7044 })),
+            ]) },
+        });
+        for (name, function) in extra.as_object().into_iter().flatten() {
+            functions[name] = function.clone();
+        }
+        functions
+    }
+
+    /// The pouch's name on a creature the player targeted at t=8.
+    fn targeted_pouch() -> Json {
+        json!({
+            "UnitGUID": { "target": stream([(8.0, json!("Creature-0-5208-0-7-299-000123"))]) },
+            "UnitName": { "target": stream([(8.0, packed(&[json!("Pouch thrown into the sea")]))]) },
+        })
+    }
+
+    #[test]
+    fn extracts_a_single_credit_monster_objective_at_the_completion_position_without_its_progress_counter() {
+        assert_eq!(
+            observed(pouch_session(None, json!({}))),
+            [(33, value("Pouch thrown into the sea", &[(40.0, &[(15.48, 70.44)])]), Confidence::Medium, 10.0)]
+        );
+    }
+
+    #[test]
+    fn strips_a_trailing_progress_counter_from_a_monster_objective() {
+        let objectives = stream([
+            (5.0, pouch_objective("Pouch thrown into the sea: 0/1", false, 1)),
+            (10.0, pouch_objective("Pouch thrown into the sea: 1/1", true, 1)),
+        ]);
+        let texts: Vec<String> = observed(pouch_session(Some(objectives), json!({}))).into_iter().map(|o| o.1.text).collect();
+        assert_eq!(texts, ["Pouch thrown into the sea"]);
+    }
+
+    #[test]
+    fn ignores_monster_objectives_that_need_more_than_one_credit() {
+        let objectives = stream([
+            (5.0, pouch_objective("0/3 Pouch thrown into the sea", false, 3)),
+            (10.0, pouch_objective("3/3 Pouch thrown into the sea", true, 3)),
+        ]);
+        assert_eq!(observed(pouch_session(Some(objectives), json!({}))), []);
+    }
+
+    #[test]
+    fn ignores_monster_objectives_first_seen_already_finished() {
+        let objectives = stream([(10.0, pouch_objective("1/1 Pouch thrown into the sea", true, 1))]);
+        assert_eq!(observed(pouch_session(Some(objectives), json!({}))), []);
+    }
+
+    #[test]
+    fn ignores_kill_objectives() {
+        let objectives = stream([
+            (5.0, pouch_objective("0/1 Kobold Vermin slain", false, 1)),
+            (10.0, pouch_objective("1/1 Kobold Vermin slain", true, 1)),
+        ]);
+        assert_eq!(observed(pouch_session(Some(objectives), json!({}))), []);
+    }
+
+    #[test]
+    fn ignores_a_monster_objective_whose_name_matches_an_npc_seen_in_the_session() {
+        assert_eq!(observed(pouch_session(None, targeted_pouch())), []);
+    }
+
+    #[test]
+    fn ignores_a_monster_objective_whose_name_without_its_trailing_verb_matches_an_npc_seen_in_the_session() {
+        let objectives = stream([
+            (5.0, pouch_objective("0/1 Pouch thrown into the sea destroyed", false, 1)),
+            (10.0, pouch_objective("1/1 Pouch thrown into the sea destroyed", true, 1)),
+        ]);
+        assert_eq!(observed(pouch_session(Some(objectives), targeted_pouch())), []);
     }
 }
