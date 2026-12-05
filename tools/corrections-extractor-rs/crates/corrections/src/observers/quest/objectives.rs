@@ -1151,13 +1151,16 @@ const PROGRESS_MIN_CONTRIBUTORS: usize = 5;
 const KILL_CREDIT_MIN_SHARE: f64 = 0.25;
 
 /// One NPC an objective slot was matched to, across sessions.
+#[derive(Clone)]
 struct Candidate {
     /// The name of its first match.
     name: String,
     /// Its first match named it only partly after what the objective did.
     weak: bool,
-    /// Also matched by its name, not only by the objective's progress.
+    /// Matched by its name.
     exact: bool,
+    /// Matched by the objective's progress.
+    progressed: bool,
     sessions: HashSet<SessionId>,
     contributors: HashSet<ContributorId>,
 }
@@ -1279,10 +1282,13 @@ pub fn merge(
                 name: objective.name.clone(),
                 weak: objective.progress.as_ref().is_some_and(|progress| progress.weak),
                 exact: false,
+                progressed: false,
                 sessions: HashSet::new(),
                 contributors: HashSet::new(),
             });
-            if objective.progress.is_none() {
+            if objective.progress.is_some() {
+                candidate.progressed = true;
+            } else {
                 candidate.exact = true;
             }
             candidate.sessions.insert(observation.session);
@@ -1310,18 +1316,23 @@ pub fn merge(
             continue;
         };
         // Creatures matched by their name are what the objective is about whatever its progress
-        // shows; only those matched by its progress alone must pass progress_candidates.
-        let (exact, progressed): (Candidates, Candidates) = candidates.into_iter().partition(|(_, candidate)| candidate.exact);
+        // shows; those its progress made must pass progress_candidates.
+        let exact: Candidates = candidates.iter().filter(|(_, candidate)| candidate.exact).cloned().collect();
+        let progressed: Candidates = candidates.into_iter().filter(|(_, candidate)| candidate.progressed).collect();
         let progressed = progress_candidates(progressed, text, completions.get(text).copied());
         let icon = progress_icon(text);
-        if !exact.is_empty() {
+        let progressed_kept = progressed.as_ref().map_or(0, |progressed| progressed.kept.len());
+        if !exact.is_empty() && progressed_kept < 2 {
             let kept = progressed.as_ref().map_or(&[][..], |progressed| &progressed.kept[..]);
-            let id = pick(exact.iter().chain(kept));
-            let by_name = exact.iter().any(|(exact_id, _)| *exact_id == id);
-            creature_slots.push((id, icon.filter(|_| !by_name)));
+            creature_slots.push((pick(exact.iter().chain(kept)), icon));
             continue;
         }
         let Some(ProgressCandidates { kept, dropped }) = progressed else { continue };
+        let is_exact = |id: &Num| exact.iter().any(|(exact_id, _)| exact_id == id);
+        let dropped: Candidates = dropped.into_iter().filter(|(id, _)| !is_exact(id)).collect();
+        // Creatures matched by name are part of a kill credit next to those its progress made.
+        let by_name: Candidates = exact.iter().filter(|(id, _)| !kept.iter().any(|(kept_id, _)| kept_id == id)).cloned().collect();
+        let kept: Candidates = kept.into_iter().chain(by_name).collect();
         if kept.len() == 1 {
             creature_slots.push((kept[0].0, icon));
             continue;
@@ -2309,6 +2320,49 @@ mod tests {
         .concat();
         let completions = HashMap::from([(text[4..].to_owned(), 900)]);
         assert_eq!(merge(&quest, |session| ContributorId(session.0), &completions).creatures, Vec::<f64>::new());
+    }
+
+    #[test]
+    fn still_makes_a_kill_credit_of_a_slot_that_progressed_with_several_npcs_when_one_was_also_matched_by_name() {
+        let text = "Lost One slain: 0/10";
+        let quest = [
+            matched_in(matched(ObjectiveKind::Monster, "Lost One Hunter", text, 759.0, 0), 3, 0),
+            matched_in(by_progress("Lost One Hunter", text, 759.0, 0), 20, 100),
+            matched_in(by_progress("Lost One Seer", text, 761.0, 0), 15, 200),
+        ]
+        .concat();
+        assert_eq!(merged(&quest).kill_credits, [credit(&[759.0, 761.0], 759.0, Some(ObjectiveIcon::Slay))]);
+    }
+
+    #[test]
+    fn adds_creatures_matched_by_name_to_a_kill_credit_though_its_progress_left_them_out() {
+        // 758 progressed with too few contributors to be kept, but was matched by name too.
+        let text = "Lost One slain: 0/10";
+        let quest = [
+            matched_in(matched(ObjectiveKind::Monster, "Lost One Fisherman", text, 758.0, 0), 3, 0),
+            matched_in(by_progress("Lost One Fisherman", text, 758.0, 0), 1, 50),
+            matched_in(by_progress("Lost One Hunter", text, 759.0, 0), 20, 100),
+            matched_in(by_progress("Lost One Seer", text, 761.0, 0), 15, 200),
+        ]
+        .concat();
+        let value = merged(&quest);
+        assert_eq!(value.kill_credits, [credit(&[758.0, 759.0, 761.0], 759.0, Some(ObjectiveIcon::Slay))]);
+        let review = &value.kill_credit_review[0];
+        assert_eq!(
+            (review.kept.iter().map(|npc| npc.id).collect::<Vec<_>>(), review.dropped.len()),
+            (vec![759.0, 761.0, 758.0], 0)
+        );
+    }
+
+    #[test]
+    fn gives_the_creature_a_slot_exports_its_progress_icon_also_when_it_was_matched_by_name() {
+        let text = "Speak with Sully McCleary: 0/1";
+        let quest = [
+            matched_in(matched(ObjectiveKind::Monster, "Sully McCleary", text, 7.0, 0), 3, 0),
+            matched_in(by_progress("Sully McCleary", text, 7.0, 0), 5, 100),
+        ]
+        .concat();
+        assert_eq!(merged(&quest).creature_icons, [(7.0, CreatureIcon::Talk)]);
     }
 
     // describe("kill credits")
