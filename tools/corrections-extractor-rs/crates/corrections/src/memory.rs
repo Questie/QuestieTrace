@@ -45,7 +45,7 @@ no_heap!(
 
 impl HeapSize for ObjectiveSlot {
     fn heap_size(&self) -> usize {
-        self.name.capacity() + self.progress.as_ref().map_or(0, String::capacity)
+        self.name.capacity() + self.progress.as_ref().map_or(0, |progress| progress.text.capacity())
     }
 }
 

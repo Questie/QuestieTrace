@@ -950,18 +950,34 @@ pub struct ObjectiveSlot {
     /// Monster objectives: the matched name, which the kill credit review lists; empty for the
     /// other kinds.
     pub name: String,
-    /// Matched by the objective's progress: its text without progress, which gives the match its
-    /// map icon. Kept without progress so a session's samples of one objective make one slot.
-    pub progress: Option<String>,
+    /// Matched by the objective's progress: how (see [`Progress`]).
+    pub progress: Option<Progress>,
+}
+
+/// How a slot was matched by its objective's progress.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Progress {
+    /// The objective's text without progress, which gives the match its map icon. Kept without
+    /// progress so a session's samples of one objective make one slot.
+    pub text: String,
+    /// The NPC is only named partly after what the objective did (see
+    /// `progress_match_strength`), so it must explain more of the completions.
+    pub weak: bool,
 }
 
 impl ObjectiveMatch {
     /// The match's slot; None for a progress match whose NPC cannot be what the objective is about
     /// (TS skips those in the merge, by their text and NPC name alone, so the fold drops them here).
     pub fn slot(&self) -> Option<ObjectiveSlot> {
-        if self.progress && !plausible_progress_match(&self.text, &self.name) {
-            return None;
-        }
+        let progress = if self.progress {
+            let strength = progress_match_strength(&self.text, &self.name)?;
+            Some(Progress {
+                text: js::trim(strip_objective_progress(&self.text)).to_owned(),
+                weak: strength == MatchStrength::Weak,
+            })
+        } else {
+            None
+        };
         Some(ObjectiveSlot {
             kind: self.kind,
             index: self.index,
@@ -972,17 +988,25 @@ impl ObjectiveMatch {
             } else {
                 String::new()
             },
-            progress: self.progress.then(|| js::trim(strip_objective_progress(&self.text)).to_owned()),
+            progress,
         })
     }
 }
 
-/// Words of an objective text that are the done action ("Kodos Tamed", "Lost One slain", "Pouch
-/// thrown into the sea"): `/(ed|slain|awoken|...|struck|thrown)$/i`.
+/// Words of an objective text that are the done action, when last or followed by a preposition
+/// ("Kodos Tamed", "Pouch thrown into the sea"): `/(ed|slain|awoken|...|struck|thrown)$/i`.
+/// Elsewhere such a word is an adjective ("the Striped Frostsaber").
 const PARTICIPLE_ENDINGS: [&str; 20] = [
     "ed", "slain", "awoken", "found", "met", "told", "fed", "taken", "given", "done", "seen", "beaten", "broken", "frozen", "stolen", "torn", "chosen",
     "shown", "struck", "thrown",
 ];
+
+const PREPOSITIONS: [&str; 16] = [
+    "to", "on", "onto", "into", "in", "at", "with", "by", "from", "for", "behind", "under", "near", "over", "inside", "upon",
+];
+/// Share of the completions of its objective an NPC named only partly after what was done must
+/// explain.
+const PARTLY_NAMED_MIN_EXPLAINED: f64 = 0.5;
 
 fn is_participle(word: &str) -> bool {
     PARTICIPLE_ENDINGS
@@ -1004,37 +1028,52 @@ fn merge_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// TS merge `plausibleProgressMatch`: whether the NPC a progress match names can be what the
-/// objective is about. The observer takes the NPC interacted with that shares most name words
-/// with the text, which can be one only standing near the real target ("Tarantula Egg destroyed"
-/// while a Greater Tarantula was targeted). So at least half of the NPC's name must be in the text,
-/// or its last word, which is the name after a title ("Confront Lorthuna" for High Priestess
-/// Lorthuna). In a text naming a thing and what was done to it ("<thing> <done> [to/on/with ...]"),
-/// the NPC must be the thing (its last word is in the NPC's name) or be named in full after what was
-/// done ("Poultice Delivered to Maruke"): a place or object after it ("delivered to Dun Garok",
-/// "Thrown on Slime Altar") does not make an NPC named after it the one.
-fn plausible_progress_match(text: &str, npc_name: &str) -> bool {
+/// How well the NPC a progress match names can be what the objective is about (TS
+/// `"strong" | "weak" | false`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MatchStrength {
+    /// Its name says so.
+    Strong,
+    /// It only might: named only partly after what the objective did.
+    Weak,
+}
+
+/// TS merge `progressMatchStrength`: whether the NPC a progress match names can be what the
+/// objective is about; None when not. The observer takes the NPC interacted with that shares most
+/// name words with the text, which can be one only standing near the real target ("Tarantula Egg
+/// destroyed" while a Greater Tarantula was targeted). So at least half of the NPC's name must be in
+/// the text, or its last word, which is the name after a title ("Confront Lorthuna" for High
+/// Priestess Lorthuna). In a text naming a thing and what was done to it ("<thing> <done>
+/// [to/on/with ...]"), the NPC must be the thing (its last word is in the NPC's name) or be named in
+/// full after what was done ("Poultice Delivered to Maruke"). An NPC whose name only starts with the
+/// words after it is weak: "to Enho" names Enho Runehoof, but "to Dun Garok" names a place Dun Garok
+/// Mountaineers stand at; only how many completions it explains tells them apart.
+fn progress_match_strength(text: &str, npc_name: &str) -> Option<MatchStrength> {
     let name = js::trim(strip_objective_progress(text));
     let text_words: HashSet<String> = merge_words(name).into_iter().collect();
     let npc_name_words = merge_words(npc_name);
     let npc_words: HashSet<&String> = npc_name_words.iter().collect();
-    let Some(last_name_word) = npc_name_words.last() else {
-        return false;
-    };
+    let last_name_word = npc_name_words.last()?;
     let shared = npc_words.iter().filter(|word| text_words.contains(**word)).count();
     if shared * 2 < npc_words.len() && !text_words.contains(last_name_word) {
-        return false;
+        return None;
     }
     // `name.split(/\s+/)`: the name is trimmed, so no part is empty.
     let parts: Vec<&str> = name.split(js::is_whitespace).filter(|part| !part.is_empty()).collect();
-    let Some(done) = parts.iter().enumerate().position(|(at, part)| at > 0 && is_participle(part)) else {
-        return true;
+    let is_done = |at: usize| at > 0 && is_participle(parts[at]) && (at == parts.len() - 1 || PREPOSITIONS.contains(&parts[at + 1].to_lowercase().as_str()));
+    let Some(done) = (0..parts.len()).find(|&at| is_done(at)) else {
+        return Some(MatchStrength::Strong);
     };
     if merge_words(&parts[..done].join(" ")).last().is_some_and(|thing| npc_words.contains(thing)) {
-        return true;
+        return Some(MatchStrength::Strong);
     }
-    let after = format!(" {} ", merge_words(&parts[done + 1..].join(" ")).join(" "));
-    after.contains(&format!(" {} ", npc_name_words.join(" ")))
+    let after = merge_words(&parts[done + 1..].join(" "));
+    if format!(" {} ", after.join(" ")).contains(&format!(" {} ", npc_name_words.join(" "))) {
+        return Some(MatchStrength::Strong);
+    }
+    let starts_with_after =
+        !after.is_empty() && after.len() < npc_name_words.len() && after.iter().zip(&npc_name_words).all(|(word, name_word)| word == name_word);
+    starts_with_after.then_some(MatchStrength::Weak)
 }
 
 /// One session's observations reduced to what the merge reads: per quest, each slot once (the
@@ -1072,6 +1111,8 @@ const KILL_CREDIT_MIN_SHARE: f64 = 0.25;
 struct Candidate {
     /// The name of its first match.
     name: String,
+    /// Its first match named it only partly after what the objective did.
+    weak: bool,
     sessions: HashSet<SessionId>,
     contributors: HashSet<ContributorId>,
 }
@@ -1104,7 +1145,7 @@ pub fn merge(
     for observation in observations {
         let contributor = contributor_of(observation.session);
         for objective in &observation.value {
-            if let Some(icon) = objective.progress.as_deref().and_then(progress_icon) {
+            if let Some(icon) = objective.progress.as_ref().and_then(|progress| progress_icon(&progress.text)) {
                 icons.insert(objective.id, icon);
             }
             let slots = match objective.kind {
@@ -1117,11 +1158,12 @@ pub fn merge(
                     continue;
                 }
             };
-            if let Some(text) = &objective.progress {
-                progress_slots.insert(objective.index, text);
+            if let Some(progress) = &objective.progress {
+                progress_slots.insert(objective.index, &progress.text);
             }
             let candidate = slots.entry(objective.index).or_default().entry(objective.id).or_insert_with(|| Candidate {
                 name: objective.name.clone(),
+                weak: objective.progress.as_ref().is_some_and(|progress| progress.weak),
                 sessions: HashSet::new(),
                 contributors: HashSet::new(),
             });
@@ -1154,11 +1196,18 @@ pub fn merge(
             creature_ids.insert(pick(&candidates));
             continue;
         };
+        // An NPC named only partly after what the objective did must explain half its completions.
+        let completed = completions.get(text).copied();
+        let mut candidates = candidates;
+        candidates.retain(|_, candidate| {
+            !candidate.weak || completed.is_some_and(|completed| candidate.contributors.len() as f64 >= completed as f64 * PARTLY_NAMED_MIN_EXPLAINED)
+        });
+        if candidates.is_empty() {
+            continue;
+        }
         // The progress matches must explain enough of the objective's completions.
         let contributors = candidates.values().flat_map(|candidate| &candidate.contributors).collect::<HashSet<_>>().len();
-        let needed = completions
-            .get(text)
-            .map_or(PROGRESS_MIN_CONTRIBUTORS as f64, |&completed| completed as f64 * PROGRESS_MIN_EXPLAINED);
+        let needed = completed.map_or(PROGRESS_MIN_CONTRIBUTORS as f64, |completed| completed as f64 * PROGRESS_MIN_EXPLAINED);
         if (contributors as f64) < needed {
             continue;
         }
@@ -1952,6 +2001,8 @@ mod tests {
             ("0/1 Ghansurok baited with Nightsaber meat", "Ghansurok"),
             ("0/1 Poultice Delivered to Maruke", "Maruke"),
             ("0/1 Farholde Scouts rescued", "Farholde Scout"),
+            ("0/1 Inspect the Striped Frostsaber", "Riding Striped Frostsaber"),
+            ("0/1 Offer aid to the Frightened Paladin", "Frightened Paladin"),
         ];
         for (text, npc) in cases {
             assert!(progress_kept(text, npc), "{text} matched to {npc}");
@@ -2004,6 +2055,32 @@ mod tests {
     fn drops_a_progress_match_of_fewer_than_5_contributors_when_the_completions_are_unknown() {
         assert_eq!(merged(&progressed(1.0, "Pinto", "0/3 Pinto Horse", 4, 0, 0)).creatures, Vec::<f64>::new());
         assert_eq!(merged(&progressed(1.0, "Pinto", "0/3 Pinto Horse", 5, 0, 0)).creatures, [1.0]);
+    }
+
+    // describe("npcs named only partly after what an objective did")
+
+    #[test]
+    fn keeps_an_npc_named_only_partly_after_the_objective_at_least_half_of_the_completions_were_made_with() {
+        // "to Enho" names Enho Runehoof only by his first name; all 119 completions had him targeted.
+        let completions = HashMap::from([("Poultice Delivered to Enho".to_owned(), 119)]);
+        let enho = progressed(265862.0, "Enho Runehoof", "0/1 Poultice Delivered to Enho", 119, 0, 0);
+        assert_eq!(merge(&enho, |session| ContributorId(session.0), &completions).creatures, [265862.0]);
+    }
+
+    #[test]
+    fn drops_an_npc_named_only_after_the_place_fewer_than_half_of_the_completions_were_made_with() {
+        let completions = HashMap::from([("Fallrook Varietal delivered to Dun Garok".to_owned(), 513)]);
+        let mountaineers = progressed(2344.0, "Dun Garok Mountaineer", "0/1 Fallrook Varietal delivered to Dun Garok", 114, 0, 0);
+        assert_eq!(
+            merge(&mountaineers, |session| ContributorId(session.0), &completions).creatures,
+            Vec::<f64>::new()
+        );
+    }
+
+    #[test]
+    fn drops_an_npc_named_only_partly_after_the_objective_when_its_completions_are_unknown() {
+        let enho = progressed(265862.0, "Enho Runehoof", "0/3 Poultice Delivered to Enho", 119, 0, 0);
+        assert_eq!(merged(&enho).creatures, Vec::<f64>::new());
     }
 
     // describe("kill credits")

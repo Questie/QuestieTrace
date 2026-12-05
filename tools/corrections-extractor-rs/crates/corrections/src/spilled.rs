@@ -10,7 +10,7 @@ use crate::observation::{Confidence, Observation, SessionId};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
 use crate::observers::quest::finished_by::FinishedByFinisher;
-use crate::observers::quest::objectives::{ObjectiveKind, ObjectiveSlot};
+use crate::observers::quest::objectives::{ObjectiveKind, ObjectiveSlot, Progress};
 use crate::observers::quest::quest_xp::QuestXpValue;
 use crate::observers::quest::reputation_reward::ReputationTurnInValue;
 use crate::observers::quest::started_by::StartedByStarter;
@@ -164,6 +164,7 @@ codec_struct!(ObjectiveSlot {
     name,
     progress
 });
+codec_struct!(Progress { text, weak });
 codec_struct!(QuestTriggerEndValue { text, locations });
 codec_struct!(ReputationTurnInValue {
     player_faction,
@@ -315,7 +316,10 @@ mod tests {
             },
             ObjectiveSlot {
                 name: "Illaya Amberwind".into(),
-                progress: Some("Listen to Illaya".into()),
+                progress: Some(Progress {
+                    text: "Listen to Illaya".into(),
+                    weak: true,
+                }),
                 ..slot(ObjectiveKind::Monster, 4, 251902.0)
             },
         ]]);
