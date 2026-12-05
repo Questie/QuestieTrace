@@ -1135,6 +1135,23 @@ describe("faction-dependent quest values", () => {
     expect(bundle.questDynamicFixes).toContain(["    local questFixesAlliance = {", "    }"].join("\n"));
   });
 
+  it("should split the finishers by faction when only those exported without the ignored one differ", () => {
+    // The ignored NPC is each faction's strongest finisher: next to its 2,000 sessions, 5 are below MIN_GIVER_SHARE
+    const many = (faction: "A" | "H", finisher: number, count: number) =>
+      Array.from({ length: count }, (_, i) => turnIn(`${faction}${finisher}-${i}`, faction, finisher, 2566));
+    const bundle = run([
+      ...many("A", 6110000, 2000),
+      ...many("A", 256390, MIN_GIVER_SESSIONS),
+      ...many("H", 6110000, 2000),
+      ...many("H", 256386, MIN_GIVER_SESSIONS),
+    ]);
+
+    for (const output of Object.values(bundle)) expect(JSON.stringify(output)).not.toContain("6110000");
+    expect(bundle.questFixes).not.toContain("finishedBy");
+    expect(bundle.questDynamicFixes).toContain(["    local questFixesHorde = {", `        [${WRIT}] = {`, "            [questKeys.finishedBy] = {{256386}},"].join("\n"));
+    expect(bundle.questDynamicFixes).toContain(["    local questFixesAlliance = {", `        [${WRIT}] = {`, "            [questKeys.finishedBy] = {{256390}},"].join("\n"));
+  });
+
   it("should still split the starters by faction when the Alliance's is ignored", () => {
     const starterSessions = (faction: "A" | "H", starter: number): StagedSession[] =>
       Array.from({ length: MIN_GIVER_SESSIONS }, (_, i) => {
