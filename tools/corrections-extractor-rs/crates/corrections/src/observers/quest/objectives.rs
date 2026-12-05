@@ -917,17 +917,19 @@ fn merge_words(text: &str) -> Vec<String> {
 /// objective is about. The observer takes the NPC interacted with that shares most name words
 /// with the text, which can be one only standing near the real target ("Tarantula Egg destroyed"
 /// while a Greater Tarantula was targeted). So at least half of the NPC's name must be in the text,
-/// and in a text naming a thing and what was done to it ("<thing> <done>"), the thing's last word
-/// must be in the NPC's name.
+/// or its last word, which is the name after a title ("Confront Lorthuna" for High Priestess
+/// Lorthuna); and in a text naming a thing and what was done to it ("<thing> <done>"), the thing's
+/// last word must be in the NPC's name.
 fn plausible_progress_match(text: &str, npc_name: &str) -> bool {
     let name = js::trim(strip_objective_progress(text));
     let text_words: HashSet<String> = merge_words(name).into_iter().collect();
-    let npc_words: HashSet<String> = merge_words(npc_name).into_iter().collect();
-    if npc_words.is_empty() {
+    let npc_name_words = merge_words(npc_name);
+    let npc_words: HashSet<&String> = npc_name_words.iter().collect();
+    let Some(last_name_word) = npc_name_words.last() else {
         return false;
-    }
-    let shared = npc_words.iter().filter(|word| text_words.contains(*word)).count();
-    if shared * 2 < npc_words.len() {
+    };
+    let shared = npc_words.iter().filter(|word| text_words.contains(**word)).count();
+    if shared * 2 < npc_words.len() && !text_words.contains(last_name_word) {
         return false;
     }
     // `name.split(/\s+/)`: the name is trimmed, so no part is empty.
@@ -1737,6 +1739,9 @@ mod tests {
             ("0/1 Gauge Neeru Fireblade's reaction", "Neeru Fireblade"),
             ("0/1 Report to Shari Stilwell in Brill", "Shari Stilwell"),
             ("0/6 Lost One slain", "Lost One Muckdweller"),
+            ("0/1 Confront Lorthuna", "High Priestess Lorthuna"),
+            ("0/1 Report to Sergeant Ulka", "Sergeant Ulka"),
+            ("0/1 Speak with Sully", "Sully McCleary"),
         ];
         for (text, npc) in cases {
             assert!(progress_kept(text, npc), "{text} matched to {npc}");
