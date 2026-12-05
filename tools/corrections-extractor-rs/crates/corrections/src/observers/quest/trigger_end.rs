@@ -18,7 +18,7 @@
 
 use crate::aggregate::Num;
 use crate::js;
-use crate::observation::{Confidence, Observation};
+use crate::observation::{Confidence, ContributorId, Observation, SessionId};
 use crate::observers::npc::zone_sizes::zone_size_yards;
 use crate::observers::quest::objectives::{monster_objective_names_npc, observed_npc_names, strip_objective_progress, talk_objective_icon, REDACTED_NAME};
 use crate::probes::{locale_at, player_pos_at, player_zone_at, to_questie_map_position};
@@ -57,6 +57,20 @@ struct ZoneTally {
     latest_t: f64,
     /// Keyed like TS's `${x},${y}`: String(n) tells numbers apart exactly as Num does.
     coords: IndexMap<(Num, Num), CoordTally>,
+}
+
+/// Contributors who completed each credited objective (medium confidence), by its text: how many
+/// completions a quest's progress matches must explain a share of (TS
+/// `mergeObjectivesWithCompletions`). `contributor_of` names the contributor of a session.
+pub fn credit_completions(observations: &[Observation<QuestTriggerEndValue>], contributor_of: impl Fn(SessionId) -> ContributorId) -> HashMap<String, usize> {
+    let mut completed_by: HashMap<&str, HashSet<ContributorId>> = HashMap::new();
+    for obs in observations.iter().filter(|obs| obs.confidence == Confidence::Medium) {
+        completed_by.entry(&obs.value.text).or_default().insert(contributor_of(obs.session));
+    }
+    completed_by
+        .into_iter()
+        .map(|(text, contributors)| (text.to_owned(), contributors.len()))
+        .collect()
 }
 
 /// Completions closer than this many yards to a position count towards its density. Positions are
@@ -478,6 +492,28 @@ mod tests {
             confidence: Confidence::Medium,
             ..obs(value(text, &[(616.0, &[(62.96, 82.83)])]), t)
         }
+    }
+
+    #[test]
+    fn counts_the_distinct_contributors_of_each_credited_objective() {
+        let in_session = |observation: Observation<QuestTriggerEndValue>, session: u32| Observation {
+            session: SessionId(session),
+            ..observation
+        };
+        let observations = [
+            in_session(credit("Ruined Catapult reclaimed", 1.0), 1),
+            in_session(credit("Ruined Catapult reclaimed", 2.0), 2),
+            // Session 3 is contributor 1's too.
+            in_session(credit("Ruined Catapult reclaimed", 3.0), 3),
+            in_session(credit("Ruined Ballista reclaimed", 4.0), 4),
+            // Events (high and low confidence) are no credits.
+            in_session(obs(value("Ruined Catapult reclaimed", &[]), 5.0), 5),
+        ];
+        let completions = credit_completions(&observations, |session| ContributorId(if session.0 == 3 { 1 } else { session.0 }));
+        assert_eq!(
+            completions,
+            HashMap::from([("Ruined Catapult reclaimed".to_owned(), 2), ("Ruined Ballista reclaimed".to_owned(), 1)])
+        );
     }
 
     #[test]

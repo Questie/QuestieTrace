@@ -23,7 +23,7 @@ use crate::resources::item_name_for;
 use indexmap::IndexMap;
 use serde::Serialize;
 use spill::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// Lookup directory -> (locale, module) pairs.
@@ -321,26 +321,28 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
 
     // Forever reveals a quest's objectives in stages: the highest count two sessions saw.
     let objective_count = acc.objective_count.aggregate_highest();
-    // Objectives left without any objective (every match of the quest was rejected) are dropped.
     let sessions = &acc.sessions;
+    // Each triggerEnd with the highest confidence of its observations; a merge that exports
+    // nothing leaves the quest out. Its credited objectives' completions are read along: the
+    // objectives' progress matches must explain a share of them (TS reads the triggerEnd
+    // observations with the objectives').
+    let (merged_trigger_ends, completions) = unzip(acc.trigger_end.finish()?.merge(|obs| {
+        let confidence = obs.iter().map(|o| o.confidence).max().unwrap_or(Confidence::Low);
+        let merged = trigger_end::merge(obs, zone_or_sort.get(&obs[0].entity_id).map(|zone| zone.0)).map(|value| (value, confidence));
+        (merged, trigger_end::credit_completions(obs, |session| sessions.contributor(session)))
+    })?);
+    let merged_trigger_ends: IndexMap<i64, (trigger_end::QuestTriggerEndValue, Confidence)> = only_defined(merged_trigger_ends);
+    let no_completions = HashMap::new();
+    // Objectives left without any objective (every match of the quest was rejected) are dropped.
     let merged_objectives: IndexMap<i64, objectives::QuestObjectivesValue> = acc
         .objectives
         .finish()?
-        .merge(|observations| objectives::merge(observations, |session| sessions.contributor(session)))?
-        .into_iter()
-        .filter(|(_, value)| matched_objective_count(value) > 0)
-        .collect();
-    // Each triggerEnd with the highest confidence of its observations; a merge that exports
-    // nothing leaves the quest out.
-    let merged_trigger_ends: IndexMap<i64, (trigger_end::QuestTriggerEndValue, Confidence)> = acc
-        .trigger_end
-        .finish()?
-        .merge(|obs| {
-            let confidence = obs.iter().map(|o| o.confidence).max().unwrap_or(Confidence::Low);
-            trigger_end::merge(obs, zone_or_sort.get(&obs[0].entity_id).map(|zone| zone.0)).map(|value| (value, confidence))
+        .merge(|observations| {
+            let completions = completions.get(&observations[0].entity_id).unwrap_or(&no_completions);
+            objectives::merge(observations, |session| sessions.contributor(session), completions)
         })?
         .into_iter()
-        .filter_map(|(id, merged)| Some((id, merged?)))
+        .filter(|(_, value)| matched_objective_count(value) > 0)
         .collect();
     // A quest's objectives and triggerEnd are kept only when together they cover every objective
     // the API reports. Event objectives are not counted by the API, so their triggerEnds (high and
@@ -1030,6 +1032,46 @@ mod tests {
 ]"#;
         assert_eq!(module(&lost_ones_progressed(), "killCredit-review.json"), expected);
         assert_eq!(module(&finalized(vec![]), "killCredit-review.json"), "[]");
+    }
+
+    #[test]
+    fn exports_only_the_trigger_end_when_the_npc_the_objective_progressed_with_explains_too_few_completions() {
+        // 6 of 40 characters that completed the objective had a Stromgarde Cavalryman targeted: more
+        // than the 5 needed when the completions are unknown, fewer than a fifth of them.
+        let text = "Pouch of Tomb Dust thrown into the sea behind Stromgarde";
+        let sessions = (0..40)
+            .map(|i| {
+                let completion = QuestTriggerEndValue {
+                    text: text.into(),
+                    locations: vec![(40.0, vec![(56.11, 61.64)])],
+                };
+                let cavalryman = ObjectiveMatch {
+                    kind: ObjectiveKind::Monster,
+                    name: "Stromgarde Cavalryman".into(),
+                    text: format!("0/1 {text}"),
+                    id: 2738.0,
+                    value: None,
+                    index: 0,
+                    progress: true,
+                };
+                StagedSession {
+                    objective_count: SessionScalars::new(vec![obs(QUEST, Num(1.0))]),
+                    objectives: if i < 6 {
+                        objectives::per_session(vec![obs(QUEST, vec![cavalryman])])
+                    } else {
+                        vec![]
+                    },
+                    trigger_end: vec![Observation::new(QUEST, completion, Confidence::Medium, 12.0)],
+                    ..StagedSession::default()
+                }
+            })
+            .collect();
+        let quest = record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(!quest.contains("questKeys.objectives"), "{quest}");
+        assert!(
+            quest.contains(&format!("[questKeys.triggerEnd] = {{\"{text}\",{{[40]={{{{56.11,61.64}}}}}}}},")),
+            "{quest}"
+        );
     }
 
     // describe("requiredRaces and requiredClasses")

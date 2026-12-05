@@ -1049,6 +1049,14 @@ pub fn per_session(observations: Vec<Observation<Vec<ObjectiveMatch>>>) -> Vec<O
         .collect()
 }
 
+/// Share of the contributors who completed an objective that its progress matches must account
+/// for. Below it, the NPC was only by chance the one targeted (92872: 3 of 234 had a Stromgarde
+/// Cavalryman targeted when they threw the pouch), or the objective is an event few happen to have
+/// a target for.
+const PROGRESS_MIN_EXPLAINED: f64 = 0.2;
+/// Contributors a progress-matched objective needs when how many completed it is not known.
+const PROGRESS_MIN_CONTRIBUTORS: usize = 5;
+
 /// Share of the most common NPC's contributors an NPC needs to be part of a kill credit. A stopgap:
 /// an NPC targeted right after the one that made the objective progress is sometimes taken for it,
 /// and rare NPCs that do credit the objective are left out with them.
@@ -1072,8 +1080,14 @@ type CandidatesBySlot = IndexMap<usize, IndexMap<Num, Candidate>>;
 /// different ids (creatures sharing a name), so a slot matched by name gets one id: the one matched
 /// in the most sessions, lowest id on ties. A slot matched by its progress keeps every NPC that
 /// made it progress often enough: with several, it is one objective credited by any of them.
-/// `contributor_of` names the contributor of a session.
-pub fn merge(observations: &[Observation<Vec<ObjectiveSlot>>], contributor_of: impl Fn(SessionId) -> ContributorId) -> QuestObjectivesValue {
+/// `contributor_of` names the contributor of a session. `completions` are the contributors who
+/// completed an objective, by its text without progress: known for objectives completed by a
+/// single credit, from their triggerEnd observations.
+pub fn merge(
+    observations: &[Observation<Vec<ObjectiveSlot>>],
+    contributor_of: impl Fn(SessionId) -> ContributorId,
+    completions: &HashMap<String, usize>,
+) -> QuestObjectivesValue {
     let (mut monsters, mut objects, mut items) = (CandidatesBySlot::new(), CandidatesBySlot::new(), CandidatesBySlot::new());
     // Objective index -> the text of the progress match last seen there.
     let mut progress_slots: HashMap<usize, &str> = HashMap::new();
@@ -1134,6 +1148,14 @@ pub fn merge(observations: &[Observation<Vec<ObjectiveSlot>>], contributor_of: i
             creature_ids.insert(pick(&candidates));
             continue;
         };
+        // The progress matches must explain enough of the objective's completions.
+        let contributors = candidates.values().flat_map(|candidate| &candidate.contributors).collect::<HashSet<_>>().len();
+        let needed = completions
+            .get(text)
+            .map_or(PROGRESS_MIN_CONTRIBUTORS as f64, |&completed| completed as f64 * PROGRESS_MIN_EXPLAINED);
+        if (contributors as f64) < needed {
+            continue;
+        }
         let mut ranked: Vec<(Num, Candidate)> = candidates.into_iter().collect();
         ranked.sort_by(|a, b| b.1.contributors.len().cmp(&a.1.contributors.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0)));
         let most = ranked[0].1.contributors.len() as f64;
@@ -1862,9 +1884,14 @@ mod tests {
         }
     }
 
-    /// The merge with every session its own contributor.
+    /// A progress match needs 5 contributors when how many completed the objective is not known.
+    fn in_five_sessions(found: ObjectiveMatch) -> Vec<Observation<Vec<ObjectiveSlot>>> {
+        (1..=5).map(|session| obs(vec![found.clone()], 1.0, session)).collect()
+    }
+
+    /// The merge with every session its own contributor, the completions unknown.
     fn merged(observations: &[Observation<Vec<ObjectiveSlot>>]) -> QuestObjectivesValue {
-        merge(observations, |session| ContributorId(session.0))
+        merge(observations, |session| ContributorId(session.0), &HashMap::new())
     }
 
     #[test]
@@ -1890,14 +1917,14 @@ mod tests {
             ("0/8 Deathguards motivated", "Deathguard Cyrus", Some(CreatureIcon::Interact)),
         ];
         for (text, npc, icon) in cases {
-            let merged = merged(&[obs(vec![by_progress(npc, text, 7.0, 0)], 1.0, 1)]);
+            let merged = merged(&in_five_sessions(by_progress(npc, text, 7.0, 0)));
             assert_eq!(merged.creature_icons, icon.map(|icon| (7.0, icon)).into_iter().collect::<Vec<_>>(), "{text}");
         }
     }
 
     /// Whether a progress match of `text` to the NPC `npc` reaches the merged creatures.
     fn progress_kept(text: &str, npc: &str) -> bool {
-        !merged(&[obs(vec![by_progress(npc, text, 7.0, 0)], 1.0, 1)]).creatures.is_empty()
+        !merged(&in_five_sessions(by_progress(npc, text, 7.0, 0))).creatures.is_empty()
     }
 
     #[test]
@@ -1935,6 +1962,35 @@ mod tests {
         for (text, npc) in cases {
             assert!(!progress_kept(text, npc), "{text} matched to {npc}");
         }
+    }
+
+    // describe("progress matches that explain too few completions")
+
+    const POUCH: &str = "0/1 Pouch of Tomb Dust thrown into the sea behind Stromgarde";
+
+    #[test]
+    fn drops_a_progress_match_fewer_than_a_fifth_of_the_contributors_who_completed_the_objective_made() {
+        // 92872: three characters had a Stromgarde Cavalryman targeted when they threw the pouch,
+        // 234 completed it.
+        let completions = HashMap::from([("Pouch of Tomb Dust thrown into the sea behind Stromgarde".to_owned(), 234)]);
+        let cavalrymen = progressed(2738.0, "Stromgarde Cavalryman", POUCH, 30, 0, 0);
+        assert_eq!(
+            merge(&cavalrymen, |session| ContributorId(session.0), &completions).creatures,
+            Vec::<f64>::new()
+        );
+    }
+
+    #[test]
+    fn keeps_a_progress_match_a_fifth_of_the_completions_were_made_with() {
+        let completions = HashMap::from([("Pinto Horse".to_owned(), 100)]);
+        let pintos = progressed(1.0, "Pinto", "0/1 Pinto Horse", 20, 0, 0);
+        assert_eq!(merge(&pintos, |session| ContributorId(session.0), &completions).creatures, [1.0]);
+    }
+
+    #[test]
+    fn drops_a_progress_match_of_fewer_than_5_contributors_when_the_completions_are_unknown() {
+        assert_eq!(merged(&progressed(1.0, "Pinto", "0/3 Pinto Horse", 4, 0, 0)).creatures, Vec::<f64>::new());
+        assert_eq!(merged(&progressed(1.0, "Pinto", "0/3 Pinto Horse", 5, 0, 0)).creatures, [1.0]);
     }
 
     // describe("kill credits")
@@ -2008,7 +2064,7 @@ mod tests {
             progressed(760.0, "Lost One Muckdweller", text, 40, 0, 100),
         ]
         .concat();
-        let value = merge(&quest, |session| ContributorId(if session.0 >= 100 { 100 } else { session.0 }));
+        let value = merge(&quest, |session| ContributorId(if session.0 >= 100 { 100 } else { session.0 }), &HashMap::new());
         assert_eq!((value.creatures, value.kill_credits), (vec![759.0], vec![]));
     }
 
