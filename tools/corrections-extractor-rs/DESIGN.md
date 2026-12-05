@@ -27,8 +27,12 @@ The port keeps the observable behaviour and changes how it is computed:
 | Scalar observations summarized on the main thread | Pre-merged per session and value on the worker that observed them |
 | Raw custom-merge observations on disk | On disk too, for the run only: one log per field, keyed by entity, merged one segment of entities at a time (`src/spilled.rs`, `crates/spill`). At about 50 KB per submission they outgrew memory |
 
-Source: a local trace-data checkout only (`--trace-data` or `TRACE_DATA_DIR`). Runs against the
-OVH bucket sync it first.
+Source: a trace-data checkout or a directory of packs (`--trace-data` or `TRACE_DATA_DIR`), or
+the packs of the archive bucket (`--remote` or `TRACE_REMOTE`), read without storing them. A
+worker reads a batch of the listing at a time: neighbouring frames of one pack, up to 16 MiB,
+in one read, which for the bucket is one request (`trace_pack::source`). Each worker downloads
+its own batch, so there is no download queue and nothing to keep in step with the fold; what a
+run holds of the bucket at any time is one batch per thread.
 
 Each worker decodes a submission into its own arena (bumpalo) and resets it once the
 submission is observed: decoded values own nothing, so a submission's tree is freed at once

@@ -20,6 +20,8 @@ Every tool that reads traces takes one directory, as `--trace-data` or `TRACE_DA
 - **A checkout:** it holds `submissions/<yyyy-mm>/*.json`.
 - **Packs:** it holds `packs/`, with `.pack` files at any depth.
 
+The corrections extractor also reads the packs straight from the archive bucket, without storing them, with `--remote ovhcloud-uk:intake-archive-bucket` or `TRACE_REMOTE`; see its [README](README.md). The other tools read a directory only.
+
 A directory with both is refused. A tool reads either kind the same way: the same submissions in the same order, and the same output. Both extractors were compared over 199,967 submissions on 2026-11-25; see [REQUIRED_EXPORTER_CHANGES.md](../../REQUIRED_EXPORTER_CHANGES.md#parity-run).
 
 **Packs on several disks** are read as one directory of links:

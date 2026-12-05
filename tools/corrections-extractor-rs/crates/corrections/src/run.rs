@@ -1,10 +1,12 @@
-//! A full extraction run over a local trace-data checkout. Ports the parts of
-//! `extract-corrections.ts` that remain without the incremental store.
+//! A full extraction run over an archive: a trace-data checkout, a directory of packs, or the
+//! packs of the archive bucket. Ports the parts of `extract-corrections.ts` that remain without
+//! the incremental store.
 //!
-//! Submissions are read newest first, decoded and observed on worker threads, and folded in
-//! order on this thread, so of each session only the first copy met (the
-//! newest, so the most complete) is used. Exports are cumulative: one session shows up in
-//! many submissions.
+//! Submissions are read newest first, a batch at a time (neighbouring frames of a pack in one
+//! read), decoded and observed on worker threads, and folded in order on this thread, so of each
+//! session only the first copy met (the newest, so the most complete) is used. Exports are
+//! cumulative: one session shows up in many submissions. Nothing read from a bucket is written to
+//! disk: a worker downloads its batch, observes it and lets it go.
 
 use crate::accumulator::Accumulator;
 use crate::finalize::{finalize, Bundle, ItemMissingFromCsv};
@@ -14,15 +16,18 @@ use crate::pipeline::process_in_order;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use trace_data::source::in_sample;
+use trace_data::submission::Submission;
 use trace_data::{Arena, Inflater, SessionKey};
-use trace_pack::source::{self, StoredSubmission};
+use trace_pack::source::{self, Archive, StoredSubmission};
 
 pub struct Options {
-    pub trace_data: PathBuf,
+    /// Where the submissions are read from.
+    pub archive: Archive,
     pub output: PathBuf,
     /// Only this percentage of submissions, the same ones every run.
     pub sample_percent: Option<f64>,
@@ -88,10 +93,36 @@ struct ObservedSession {
     staged: Option<StagedSession>,
 }
 
-/// Decodes and observes one submission. Sessions in `used` were folded from newer
-/// submissions: their copies here are duplicates and not observed.
-fn observe_submission(file: &StoredSubmission, inflater: &mut Inflater, arena: &mut Arena, used: &RwLock<HashSet<SessionKey>>) -> ObservedSubmission {
-    let submission = file.read(inflater);
+/// Why a batch of submissions could not be observed. Either ends the run.
+enum BatchFailure {
+    /// The batch could not be downloaded, with the reason.
+    Download(String),
+    /// Observing the submission with this key panicked.
+    Observing(String),
+}
+
+/// Reads a batch of the listing and observes each of its submissions, in order.
+fn observe_batch(
+    batch: &[StoredSubmission],
+    inflater: &mut Inflater,
+    arena: &mut Arena,
+    used: &RwLock<HashSet<SessionKey>>,
+) -> Result<Vec<ObservedSubmission>, BatchFailure> {
+    let fetched = source::fetch(batch).map_err(|error| BatchFailure::Download(error.to_string()))?;
+    let mut observed = Vec::with_capacity(batch.len());
+    for (index, file) in batch.iter().enumerate() {
+        // Caught here to name the submission: the batch holds many. The run ends either way.
+        let submission = catch_unwind(AssertUnwindSafe(|| {
+            observe_submission(&file.key, fetched.submission(index, inflater), inflater, arena, used)
+        }));
+        observed.push(submission.map_err(|_| BatchFailure::Observing(file.key.clone()))?);
+    }
+    Ok(observed)
+}
+
+/// Decodes and observes one submission, read from the file `key` names. Sessions in `used` were
+/// folded from newer submissions: their copies here are duplicates and not observed.
+fn observe_submission(key: &str, submission: Submission, inflater: &mut Inflater, arena: &mut Arena, used: &RwLock<HashSet<SessionKey>>) -> ObservedSubmission {
     // A character is counted once per contributor (see observers/quest/characters.rs).
     let contributor_id = (!submission.contributor_id.is_empty()).then(|| submission.contributor_id.clone());
     let decoded = submission.decode(arena);
@@ -114,7 +145,7 @@ fn observe_submission(file: &StoredSubmission, inflater: &mut Inflater, arena: &
         }
     }
     let observed = ObservedSubmission {
-        key: file.key.clone(),
+        key: key.to_owned(),
         export_count: decoded.traces.len(),
         dropped_exports: decoded.dropped_exports,
         error: decoded.error,
@@ -176,14 +207,17 @@ fn fold(submission: ObservedSubmission, acc: &mut Accumulator, tally: &mut Tally
     Ok(())
 }
 
-/// Submissions each worker may observe past the fold: enough that a large submission rarely
-/// holds the others up, few enough that observed results do not pile up.
+/// Batches each worker may observe past the fold: enough that a large submission rarely holds
+/// the others up, few enough that observed results do not pile up.
 const AHEAD_PER_THREAD: usize = 4;
 const PROGRESS_EVERY: usize = 2000;
 
 /// Runs the extraction and writes every output file; meta.json last, as the mark of a complete run.
 pub fn run(options: &Options, log: &dyn Fn(&str)) -> Result<Meta, String> {
-    let mut files = source::list(&options.trace_data).map_err(|e| format!("{} has no readable submissions directory: {e}", options.trace_data.display()))?;
+    let mut files = options.archive.list().map_err(|e| match &options.archive {
+        Archive::Directory(directory) => format!("{} has no readable submissions directory: {e}", directory.display()),
+        Archive::Bucket(_) => format!("The packs of {} could not be listed: {e}", options.archive),
+    })?;
     if let Some(percent) = options.sample_percent {
         files.retain(|file| in_sample(&file.key, percent));
     }
@@ -214,19 +248,30 @@ fn extract(options: &Options, files: &[StoredSubmission], spill_dir: &Path, log:
     let started = std::time::Instant::now();
     let mut folding = std::time::Duration::ZERO;
     let mut fold_error = None;
+    let mut batch_failure = None;
+    let mut done = 0;
     let threads = options.threads.max(1);
+    let batches = source::batches(files);
     let observed = process_in_order(
-        files,
+        &batches,
         threads,
         threads * AHEAD_PER_THREAD,
         || (Inflater::new(), Arena::new()),
-        |(inflater, arena), file| observe_submission(file, inflater, arena, &used),
-        |index, observed| {
+        |(inflater, arena), batch| observe_batch(&files[batch.clone()], inflater, arena, &used),
+        |_, observed| {
+            let observed = match observed {
+                Ok(observed) => observed,
+                Err(failure) => {
+                    batch_failure = Some(failure);
+                    return ControlFlow::Break(());
+                }
+            };
             let fold_started = std::time::Instant::now();
-            let folded = fold(observed, &mut acc, &mut tally, &used);
+            let before = done;
+            done += observed.len();
+            let folded = observed.into_iter().try_for_each(|submission| fold(submission, &mut acc, &mut tally, &used));
             folding += fold_started.elapsed();
-            let done = index + 1;
-            if done % PROGRESS_EVERY == 0 || done == files.len() {
+            if done / PROGRESS_EVERY > before / PROGRESS_EVERY || done == files.len() {
                 log(&format!("[{done}/{}] submissions observed", files.len()));
             }
             match folded {
@@ -240,11 +285,14 @@ fn extract(options: &Options, files: &[StoredSubmission], spill_dir: &Path, log:
         },
     );
     // An observer error aborts the run, keeping the previous output (as the TS tool does).
-    if let Err(index) = observed {
-        return Err(format!(
-            "Observing {} failed (see the panic above); keeping the previous output",
-            files[index].key
-        ));
+    let failed_observing = |key: &str| format!("Observing {key} failed (see the panic above); keeping the previous output");
+    match (observed, batch_failure) {
+        (_, Some(BatchFailure::Observing(key))) => return Err(failed_observing(&key)),
+        // What the batch holds would be missing from an output that looks complete.
+        (_, Some(BatchFailure::Download(error))) => return Err(format!("Reading {} failed: {error}; keeping the previous output", options.archive)),
+        // A panic outside any one submission, in a batch that starts at this one.
+        (Err(index), None) => return Err(failed_observing(&files[batches[index].start].key)),
+        (Ok(()), None) => {}
     }
     if let Some(error) = fold_error {
         return Err(spill_failed(error));
@@ -400,6 +448,9 @@ mod tests {
     use super::*;
     use crate::test_support::{export_string, stream, TempDir};
     use serde_json::{json, Value as Json};
+    use std::sync::Arc;
+    use trace_pack::pack::{build_frame, PackOptions, PackWriter, Scratch};
+    use trace_pack::remote::MemoryBucket;
 
     /// A session that names `quest_id` (above Classic's 9665, so it is exported) `title`.
     fn titled_session(started_at: f64, quest_id: i64, title: &str) -> Json {
@@ -445,7 +496,7 @@ mod tests {
 
         fn run(&self, output: &Path, threads: usize) -> Result<Meta, String> {
             let options = Options {
-                trace_data: self.dir.0.clone(),
+                archive: Archive::Directory(self.dir.0.clone()),
                 output: output.to_owned(),
                 sample_percent: None,
                 threads,
@@ -485,8 +536,6 @@ mod tests {
     /// checkout give the output the checkout gives, file for file.
     #[test]
     fn an_extraction_from_packs_writes_what_the_checkout_they_were_made_from_writes() {
-        use trace_pack::pack::{build_frame, PackOptions, PackWriter, Scratch};
-
         let checkout = Checkout::new();
         let old = export_string(&[titled_session(100.0, 96659, "Old Title")]);
         let new = export_string(&[titled_session(100.0, 96659, "New Title")]);
@@ -518,16 +567,16 @@ mod tests {
 
         let (from_checkout, from_packs) = (TempDir::new("from-checkout"), TempDir::new("from-packs"));
         let meta = checkout.run(&from_checkout.0, 2).unwrap();
-        let options = Options {
-            trace_data: packed.0.clone(),
-            output: from_packs.0.clone(),
+        let options = |archive: Archive, output: &TempDir| Options {
+            archive,
+            output: output.0.clone(),
             sample_percent: None,
             threads: 2,
             stats: false,
             spill_dir: packed.0.join("spill"),
             segment_bytes: crate::spilled::SEGMENT_BYTES,
         };
-        let packed_meta = run(&options, &|_| {}).unwrap();
+        let packed_meta = run(&options(Archive::Directory(packed.0.clone()), &from_packs), &|_| {}).unwrap();
 
         assert_eq!(
             (
@@ -542,6 +591,66 @@ mod tests {
         let (expected, written) = (output_files(&from_checkout.0), output_files(&from_packs.0));
         assert!(expected.len() > 2, "{:?}", expected.keys());
         assert_eq!(written, expected);
+
+        // And the same again from a bucket that holds the two packs.
+        let bucket = Arc::new(MemoryBucket::new());
+        for pack in ["packs/a.pack", "packs/b.pack"] {
+            bucket.put(pack, std::fs::read(packed.0.join(pack)).unwrap());
+        }
+        let from_bucket = TempDir::new("from-bucket");
+        let bucket_meta = run(&options(Archive::Bucket(bucket), &from_bucket), &|_| {}).unwrap();
+        assert_eq!(bucket_meta.skipped_files.len(), 1);
+        assert_eq!(output_files(&from_bucket.0), expected);
+    }
+
+    /// One pack in a bucket: two submissions that each name a quest.
+    fn bucket_with_two_submissions() -> Arc<MemoryBucket> {
+        let (mut scratch, options, mut writer) = (Scratch::new(), PackOptions::default(), PackWriter::new());
+        for (key, quest, title) in [
+            ("2026-10/2026-10-01_000000Z_s0.json", 96659, "One"),
+            ("2026-10/2026-10-02_000000Z_s1.json", 96660, "Other"),
+        ] {
+            let file = json!({ "id": key, "export_string": export_string(&[titled_session(100.0, quest, title)]) }).to_string();
+            writer.add(build_frame(key, file.as_bytes(), &options, &mut scratch).unwrap());
+        }
+        let bucket = Arc::new(MemoryBucket::new());
+        bucket.put("packs/2026/10/03/00-x.pack", writer.finish(options.level).unwrap());
+        bucket
+    }
+
+    #[test]
+    fn a_download_that_fails_ends_the_run_and_keeps_the_previous_output() {
+        let bucket = bucket_with_two_submissions();
+        let directory = TempDir::new("bucket-run");
+        let options = Options {
+            archive: Archive::Bucket(bucket.clone()),
+            output: directory.0.join("output"),
+            sample_percent: None,
+            threads: 2,
+            stats: false,
+            spill_dir: directory.0.join("spill"),
+            segment_bytes: crate::spilled::SEGMENT_BYTES,
+        };
+        run(&options, &|_| {}).unwrap();
+        let before = output_files(&options.output);
+        assert!(before["foreverQuestTraces.lua"].contains("Other"), "{}", before["foreverQuestTraces.lua"]);
+
+        // The listing still answers; the submissions do not arrive.
+        let downloads_before = bucket.downloads().len();
+        source::list_remote(bucket.clone()).unwrap();
+        bucket.fail_after(Some(bucket.downloads().len() - downloads_before));
+        let error = run(&options, &|_| {}).unwrap_err();
+        assert!(
+            error.starts_with("Reading bucket memory failed: ") && error.ends_with("keeping the previous output"),
+            "{error}"
+        );
+        assert_eq!(output_files(&options.output), before);
+
+        // Nor does a bucket that cannot be listed read as an empty one.
+        bucket.fail_after(Some(0));
+        let error = run(&options, &|_| {}).unwrap_err();
+        assert!(error.starts_with("The packs of bucket memory could not be listed: "), "{error}");
+        assert_eq!(output_files(&options.output), before);
     }
 
     #[test]
@@ -618,7 +727,9 @@ mod tests {
             let key = "2026-10/2026-10-01_000000Z_s0.json";
             checkout.write(key, submission);
             let file = StoredSubmission::file(key.to_owned(), checkout.dir.0.join("submissions").join(key));
-            let observed = observe_submission(&file, &mut Inflater::new(), &mut Arena::new(), &RwLock::new(HashSet::new()));
+            let mut inflater = Inflater::new();
+            let submission = file.read(&mut inflater);
+            let observed = observe_submission(key, submission, &mut inflater, &mut Arena::new(), &RwLock::new(HashSet::new()));
             observed
                 .sessions
                 .into_iter()

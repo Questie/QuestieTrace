@@ -1,7 +1,9 @@
-//! `corrections-extractor-rs`: extracts Questie corrections and translations from a local
-//! trace-data checkout. See README.md.
+//! `corrections-extractor-rs`: extracts Questie corrections and translations from a trace-data
+//! checkout, a directory of packs, or the packs of the archive bucket. See README.md.
 
 use corrections::run::{run, Options};
+use std::sync::Arc;
+use trace_pack::source::Archive;
 
 /// Decoding allocates many small values on every thread; the system allocator contends on them.
 #[global_allocator]
@@ -20,14 +22,26 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "\
-Usage: corrections-extractor-rs [--trace-data DIR] [--output DIR] [--sample PERCENT] [--threads N]
+Usage: corrections-extractor-rs [--trace-data DIR | --remote REMOTE:BUCKET] [--output DIR]
+                                [--sample PERCENT] [--threads N] [--rclone-config FILE]
                                 [--spill-dir DIR] [--spill-segment-mib N]
 
-  --trace-data DIR   trace-data checkout (default: $TRACE_DATA_DIR)
+  --trace-data DIR   trace-data checkout, or a directory that holds packs/
+                     (default: $TRACE_DATA_DIR)
+  --remote REMOTE:BUCKET
+                     read the packs from the archive bucket instead, without storing them:
+                     an rclone remote and the bucket, such as
+                     ovhcloud-uk:intake-archive-bucket (default: $TRACE_REMOTE). A sample
+                     downloads only its submissions
+  --rclone-config FILE
+                     the rclone configuration that holds the remote's key (default:
+                     $RCLONE_CONFIG, or where rclone keeps it). rclone itself is not needed
   --output DIR       where the modules go (default: output, or output/sample-<PERCENT>)
   --sample PERCENT   only this percentage of submissions, the same ones every run
                      (default: $EXTRACT_SAMPLE)
-  --threads N        decoding threads (default: one per core)
+  --threads N        threads that read, decode and observe (default: one per core). With
+                     --remote each downloads its own batches: more threads than cores help
+                     when the download is what the run waits for
   --stats            log approximately how much memory the fold holds per field
   --spill-dir DIR    where the observations are written while the run lasts: about 50 KB per
                      submission, plus a copy of the largest field while it is split. It must be
@@ -38,7 +52,7 @@ Usage: corrections-extractor-rs [--trace-data DIR] [--output DIR] [--sample PERC
                      few times as much (default: 256)";
 
 struct Args {
-    trace_data: PathBuf,
+    archive: Archive,
     output: PathBuf,
     sample_percent: Option<f64>,
     threads: Option<usize>,
@@ -55,8 +69,37 @@ fn parse_sample(value: &str) -> Result<f64, String> {
     Ok(percent)
 }
 
+/// The archive the flags name, or else the environment. One of a kind names it; a flag is
+/// taken over the environment, so a directory given on the command line reads that directory
+/// whatever TRACE_REMOTE is set to.
+fn archive_of(directory: Option<PathBuf>, remote: Option<String>, rclone_config: Option<PathBuf>) -> Result<Archive, String> {
+    let from_environment = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let (directory, remote) = match (directory, remote) {
+        (None, None) => (
+            from_environment("TRACE_DATA_DIR").map(PathBuf::from),
+            from_environment("TRACE_REMOTE").map(|remote| remote.to_string_lossy().into_owned()),
+        ),
+        flags => flags,
+    };
+    match (directory, remote) {
+        (Some(directory), None) => Ok(Archive::Directory(directory)),
+        (None, Some(remote)) => {
+            let bucket = trace_pack::remote::open(&remote, rclone_config.as_deref()).map_err(|error| format!("--remote {remote}: {error:#}"))?;
+            Ok(Archive::Bucket(Arc::new(bucket)))
+        }
+        (Some(_), Some(_)) => Err(format!(
+            "Name one archive: a directory (--trace-data, TRACE_DATA_DIR) or a bucket (--remote, TRACE_REMOTE), not both.\n\n{USAGE}"
+        )),
+        (None, None) => Err(format!(
+            "Set --trace-data or TRACE_DATA_DIR to a trace-data checkout or a directory of packs, or --remote or TRACE_REMOTE to the archive bucket.\n\n{USAGE}"
+        )),
+    }
+}
+
 fn parse_args() -> Result<Args, String> {
-    let mut trace_data = std::env::var_os("TRACE_DATA_DIR").map(PathBuf::from);
+    let mut trace_data = None;
+    let mut remote = None;
+    let mut rclone_config = None;
     let mut output = None;
     let mut sample_percent = match std::env::var("EXTRACT_SAMPLE") {
         Ok(value) if !value.is_empty() => Some(parse_sample(&value)?),
@@ -71,6 +114,8 @@ fn parse_args() -> Result<Args, String> {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--trace-data" => trace_data = Some(PathBuf::from(value()?)),
+            "--remote" => remote = Some(value()?),
+            "--rclone-config" => rclone_config = Some(PathBuf::from(value()?)),
             "--output" => output = Some(PathBuf::from(value()?)),
             "--sample" => sample_percent = Some(parse_sample(&value()?)?),
             "--threads" => {
@@ -89,14 +134,14 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("Unknown argument {other}\n\n{USAGE}")),
         }
     }
-    let trace_data = trace_data.ok_or_else(|| format!("Set --trace-data or TRACE_DATA_DIR to a trace-data checkout.\n\n{USAGE}"))?;
+    let archive = archive_of(trace_data, remote, rclone_config)?;
     // A sample gets its own output, so it never replaces the full one.
     let output = output.unwrap_or_else(|| match sample_percent {
         Some(percent) => PathBuf::from("output").join(format!("sample-{percent}")),
         None => PathBuf::from("output"),
     });
     Ok(Args {
-        trace_data,
+        archive,
         output,
         sample_percent,
         threads,
@@ -136,7 +181,7 @@ fn main() -> ExitCode {
     };
     let started = Instant::now();
     let options = Options {
-        trace_data: args.trace_data,
+        archive: args.archive,
         output: args.output.clone(),
         sample_percent: args.sample_percent,
         threads,
