@@ -7,7 +7,7 @@
 //! many submissions.
 
 use crate::accumulator::Accumulator;
-use crate::finalize::{finalize, Bundle};
+use crate::finalize::{finalize, Bundle, ItemMissingFromCsv};
 use crate::lua::iso_timestamp;
 use crate::observe::{observe_session, StagedSession};
 use crate::pipeline::process_in_order;
@@ -52,9 +52,9 @@ pub struct Meta {
     pub partial_files: Vec<PartialFile>,
     /// Session copies skipped because a newer copy was already folded in.
     pub duplicate_sessions_skipped: usize,
-    /// Exported items without a name in an ItemSparse CSV (merge/resources): the CSVs may need an
-    /// update. Ascending.
-    pub items_missing_from_csv: Vec<i64>,
+    /// Exported items and the locales whose ItemSparse CSV (merge/resources) has no name for them:
+    /// the CSVs may need an update. Ascending.
+    pub items_missing_from_csv: Vec<ItemMissingFromCsv>,
     pub generated_at: String,
 }
 

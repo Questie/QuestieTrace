@@ -170,11 +170,16 @@ fn main() -> ExitCode {
                 );
             }
             if !meta.items_missing_from_csv.is_empty() {
-                let shown: Vec<String> = meta.items_missing_from_csv.iter().take(20).map(i64::to_string).collect();
+                let shown: Vec<String> = meta
+                    .items_missing_from_csv
+                    .iter()
+                    .take(20)
+                    .map(|item| format!("{} ({})", item.id, item.locales.join(", ")))
+                    .collect();
                 let more = if meta.items_missing_from_csv.len() > 20 { ", ..." } else { "" };
                 let meta_path = args.output.join("meta.json");
                 eprintln!(
-                    "{} item(s) have no name in the ItemSparse CSVs and use their trace name, the CSVs may need an update: {}{more} (full list in {})",
+                    "{} item(s) have no name in the ItemSparse CSV of at least one locale, which uses their trace name instead, the CSVs may need an update: {}{more} (full list in {})",
                     meta.items_missing_from_csv.len(),
                     shown.join(", "),
                     std::path::absolute(&meta_path).unwrap_or(meta_path).display()

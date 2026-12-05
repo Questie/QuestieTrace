@@ -23,7 +23,7 @@ use crate::resources::item_name_for;
 use indexmap::IndexMap;
 use serde::Serialize;
 use spill::Result;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 
 /// Lookup directory -> (locale, module) pairs.
@@ -35,7 +35,31 @@ pub struct Bundle {
     pub lookups: LookupModules,
     /// Exported items, in the corrections or a lookup, without a name in the ItemSparse CSV of
     /// their locale, so their trace name is used: the CSVs may need an update. Ascending.
-    pub items_missing_from_csv: Vec<i64>,
+    pub items_missing_from_csv: Vec<ItemMissingFromCsv>,
+}
+
+/// lookups.ts `ItemMissingFromCsv`: an exported item and the locales whose ItemSparse CSV has no
+/// name for it, sorted.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ItemMissingFromCsv {
+    pub id: i64,
+    pub locales: Vec<String>,
+}
+
+/// lookups.ts `mergeItemsMissingFromCsv`: items missing from the CSVs of several locales, as one
+/// entry per item, ascending, with its locales sorted.
+fn merge_items_missing_from_csv(missing: impl IntoIterator<Item = (i64, String)>) -> Vec<ItemMissingFromCsv> {
+    let mut locales: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    for (id, locale) in missing {
+        locales.entry(id).or_default().insert(locale);
+    }
+    locales
+        .into_iter()
+        .map(|(id, locales)| ItemMissingFromCsv {
+            id,
+            locales: locales.into_iter().collect(),
+        })
+        .collect()
 }
 
 /// Records under construction: id -> fields in the order they were added.
@@ -707,14 +731,14 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
 
     let exported_items: Vec<(i64, Record)> = items.below_max_dropped(max.item).into_iter().collect();
     let (lookups, lookup_items_missing) = finalize_lookups(&acc.lookups);
-    let mut items_missing_from_csv: Vec<i64> = exported_items
-        .iter()
-        .map(|&(id, _)| id)
-        .filter(|&id| item_name_for("enUS", id).is_none())
-        .chain(lookup_items_missing)
-        .collect();
-    items_missing_from_csv.sort_unstable();
-    items_missing_from_csv.dedup();
+    let items_missing_from_csv = merge_items_missing_from_csv(
+        exported_items
+            .iter()
+            .map(|&(id, _)| id)
+            .filter(|&id| item_name_for("enUS", id).is_none())
+            .map(|id| (id, "enUS".to_owned()))
+            .chain(lookup_items_missing),
+    );
     Ok(Bundle {
         modules: vec![
             (
@@ -829,8 +853,8 @@ fn sorted_locales<T: Eq + Hash>(by_locale: &IndexMap<String, ScalarSummary<T>>) 
 /// was observed (a rare object is seen in one session). Objective texts use the default policy.
 ///
 /// Also returns the items without a name in the ItemSparse CSV of a locale they are written for,
-/// in no particular order.
-fn finalize_lookups(acc: &LookupAccumulator) -> (LookupModules, Vec<i64>) {
+/// with that locale, in no particular order.
+fn finalize_lookups(acc: &LookupAccumulator) -> (LookupModules, Vec<(i64, String)>) {
     let mut npcs = Vec::new();
     for locale in sorted_locales(&acc.npc_name) {
         let sub_names = values_for(&acc.npc_sub_name, &locale, ScalarSummary::aggregate_agreed);
@@ -889,7 +913,7 @@ fn finalize_lookups(acc: &LookupAccumulator) -> (LookupModules, Vec<i64>) {
             .map(|(id, name)| {
                 let csv_name = item_name_for(&locale, id);
                 if csv_name.is_none() {
-                    items_missing_from_csv.push(id);
+                    items_missing_from_csv.push((id, locale.clone()));
                 }
                 (id, Js::Str(csv_name.map_or(name, str::to_owned)))
             })
@@ -1541,7 +1565,25 @@ mod tests {
         let lookups = bundle.lookups.iter().find(|(name, _)| *name == "lookupItems").expect("item lookups");
         assert!(lookups.1[0].1.contains("[30000] = \"New Name\""), "{:?}", lookups.1[0].1);
         // Item 30000 is in no ItemSparse CSV, so it keeps its trace name and is reported.
-        assert_eq!(bundle.items_missing_from_csv, [30000]);
+        assert_eq!(bundle.items_missing_from_csv, [missing(30000, &["deDE"])]);
+    }
+
+    fn missing(id: i64, locales: &[&str]) -> ItemMissingFromCsv {
+        ItemMissingFromCsv {
+            id,
+            locales: locales.iter().map(|&locale| locale.to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn lists_each_item_missing_from_the_csvs_once_with_the_locales_it_is_missing_from() {
+        let missing_from = merge_items_missing_from_csv([
+            (30000, "frFR".to_owned()),
+            (25, "deDE".to_owned()),
+            (30000, "deDE".to_owned()),
+            (30000, "frFR".to_owned()),
+        ]);
+        assert_eq!(missing_from, [missing(25, &["deDE"]), missing(30000, &["deDE", "frFR"])]);
     }
 
     /// The bundle after one session looted each (item, name) with the client in `locale`: for
@@ -1570,7 +1612,7 @@ mod tests {
         let bundle = looted("enUS", &[(247886, "Sack of \"Picture\" Books of the Bear")]);
         let item = record(module(&bundle, "foreverItemTraces.lua"), 247886).expect("the item's record");
         assert!(item.contains("[itemKeys.name] = \"Sack of \\\"Picture\\\" Books\","), "{item}");
-        assert_eq!(bundle.items_missing_from_csv, Vec::<i64>::new());
+        assert_eq!(bundle.items_missing_from_csv, []);
 
         let bundle = looted("deDE", &[(2589, "Leinenstoff des Bären")]);
         assert!(item_lookup(&bundle, "deDE").contains("[2589] = \"Leinenstoff\","));
@@ -1585,7 +1627,7 @@ mod tests {
         let item = record(module(&bundle, "foreverItemTraces.lua"), 999999).expect("the item's record");
         assert!(item.contains("[itemKeys.name] = \"Brand New Item\","), "{item}");
         // Once, though both the corrections and the enUS lookup miss it.
-        assert_eq!(bundle.items_missing_from_csv, [999999]);
+        assert_eq!(bundle.items_missing_from_csv, [missing(999999, &["enUS"])]);
         assert!(item_lookup(&bundle, "enUS").contains("[999999] = \"Brand New Item\","));
     }
 
