@@ -5,7 +5,9 @@
 //! interaction. C_QuestLog.GetQuestObjectives exposes their text and finished state; a
 //! completed sample is correlated with the player's map position. Samples repeat the finished
 //! state long after the completion, so a location is recorded only on an objective's
-//! incomplete->complete transition, or on its first sample when it is first seen finished.
+//! incomplete->complete transition, or on its first sample when it is first seen finished. That
+//! sample usually comes from the session start, so its position is where the player logged in: it
+//! gets low confidence and only counts for quests without an observed transition.
 //!
 //! Some objectives of type "monster" are credited without any NPC being interacted with
 //! (Blizzard uses invisible credit NPCs, e.g. "0/1 Pouch of Tomb Dust thrown into the sea behind
@@ -70,16 +72,21 @@ fn better_zone(zone: &ZoneTally, best: &ZoneTally, preferred_zone: Option<f64>) 
 /// Merges repeated samples of one quest's completed event objective into Questie's triggerEnd,
 /// which carries one zone with one coordinate pair:
 ///
+/// 0. Only samples of the highest confidence count: event objectives seen completing beat
+///    credited monster objectives, and both beat event objectives first seen already completed
+///    (usually the login position).
 /// 1. Only samples with the text of the most recent sample count.
 /// 2. The zone is `preferred_zone` (the quest's zoneOrSort) when any sample observed it;
 ///    otherwise the zone with the most observations, then the most recent, then the lowest id.
 /// 3. Within that zone the most observed coordinate pair wins; ties go to the most recent.
 pub fn merge(observations: &[Observation<QuestTriggerEndValue>], preferred_zone: Option<f64>) -> QuestTriggerEndValue {
+    let confidence = observations.iter().map(|o| o.confidence).max().unwrap_or(Confidence::Low);
+    let observations: Vec<&Observation<QuestTriggerEndValue>> = observations.iter().filter(|o| o.confidence == confidence).collect();
     // The first of the latest observations, as `[...observations].sort((a, b) => b.t - a.t)`
     // then `find` read it. A scan instead of the sort, so a NaN time cannot make it panic; JS
     // leaves the order of NaN times to the engine.
     let mut latest: Option<&Observation<QuestTriggerEndValue>> = None;
-    for observation in observations.iter().filter(|o| !js::trim(&o.value.text).is_empty()) {
+    for &observation in observations.iter().filter(|o| !js::trim(&o.value.text).is_empty()) {
         if latest.is_none_or(|l| observation.t > l.t) {
             latest = Some(observation);
         }
@@ -96,7 +103,7 @@ pub fn merge(observations: &[Observation<QuestTriggerEndValue>], preferred_zone:
     };
 
     let mut zones: IndexMap<Num, ZoneTally> = IndexMap::new();
-    for observation in observations.iter().filter(|o| o.value.text == *latest_text) {
+    for observation in observations.iter().copied().filter(|o| o.value.text == *latest_text) {
         for (zone_id, positions) in &observation.value.locations {
             // `Number(zoneKey)` of the key `String(zoneID)` gives the number back.
             if !zone_id.is_finite() {
@@ -224,7 +231,8 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
                     text: text.to_owned(),
                     locations: vec![(zone_id + 0.0, vec![(questie.x, questie.y)])],
                 };
-                observations.push(Observation::new(quest_id as i64, value, Confidence::High, t));
+                let confidence = if was_finished == Some(false) { Confidence::High } else { Confidence::Low };
+                observations.push(Observation::new(quest_id as i64, value, confidence, t));
             }
         }
     }
@@ -265,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_a_completed_event_objective_at_the_players_map_position() {
+    fn extracts_an_event_objective_first_seen_completed_at_the_players_map_position_at_low_confidence() {
         let functions = json!({
             "C_QuestLog.GetQuestObjectives": { "33": stream([(10.0, event_objective("Light the campfire", true))]) },
             // uiMapID 1436 = Westfall (area 40)
@@ -274,7 +282,7 @@ mod tests {
         });
         assert_eq!(
             observed(functions),
-            [(33, value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), Confidence::High, 10.0)]
+            [(33, value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), Confidence::Low, 10.0)]
         );
     }
 
@@ -327,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_first_completed_sample_when_finished_from_the_first_positioned_sample_on() {
+    fn keeps_the_first_completed_sample_at_low_confidence_when_finished_from_the_first_positioned_sample_on() {
         let functions = json!({
             "C_QuestLog.GetQuestObjectives": { "33": stream([
                 (10.0, event_objective("Light the campfire", true)),
@@ -338,7 +346,7 @@ mod tests {
         });
         assert_eq!(
             observed(functions),
-            [(33, value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), Confidence::High, 10.0)]
+            [(33, value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), Confidence::Low, 10.0)]
         );
     }
 
@@ -364,7 +372,7 @@ mod tests {
         assert_eq!(
             observed(functions),
             [
-                (33, value("Unpositioned", &[(40.0, &[(30.0, 40.0)])]), Confidence::High, 10.0),
+                (33, value("Unpositioned", &[(40.0, &[(30.0, 40.0)])]), Confidence::Low, 10.0),
                 (33, value("Light the beacon", &[(40.0, &[(60.0, 70.0)])]), Confidence::High, 20.0),
             ]
         );
@@ -447,6 +455,18 @@ mod tests {
             None,
         );
         assert_eq!(merged, value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]));
+    }
+
+    #[test]
+    fn merge_only_uses_the_samples_of_the_highest_confidence() {
+        let with = |confidence, observation: Observation<QuestTriggerEndValue>| Observation { confidence, ..observation };
+        let observations = [
+            obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), 10.0),
+            with(Confidence::Medium, obs(value("Pouch thrown into the sea", &[(45.0, &[(15.48, 70.44)])]), 20.0)),
+            with(Confidence::Low, obs(value("Light the campfire", &[(12.0, &[(30.0, 40.0)])]), 30.0)),
+            with(Confidence::Low, obs(value("Light the campfire", &[(12.0, &[(30.0, 40.0)])]), 40.0)),
+        ];
+        assert_eq!(merge(&observations, None), value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]));
     }
 
     #[test]
