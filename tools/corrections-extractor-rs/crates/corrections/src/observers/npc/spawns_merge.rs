@@ -272,6 +272,8 @@ fn cover_clusters(points: &[WeightedPoint], radius: f64) -> Vec<Cluster> {
         }
         uncovered -= members.len();
         clusters.push(Cluster { x, y, members });
+        // Refinement may have left points near the original candidate uncovered: rescore it
+        heap.push(Candidate { bound: exact, index: candidate });
     }
     clusters
 }
