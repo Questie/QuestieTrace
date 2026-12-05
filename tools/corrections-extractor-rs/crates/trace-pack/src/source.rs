@@ -254,7 +254,8 @@ fn batches_of(listing: &[StoredSubmission], most_bytes: u64) -> Vec<Range<usize>
 ///
 /// Fails only for a bucket, when the download does: what the batch holds would otherwise be
 /// missing from a run that looks complete. A file or a local pack that cannot be read gives
-/// unreadable submissions, which a tool reports as it reports any file it could not read.
+/// unreadable submissions, which a tool reports as it reports any file it could not read: for a
+/// pack, every submission of the batch, as they are read together.
 pub fn fetch(batch: &[StoredSubmission]) -> io::Result<Fetched<'_>> {
     let frames = batch.iter().map(|stored| match &stored.location {
         Location::Frame { pack, offset, length } => Some((pack, *offset..*offset + *length)),
@@ -277,7 +278,10 @@ pub fn fetch(batch: &[StoredSubmission]) -> io::Result<Fetched<'_>> {
             "not a batch: its frames are not back to back in one pack",
         ));
     }
-    let bytes = match (pack.read(span.clone()), pack.as_ref()) {
+    // A frame of no bytes, which a damaged index can name, is not asked for: it reads as the
+    // unreadable submission it is, in a bucket as on disk.
+    let read = if span.is_empty() { Ok(Vec::new()) } else { pack.read(span.clone()) };
+    let bytes = match (read, pack.as_ref()) {
         (Err(message), Pack::Remote { .. }) => return Err(io::Error::other(message)),
         (bytes, _) => bytes,
     };
@@ -356,12 +360,19 @@ impl StoredSubmission {
         fetched.file_bytes(0)
     }
 
-    /// Reads and inflates this one submission. Never fails: what went wrong is kept in the
-    /// submission, as [`Submission::read`] keeps it for a file.
+    /// Reads and inflates this one submission, from a file or a local pack. Never fails: what
+    /// went wrong is kept in the submission, as [`Submission::read`] keeps it for a file.
     ///
-    /// That includes a download that failed. A tool that reads a bucket reads in batches
-    /// ([`fetch`]), where a failed download is an error and not one more unreadable submission.
+    /// A submission in a bucket is not read this way, and says so as its error: here a download
+    /// that failed would be one more unreadable submission in a run that goes on. A tool that
+    /// reads a bucket reads in batches ([`fetch`]), where it is an error.
     pub fn read(&self, inflater: &mut Inflater) -> Submission {
+        if let Location::Frame { pack, .. } = &self.location {
+            if matches!(pack.as_ref(), Pack::Remote { .. }) {
+                let message = format!("in {}: a bucket is read in batches (source::fetch), not one submission at a time", pack.name());
+                return Submission::unreadable(self.id_in_name(), message);
+            }
+        }
         match fetch(std::slice::from_ref(self)) {
             Ok(fetched) => fetched.submission(0, inflater),
             Err(error) => Submission::unreadable(self.id_in_name(), error.to_string()),
@@ -673,6 +684,45 @@ mod tests {
         bucket.put("packs/2026/12/02/00-y.pack", b"not a pack".to_vec());
         let error = list_remote(bucket).unwrap_err().to_string();
         assert!(error.contains("memory/packs/2026/12/02/00-y.pack"), "{error}");
+    }
+
+    /// A damaged index can name a frame of no bytes. Nothing is asked of the bucket for it.
+    #[test]
+    fn a_frame_of_no_bytes_is_an_unreadable_submission_in_a_bucket_too() {
+        let (bucket, _, listed) = in_one_remote_pack();
+        let Location::Frame { pack, offset, .. } = &listed[0].location else {
+            panic!("a frame")
+        };
+        let empty = StoredSubmission {
+            key: listed[0].key.clone(),
+            location: Location::Frame {
+                pack: pack.clone(),
+                offset: *offset,
+                length: 0,
+            },
+        };
+        let downloads = bucket.downloads().len();
+
+        let fetched = fetch(std::slice::from_ref(&empty)).unwrap();
+
+        let (_, _, _, error, _, traces) = read(&fetched.submission(0, &mut Inflater::new()));
+        assert!(error.is_some_and(|error| error.contains("unreadable in memory/packs/")) && traces.is_empty());
+        assert_eq!(bucket.downloads().len(), downloads);
+    }
+
+    #[test]
+    fn one_submission_of_a_bucket_is_not_read_on_its_own() {
+        let (bucket, _, listed) = in_one_remote_pack();
+        let downloads = bucket.downloads().len();
+
+        let (_, _, _, error, _, traces) = read(&listed[2].read(&mut Inflater::new()));
+
+        assert!(error.is_some_and(|error| error.contains("a bucket is read in batches")) && traces.is_empty());
+        assert_eq!(bucket.downloads().len(), downloads);
+        // Its file is: that fails when the download does.
+        assert_eq!(listed[2].file_bytes().unwrap(), submissions()[0].1);
+        bucket.fail_after(Some(0));
+        assert!(listed[2].file_bytes().is_err());
     }
 
     #[test]

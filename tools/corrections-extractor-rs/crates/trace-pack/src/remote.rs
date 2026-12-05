@@ -15,7 +15,7 @@ use rusty_s3::{Credentials, S3Action, UrlStyle};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ureq::config::Config;
 use ureq::http::{Response, Uri};
@@ -73,6 +73,36 @@ const LONGEST_ANSWER: Duration = Duration::from_secs(5 * 60);
 /// How long the provider's address is used before it is looked up again.
 const ADDRESS_KEPT: Duration = Duration::from_secs(5 * 60);
 
+/// How long the address it had serves after a lookup failed, before the next lookup. Without
+/// it, every request would wait its turn for a lookup that fails again.
+const LOOKUP_AGAIN_AFTER: Duration = Duration::from_secs(30);
+
+/// How long one lookup may take.
+const LONGEST_LOOKUP: Duration = Duration::from_secs(15);
+
+/// A host's addresses, and until when they are used without another lookup.
+#[derive(Debug)]
+struct Kept {
+    host: String,
+    addresses: ResolvedSocketAddrs,
+    until: Instant,
+}
+
+/// The address last looked up, shared by the resolver and the reader that sends the requests.
+/// Held while a lookup is made, so that threads that start together make one.
+#[derive(Clone, Debug, Default)]
+struct Addresses(Arc<Mutex<Option<Kept>>>);
+
+impl Addresses {
+    /// Has the next request look the address up again: the one kept may be why a request got
+    /// no answer. It still serves if that lookup fails.
+    fn look_up_again(&self) {
+        if let Some(kept) = self.0.lock().expect("no holder panics").as_mut() {
+            kept.until = Instant::now();
+        }
+    }
+}
+
 /// Looks a host's address up once in a while, not for every request.
 ///
 /// ureq resolves the host before each request, also when the request then goes over a
@@ -84,18 +114,12 @@ const ADDRESS_KEPT: Duration = Duration::from_secs(5 * 60);
 struct KeptAddress<R> {
     lookup: R,
     kept_for: Duration,
-    /// The host last looked up, when, and its addresses. Held while a lookup is made, so
-    /// that threads that start together make one.
-    kept: Mutex<Option<(String, Instant, ResolvedSocketAddrs)>>,
+    kept: Addresses,
 }
 
 impl<R> KeptAddress<R> {
-    fn new(lookup: R, kept_for: Duration) -> Self {
-        KeptAddress {
-            lookup,
-            kept_for,
-            kept: Mutex::new(None),
-        }
+    fn new(lookup: R, kept_for: Duration, kept: Addresses) -> Self {
+        KeptAddress { lookup, kept_for, kept }
     }
 }
 
@@ -106,18 +130,27 @@ impl<R: Resolver> Resolver for KeptAddress<R> {
             uri.scheme_str().unwrap_or_default(),
             uri.authority().map_or("", |authority| authority.as_str())
         );
-        let mut kept = self.kept.lock().expect("no holder panics");
-        let of_host = kept.as_ref().filter(|(kept_host, ..)| *kept_host == host);
-        if let Some((_, _, addresses)) = of_host.filter(|(_, at, _)| at.elapsed() < self.kept_for) {
-            return Ok(addresses.clone());
+        let mut kept = self.kept.0.lock().expect("no holder panics");
+        let of_host = kept.as_mut().filter(|kept| kept.host == host);
+        if let Some(kept) = of_host.as_ref().filter(|kept| Instant::now() < kept.until) {
+            return Ok(kept.addresses.clone());
         }
-        match self.lookup.resolve(uri, config, timeout) {
-            Ok(addresses) => {
-                *kept = Some((host, Instant::now(), addresses.clone()));
+        match (self.lookup.resolve(uri, config, timeout), of_host) {
+            (Ok(addresses), _) => {
+                let until = Instant::now() + self.kept_for;
+                *kept = Some(Kept {
+                    host,
+                    addresses: addresses.clone(),
+                    until,
+                });
                 Ok(addresses)
             }
             // The address it had is better than none.
-            Err(error) => of_host.map(|(_, _, addresses)| addresses.clone()).ok_or(error),
+            (Err(_), Some(kept)) => {
+                kept.until = Instant::now() + self.kept_for.min(LOOKUP_AGAIN_AFTER);
+                Ok(kept.addresses.clone())
+            }
+            (Err(error), None) => Err(error),
         }
     }
 }
@@ -129,6 +162,7 @@ fn agent(resolver: impl Resolver) -> ureq::Agent {
         .http_status_as_error(false)
         // A signed URL is for one address: what a redirect leads to is not the bucket.
         .max_redirects(0)
+        .timeout_resolve(Some(LONGEST_LOOKUP))
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(LONGEST_ANSWER))
         .timeout_per_read(Some(LONGEST_SILENCE))
@@ -146,6 +180,8 @@ pub struct S3Reader {
     bucket: rusty_s3::Bucket,
     credentials: Credentials,
     agent: ureq::Agent,
+    /// The provider's address as the agent's resolver keeps it.
+    addresses: Addresses,
     /// Between two attempts at one request, times the number of attempts made.
     pause: Duration,
 }
@@ -194,29 +230,47 @@ impl S3Reader {
     pub fn new(endpoint: &str, region: &str, name: &str, access_key: &str, secret_key: &str) -> Result<Self> {
         let endpoint = endpoint.parse().with_context(|| format!("{endpoint} is not a URL"))?;
         let bucket = rusty_s3::Bucket::new(endpoint, UrlStyle::Path, name.to_owned(), region.to_owned()).context("the bucket's address")?;
+        let addresses = Addresses::default();
         Ok(S3Reader {
             bucket,
             credentials: Credentials::new(access_key, secret_key),
-            agent: agent(KeptAddress::new(DefaultResolver::default(), ADDRESS_KEPT)),
+            agent: agent(KeptAddress::new(DefaultResolver::default(), ADDRESS_KEPT, addresses.clone())),
+            addresses,
             pause: Duration::from_secs(2),
         })
     }
 
-    /// A request that ended without the provider's answer.
+    /// A request that ended without the provider's answer. It is sent again unless the same
+    /// request would end the same way: a URL or a setting that is wrong, or more bytes than
+    /// were asked for.
     fn unanswered(&self, operation: &str, key: &str, error: ureq::Error) -> Failure {
+        // The address may be why: one that no longer answers is not used for the next attempt.
+        self.addresses.look_up_again();
+        let same_again = matches!(
+            error,
+            ureq::Error::BadUri(_) | ureq::Error::BodyExceedsLimit(_) | ureq::Error::InvalidProxyUrl | ureq::Error::Tls(_)
+        );
         let reason = without_signature(error.to_string());
-        Failure::Transient(anyhow!("bucket {}: {operation} of {key}: {reason}", self.bucket.name()))
+        let error = anyhow!("bucket {}: {operation} of {key}: {reason}", self.bucket.name());
+        if same_again {
+            Failure::Final(error)
+        } else {
+            Failure::Transient(error)
+        }
     }
 
     /// An answer that is not the one the operation needs. The provider's error code is kept
-    /// for diagnosis; its message, which can repeat request details, is not.
+    /// for diagnosis, when it is one: a word such as `AccessDenied`. Its message, which can
+    /// repeat request details, is not.
     fn unexpected(&self, operation: &str, key: &str, mut response: Response<Body>) -> Failure {
         let status = response.status().as_u16();
         let body = response.body_mut().with_config().limit(64 << 10).read_to_string().unwrap_or_default();
         let code = body
             .split_once("<Code>")
             .and_then(|(_, rest)| rest.split_once("</Code>"))
-            .map_or("", |(code, _)| code);
+            .map(|(code, _)| code)
+            .filter(|code| code.len() <= 64 && code.chars().all(|character| character.is_ascii_alphanumeric()))
+            .unwrap_or_default();
         let error = anyhow!("bucket {}: {operation} of {key} returned HTTP {status} {code}", self.bucket.name());
         if is_transient(status) {
             Failure::Transient(error)
@@ -378,8 +432,10 @@ struct RcloneRemote {
 }
 
 /// The settings of remote `name` in an rclone configuration (`[name]`, then `key = value` lines).
-/// Errors name the setting that is missing, never a value: the file holds the key.
+/// Errors name the setting that is missing, never the key or the secret the file holds.
 fn rclone_remote(config: &str, name: &str) -> Result<RcloneRemote> {
+    // Some editors put a byte order mark before the first section.
+    let config = config.trim_start_matches('\u{feff}');
     if config.trim_start().starts_with("# Encrypted rclone configuration File") {
         bail!("is encrypted: point --rclone-config at one that is not");
     }
@@ -473,6 +529,9 @@ impl ReadBucket for MemoryBucket {
             Some(left) => *left -= 1,
             None => {}
         }
+        if range.is_empty() {
+            bail!("bucket memory: download of no bytes of {key}");
+        }
         let objects = self.objects.lock().expect("no holder panics");
         let bytes = objects
             .get(key)
@@ -493,8 +552,10 @@ pub(crate) mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::sync::{Arc, Mutex};
 
-    const CONFIG: &str = "[other]\ntype = s3\nendpoint = https://elsewhere.example\nregion = de\naccess_key_id = OTHER\nsecret_access_key = other-secret\n\n\
-        [ovhcloud-uk]\ntype = s3\nprovider = OVHcloud\n# a comment\nenv_auth = false\naccess_key_id = KEY\nsecret_access_key = SECRET\nregion = uk\nendpoint = s3.uk.io.cloud.ovh.net\n";
+    /// The remote the tests read, between two others: no setting of a neighbour is its own.
+    const CONFIG: &str = "[before]\ntype = s3\nendpoint = https://before.example\nregion = de\naccess_key_id = BEFORE\nsecret_access_key = before-secret\n\n\
+        [ovhcloud-uk]\ntype = s3\nprovider = OVHcloud\n# a comment\nenv_auth = false\naccess_key_id = KEY\nsecret_access_key = SECRET\nregion = uk\nendpoint = s3.uk.io.cloud.ovh.net\n\n\
+        [after]\ntype = drive\nendpoint = https://after.example\nregion = us\naccess_key_id = AFTER\nsecret_access_key = after-secret\n";
 
     #[test]
     fn reads_the_named_remote_of_an_rclone_configuration() {
@@ -509,6 +570,8 @@ pub(crate) mod tests {
             ),
             ("https://s3.uk.io.cloud.ovh.net", "uk", "KEY", "SECRET")
         );
+        // An editor's byte order mark before the first section hides no remote.
+        assert_eq!(rclone_remote(&format!("\u{feff}{CONFIG}"), "before").unwrap().access_key_id, "BEFORE");
     }
 
     #[test]
@@ -519,9 +582,6 @@ pub(crate) mod tests {
         assert_eq!(error(&without_secret, "ovhcloud-uk"), "[ovhcloud-uk] has no secret_access_key");
         let drive = CONFIG.replace("type = s3\nprovider", "type = drive\nprovider");
         assert_eq!(error(&drive, "ovhcloud-uk"), "[ovhcloud-uk] is not an S3 remote (type = s3)");
-        for message in [error(&without_secret, "ovhcloud-uk"), error(&drive, "ovhcloud-uk")] {
-            assert!(!message.contains("KEY") && !message.contains("SECRET"), "{message}");
-        }
     }
 
     #[test]
@@ -587,21 +647,22 @@ pub(crate) mod tests {
         reader
     }
 
-    /// A resolver that gives every host `address`, counts its lookups, and can be made to fail.
+    /// A resolver that gives every host the next of `addresses`, the last one from then on,
+    /// counts its lookups, and can be made to fail.
     #[derive(Debug)]
     struct Lookups {
-        address: std::net::SocketAddr,
+        addresses: Vec<std::net::SocketAddr>,
         made: std::sync::atomic::AtomicUsize,
         failing: std::sync::atomic::AtomicBool,
     }
 
     impl Lookups {
-        fn to(address: &str) -> Self {
-            Lookups {
-                address: address.trim_start_matches("http://").parse().unwrap(),
+        fn to(addresses: &[&str]) -> &'static Self {
+            Box::leak(Box::new(Lookups {
+                addresses: addresses.iter().map(|address| address.trim_start_matches("http://").parse().unwrap()).collect(),
                 made: Default::default(),
                 failing: Default::default(),
-            }
+            }))
         }
 
         fn made(&self) -> usize {
@@ -611,25 +672,29 @@ pub(crate) mod tests {
 
     impl Resolver for &'static Lookups {
         fn resolve(&self, _: &Uri, _: &Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
-            self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let made = self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(ureq::Error::HostNotFound);
             }
             let mut addresses = self.empty();
-            addresses.push(self.address);
+            addresses.push(self.addresses[made.min(self.addresses.len() - 1)]);
             Ok(addresses)
         }
+    }
+
+    /// A reader of a host only `lookups` knows: its requests arrive only if the agent asks it.
+    fn reader_resolving_with(lookups: &'static Lookups) -> S3Reader {
+        let mut reader = reader("http://archive.invalid");
+        reader.agent = agent(KeptAddress::new(lookups, ADDRESS_KEPT, reader.addresses.clone()));
+        reader
     }
 
     #[test]
     fn the_providers_address_is_looked_up_once_for_a_run_of_requests() {
         let answer = || ("206 Partial Content", "", b"cdef".to_vec());
         let (address, _) = serve(vec![answer(), answer(), answer()]);
-        // A host only this resolver knows: the requests arrive only if the agent asks it.
-        let lookups: &'static Lookups = Box::leak(Box::new(Lookups::to(&address)));
-        let port = lookups.address.port();
-        let mut reader = S3Reader::new(&format!("http://archive.invalid:{port}"), "uk", "bucket", "key", "secret").unwrap();
-        reader.agent = agent(KeptAddress::new(lookups, ADDRESS_KEPT));
+        let lookups = Lookups::to(&[&address]);
+        let reader = reader_resolving_with(lookups);
 
         for _ in 0..3 {
             assert_eq!(reader.get_range("packs/a.pack", "abc123", 2..6).unwrap(), b"cdef");
@@ -639,16 +704,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_request_that_got_no_answer_looks_the_address_up_again() {
+        // The provider moved: nothing listens at the address looked up first.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let (address, requests) = serve(vec![("206 Partial Content", "", b"cdef".to_vec())]);
+        let lookups = Lookups::to(&[&gone, &address]);
+        let reader = reader_resolving_with(lookups);
+
+        assert_eq!(reader.get_range("packs/a.pack", "abc123", 2..6).unwrap(), b"cdef");
+
+        assert_eq!((lookups.made(), requests.lock().unwrap().len()), (2, 1));
+    }
+
+    #[test]
     fn a_kept_address_is_looked_up_again_once_old_and_serves_when_that_lookup_fails() {
-        let lookups: &'static Lookups = Box::leak(Box::new(Lookups::to("192.0.2.1:443")));
+        let lookups = Lookups::to(&["192.0.2.1:443"]);
         let resolve = |kept: &KeptAddress<&'static Lookups>, uri: &str| {
             kept.resolve(&uri.parse().unwrap(), &Config::default(), NextTimeout::default())
                 .map(|addresses| addresses.to_vec())
         };
-        let found = vec![lookups.address];
+        let found = lookups.addresses.clone();
 
         // Kept for no time at all: every request looks it up.
-        let kept = KeptAddress::new(lookups, Duration::ZERO);
+        let kept = KeptAddress::new(lookups, Duration::ZERO, Addresses::default());
         assert_eq!(resolve(&kept, "https://s3.example/a").unwrap(), found);
         assert_eq!(resolve(&kept, "https://s3.example/b").unwrap(), found);
         assert_eq!(lookups.made(), 2);
@@ -658,6 +736,44 @@ pub(crate) mod tests {
         assert_eq!(resolve(&kept, "https://s3.example/c").unwrap(), found);
         assert!(resolve(&kept, "https://other.example/a").is_err());
         assert_eq!(lookups.made(), 4);
+
+        // While lookups fail, the old address serves for a while without another one: requests
+        // do not each wait for a lookup that fails again.
+        let kept = KeptAddress::new(lookups, ADDRESS_KEPT, Addresses::default());
+        lookups.failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        resolve(&kept, "https://s3.example/a").unwrap();
+        kept.kept.look_up_again();
+        lookups.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(resolve(&kept, "https://s3.example/a").unwrap(), found);
+        }
+        assert_eq!(lookups.made(), 6);
+    }
+
+    #[test]
+    fn an_answer_that_would_be_the_same_again_is_not_asked_for_twice() {
+        // More bytes than the range, a redirect, a refusal: each is one request.
+        let other = serve(vec![("206 Partial Content", "", b"cdef".to_vec())]);
+        let moved = Box::leak(format!("location: {}/bucket/packs/a.pack\r\n", other.0).into_boxed_str());
+        let refusal = b"<Error><Code>AccessDenied</Code><Message>for key ABC, X-Amz-Signature=abc</Message></Error>".to_vec();
+        let quoting = b"<Error><Code>https://s3.example/b?X-Amz-Signature=abc</Code></Error>".to_vec();
+        let cases: [(&str, &'static str, Vec<u8>, &str); 5] = [
+            ("206 Partial Content", "", b"cdefghijklmnop".to_vec(), "download of packs/a.pack"),
+            ("307 Temporary Redirect", moved, Vec::new(), "returned HTTP 307"),
+            ("403 Forbidden", "", refusal, "returned HTTP 403 AccessDenied"),
+            ("400 Bad Request", "", quoting, "returned HTTP 400"),
+            ("200 OK", "", b"cdef".to_vec(), "returned HTTP 200"),
+        ];
+        for (status, headers, body, said) in cases {
+            let (address, requests) = serve(vec![(status, headers, body), ("206 Partial Content", "", b"cdef".to_vec())]);
+            let error = reader(&address).get_range("packs/a.pack", "abc123", 2..6).unwrap_err().to_string();
+            assert!(error.contains(said), "{status}: {error}");
+            // Only the provider's code is repeated, and only when it is one.
+            assert!(!error.contains("Signature") && !error.contains("ABC"), "{status}: {error}");
+            assert_eq!(requests.lock().unwrap().len(), 1, "{status}");
+        }
+        // Where the redirect led was not asked.
+        assert_eq!(other.1.lock().unwrap().len(), 0);
     }
 
     #[test]
