@@ -187,12 +187,14 @@ impl FactionApi {
         }
     }
 
-    /// The reputation value of one sample: currentStanding, or the legacy barValue.
+    /// The reputation value of one sample: currentStanding, or the legacy barValue. None unless a
+    /// finite number: a NaN gain would match no amount, not even its own, when merged.
     fn standing(self, value: &Value) -> Option<f64> {
-        match self {
+        let standing = match self {
             FactionApi::FactionData => value.get("currentStanding")?.as_num(),
             FactionApi::FactionInfo => value.get(6)?.as_num(),
-        }
+        };
+        standing.filter(|standing| standing.is_finite())
     }
 
     /// Whether a sample is at the bottom of hated or the top of exalted, where reputation changes
@@ -646,7 +648,7 @@ fn of_faction(observations: &[Observation<ReputationTurnInValue>], faction: Fact
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{event, packed, session_json, with_session};
+    use crate::test_support::{encode_session, event, packed, session_json, with_encoded_session, with_session};
     use serde_json::{json, Value as Json};
 
     fn orc() -> Json {
@@ -908,6 +910,27 @@ mod tests {
             ],
         );
         assert_eq!(values(&session), [turn_in_value([(68.0, 250.0)], [])]);
+    }
+
+    #[test]
+    fn skips_a_standing_that_is_no_finite_number() {
+        // Traces are CBOR, which holds NaN and infinities; the JSON fixture holds 1234.5 in their place.
+        let session = orc_session(
+            vec![turn_in(10.0, 99001.0)],
+            &[(68, &[(0.0, 3000.0), (10.0, 1234.5)]), (87, &[(0.0, 400.0), (10.0, 375.0)])],
+        );
+        let encoded = encode_session(&session);
+        let placeholder = [&[0xfb][..], &1234.5f64.to_be_bytes()].concat();
+        let at = encoded
+            .windows(placeholder.len())
+            .position(|bytes| bytes == placeholder)
+            .expect("the placeholder is encoded");
+        for standing in [f64::NAN, f64::INFINITY] {
+            let mut bytes = encoded.clone();
+            bytes[at + 1..at + placeholder.len()].copy_from_slice(&standing.to_be_bytes());
+            let values: Vec<ReputationTurnInValue> = with_encoded_session(&bytes, observe).into_iter().map(|o| o.value).collect();
+            assert_eq!(values, [turn_in_value([(87.0, -25.0)], [])], "standing {standing}");
+        }
     }
 
     #[test]

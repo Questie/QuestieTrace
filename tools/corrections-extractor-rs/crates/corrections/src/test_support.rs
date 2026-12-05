@@ -47,17 +47,26 @@ pub fn session_json(functions: Json, events: Vec<Json>) -> Json {
 }
 
 /// Decodes `session` as the only session of an export and hands it to `f`.
+pub fn with_session<R>(session: &Json, f: impl FnOnce(&Session) -> R) -> R {
+    with_encoded_session(&encode_session(session), f)
+}
+
+/// `session` as the only session of an export, in CBOR. Tests patch it for what JSON cannot hold.
 ///
 /// An empty `functions` table decodes to an empty array, which is no valid session; tests
 /// that need one get a placeholder function so the session stays valid.
-pub fn with_session<R>(session: &Json, f: impl FnOnce(&Session) -> R) -> R {
+pub fn encode_session(session: &Json) -> Vec<u8> {
     let mut session = session.clone();
     if session["functions"].as_object().is_some_and(serde_json::Map::is_empty) {
         session["functions"] = json!({ "_test": [] });
     }
-    let bytes = encode(&json!({ "sessions": [session] }));
+    encode(&json!({ "sessions": [session] }))
+}
+
+/// Decodes `bytes`, an export of one session (`encode_session`), and hands the session to `f`.
+pub fn with_encoded_session<R>(bytes: &[u8], f: impl FnOnce(&Session) -> R) -> R {
     let arena = trace_data::Arena::new();
-    let root = decode_trace(&bytes, &arena).expect("test session decodes").expect("not nil");
+    let root = decode_trace(bytes, &arena).expect("test session decodes").expect("not nil");
     let sessions = root.get("sessions").and_then(trace_data::Value::as_array).expect("sessions array");
     let session = Session::new(&sessions[0]).expect("a valid session");
     f(&session)
