@@ -195,7 +195,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         .merge(objectives::merge)?
         .into_iter()
         .filter(|(id, value)| {
-            let matched = value.creatures.len() + value.objects.len() + value.items.len();
+            let matched = value.creatures.len() + value.objects.len() + value.items.len() + usize::from(value.reputation.is_some());
             objective_count.get(id) == Some(&Num(matched as f64))
         })
         .collect();
@@ -223,7 +223,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     quests.field("requiredLevel", &required_level, |level| Js::Num(*level));
     quests.field("zoneOrSort", &zone_or_sort, |zone| Js::Num(zone.0));
     quests.field("objectives", &quest_objectives, |value| {
-        let positions = [("1", &value.creatures), ("2", &value.objects), ("3", &value.items)];
+        let reputation: Vec<f64> = value.reputation.map(|(faction, standing)| vec![faction, standing]).unwrap_or_default();
+        let positions = [("1", &value.creatures), ("2", &value.objects), ("3", &value.items), ("4", &reputation)];
         Js::object(
             positions
                 .into_iter()

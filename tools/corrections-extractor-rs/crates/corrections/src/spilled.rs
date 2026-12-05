@@ -143,7 +143,12 @@ fn observations_of<T>(entity_id: i64, stored: Vec<Stored<T>>) -> Vec<Observation
 codec_struct!(Stored<T> { value, confidence, t, session });
 codec_enum!(Confidence { Low = 0, Medium = 1, High = 2 });
 codec_enum!(Faction { Alliance = 0, Horde = 1 });
-codec_enum!(ObjectiveKind { Item = 0, Monster = 1, Object = 2 });
+codec_enum!(ObjectiveKind {
+    Item = 0,
+    Monster = 1,
+    Object = 2,
+    Reputation = 3,
+});
 codec_enum!(SpawnToken {
     Target = 0,
     Npc = 1,
@@ -151,7 +156,7 @@ codec_enum!(SpawnToken {
     QuestPoi = 3,
     Loot = 4,
 });
-codec_struct!(ObjectiveSlot { kind, index, id });
+codec_struct!(ObjectiveSlot { kind, index, id, value });
 codec_struct!(QuestTriggerEndValue { text, locations });
 codec_struct!(ReputationTurnInValue {
     player_faction,
@@ -284,11 +289,20 @@ mod tests {
         round_trip(&[Faction::Alliance, Faction::Horde]);
         round_trip(&[StartedByStarter::Creature(20001), StartedByStarter::Object(300_200), StartedByStarter::Item(-5)]);
         round_trip(&[FinishedByFinisher::Creature(20003), FinishedByFinisher::Object(300_201)]);
-        let slot = |kind, index, id| ObjectiveSlot { kind, index, id: Num(id) };
+        let slot = |kind, index, id| ObjectiveSlot {
+            kind,
+            index,
+            id: Num(id),
+            value: None,
+        };
         round_trip(&[vec![
             slot(ObjectiveKind::Item, 0, 25000.0),
             slot(ObjectiveKind::Monster, 2, 20001.0),
             slot(ObjectiveKind::Object, 3, 300_200.0),
+            ObjectiveSlot {
+                value: Some(Num(3000.0)),
+                ..slot(ObjectiveKind::Reputation, 1, 93.0)
+            },
         ]]);
         round_trip(&[QuestTriggerEndValue {
             text: "Ü explore".into(),

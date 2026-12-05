@@ -20,6 +20,7 @@ use crate::item_link::parse_item_link;
 use crate::js;
 use crate::observation::{Confidence, Observation, SessionId};
 use crate::probes::{locale_at, stream_value_at, unit_name_at};
+use crate::resources::faction_id_for_name;
 use indexmap::{IndexMap, IndexSet};
 use std::collections::HashSet;
 use trace_data::stream::{emulated_list, entry_t, entry_v, get_stream, param_keys, value_at, Stream};
@@ -32,12 +33,14 @@ pub enum ObjectiveKind {
     Item,
     Monster,
     Object,
+    Reputation,
 }
 
 impl ObjectiveKind {
     /// The objective `type` the API reports; None for the types without an entity id.
     fn from_type(objective_type: Option<&Value>) -> Option<ObjectiveKind> {
         match objective_type?.as_str()? {
+            "reputation" => Some(ObjectiveKind::Reputation),
             "item" => Some(ObjectiveKind::Item),
             "monster" => Some(ObjectiveKind::Monster),
             "object" => Some(ObjectiveKind::Object),
@@ -53,19 +56,24 @@ pub struct ObjectiveMatch {
     /// The name that matched: the objective text without its progress (and maybe its verb).
     pub name: String,
     pub text: String,
-    /// npcID, objectID or itemID.
+    /// npcID, objectID or itemID; the faction id for reputation objectives.
     pub id: f64,
+    /// Reputation objectives only: the standing value required with the faction.
+    pub value: Option<f64>,
     /// Position in the C_QuestLog.GetQuestObjectives result (0-based).
     pub index: usize,
 }
 
-/// Questie's positional objectives table. JS shape `{1: creatures, 2: objects, 3: items}`, each
-/// key only present when its list is non-empty (TS `QuestObjectivesValue`).
+/// Questie's positional objectives table. JS shape `{1: creatures, 2: objects, 3: items, 4:
+/// [faction, value]}`, each key only present when its list is non-empty or its pair is known (TS
+/// `QuestObjectivesValue`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QuestObjectivesValue {
     pub creatures: Vec<f64>,
     pub objects: Vec<f64>,
     pub items: Vec<f64>,
+    /// The reputation objective: (faction id, standing value).
+    pub reputation: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -183,6 +191,29 @@ fn strip_trailing_past_tense_word(s: &str) -> &str {
     } else {
         s
     }
+}
+
+/// Standing thresholds as written in Questie's reputationObjective. Standings without an entry
+/// (e.g. Neutral, hostile ones) are not exported.
+const STANDING_VALUES: [(&str, f64); 4] = [("Friendly", 3000.0), ("Honored", 9000.0), ("Revered", 21000.0), ("Exalted", 42000.0)];
+
+/// The (faction id, standing value) a reputation objective requires. Blizzard's
+/// QUEST_FACTION_NEEDED is "%2$s / %3$s %1$s" (current standing / required standing + faction
+/// name) and QUEST_FACTION_NEEDED_NOPROGRESS is "%2$s %1$s". The current standing depends on the
+/// player, so only the required one is read.
+fn parse_reputation_objective(text: &str) -> Option<(f64, f64)> {
+    let required = text.find(" / ").map_or(text, |at| &text[at + 3..]);
+    for (label, value) in STANDING_VALUES {
+        // `toLocaleLowerCase().startsWith("<label> ")`: no other character lowercases to these
+        // ASCII letters, so an ASCII-insensitive compare is the same.
+        let starts = required.len() > label.len()
+            && required.as_bytes()[..label.len()].eq_ignore_ascii_case(label.as_bytes())
+            && required.as_bytes()[label.len()] == b' ';
+        if starts {
+            return faction_id_for_name(&required[label.len() + 1..]).map(|faction| (faction, value));
+        }
+    }
+    None
 }
 
 /// The objective's text without its progress counter, in either the prefix ("0/1 Name") or
@@ -374,6 +405,8 @@ fn candidate_for_objective(kind: ObjectiveKind, name: &str, evidence: &[Evidence
         ObjectiveKind::Item => EvidenceKind::Item,
         ObjectiveKind::Monster => EvidenceKind::Npc,
         ObjectiveKind::Object => EvidenceKind::Object,
+        // Matched to a faction by its text, never to evidence.
+        ObjectiveKind::Reputation => return None,
     };
     let wanted_name = normalize_name(name);
     let mut best: Option<(f64, u8)> = None;
@@ -427,6 +460,19 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
                 };
                 let kind = ObjectiveKind::from_type(objective.get("type"));
                 let text = objective.get("text").and_then(Value::as_str).filter(|text| !text.is_empty());
+                if kind == Some(ObjectiveKind::Reputation) {
+                    if let Some((text, (faction, value))) = text.and_then(|text| Some((text, parse_reputation_objective(text)?))) {
+                        matches.push(ObjectiveMatch {
+                            kind: ObjectiveKind::Reputation,
+                            name: text.to_owned(),
+                            text: text.to_owned(),
+                            id: faction,
+                            value: Some(value),
+                            index,
+                        });
+                    }
+                    continue;
+                }
                 let (Some(kind), Some(text)) = (kind, text) else { continue };
                 let Some(name) = objective_name(text, kind) else { continue };
 
@@ -437,6 +483,7 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
                         name,
                         text: text.to_owned(),
                         id,
+                        value: None,
                         index,
                     });
                     continue;
@@ -450,6 +497,7 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
                         name: short_name,
                         text: text.to_owned(),
                         id,
+                        value: None,
                         index,
                     });
                 }
@@ -471,6 +519,8 @@ pub struct ObjectiveSlot {
     pub kind: ObjectiveKind,
     pub index: usize,
     pub id: Num,
+    /// Reputation objectives only: the standing value.
+    pub value: Option<Num>,
 }
 
 impl ObjectiveMatch {
@@ -479,6 +529,7 @@ impl ObjectiveMatch {
             kind: self.kind,
             index: self.index,
             id: Num(self.id),
+            value: self.value.map(Num),
         }
     }
 }
@@ -511,12 +562,19 @@ type SessionsBySlot = IndexMap<usize, IndexMap<Num, IndexSet<SessionId>>>;
 /// one matched in the most sessions, lowest id on ties.
 pub fn merge(observations: &[Observation<Vec<ObjectiveSlot>>]) -> QuestObjectivesValue {
     let (mut monsters, mut objects, mut items) = (SessionsBySlot::new(), SessionsBySlot::new(), SessionsBySlot::new());
+    // (faction, value) -> sessions that matched it, in the order first seen.
+    let mut reputation_sessions: IndexMap<(Num, Num), IndexSet<SessionId>> = IndexMap::new();
     for observation in observations {
         for objective in &observation.value {
             let slots = match objective.kind {
                 ObjectiveKind::Monster => &mut monsters,
                 ObjectiveKind::Object => &mut objects,
                 ObjectiveKind::Item => &mut items,
+                ObjectiveKind::Reputation => {
+                    let pair = (objective.id, objective.value.unwrap_or(Num(0.0)));
+                    reputation_sessions.entry(pair).or_default().insert(observation.session);
+                    continue;
+                }
             };
             slots
                 .entry(objective.index)
@@ -540,10 +598,20 @@ pub fn merge(observations: &[Observation<Vec<ObjectiveSlot>>]) -> QuestObjective
         ids.into_iter().map(|id| id.0).collect()
     };
 
+    // The pair seen in the most sessions; ties to the lowest faction, then the lowest value.
+    let mut reputations: Vec<(&(Num, Num), &IndexSet<SessionId>)> = reputation_sessions.iter().collect();
+    reputations.sort_by(|a, b| {
+        b.1.len()
+            .cmp(&a.1.len())
+            .then_with(|| a.0 .0 .0.total_cmp(&b.0 .0 .0))
+            .then_with(|| a.0 .1 .0.total_cmp(&b.0 .1 .0))
+    });
+
     QuestObjectivesValue {
         creatures: ordered(monsters),
         objects: ordered(objects),
         items: ordered(items),
+        reputation: reputations.first().map(|((faction, value), _)| (faction.0, value.0)),
     }
 }
 
@@ -574,8 +642,42 @@ mod tests {
             name: name.to_owned(),
             text: text.to_owned(),
             id,
+            value: None,
             index,
         }
+    }
+
+    /// The first matches of a session that reads `text` as quest 92743's one reputation objective.
+    fn reputation_matches(text: &str) -> Vec<ObjectiveMatch> {
+        let observations = observed(json!({
+            "GetLocale": { "player": stream([(0.0, json!("enUS"))]) },
+            "C_QuestLog.GetQuestObjectives": { "92743": stream([(3.0, json!([{ "type": "reputation", "text": text }]))]) },
+        }));
+        observations.into_iter().next().map(|observation| observation.value).unwrap_or_default()
+    }
+
+    #[test]
+    fn matches_the_required_standing_and_faction_of_a_reputation_objective() {
+        let text = "Friendly / Friendly Magram Clan Centaur";
+        assert_eq!(
+            reputation_matches(text),
+            [ObjectiveMatch {
+                value: Some(3000.0),
+                ..matched(ObjectiveKind::Reputation, text, text, 93.0, 0)
+            }]
+        );
+        // The player's current standing comes first and is not what the quest needs.
+        let current = reputation_matches("Honored / Friendly Magram Clan Centaur");
+        assert_eq!((current[0].id, current[0].value), (93.0, Some(3000.0)));
+        // The text without progress.
+        let no_progress = reputation_matches("Honored Gelkis Clan Centaur");
+        assert_eq!((no_progress[0].id, no_progress[0].value), (92.0, Some(9000.0)));
+    }
+
+    #[test]
+    fn skips_a_reputation_objective_of_an_unknown_faction_or_a_standing_without_a_value() {
+        assert_eq!(reputation_matches("Friendly / Friendly Nobody"), []);
+        assert_eq!(reputation_matches("Neutral / Neutral Magram Clan Centaur"), []);
     }
 
     fn objectives(list: Json) -> Json {
@@ -953,7 +1055,33 @@ mod tests {
             creatures: creatures.to_vec(),
             objects: objects.to_vec(),
             items: items.to_vec(),
+            reputation: None,
         }
+    }
+
+    fn reputation(faction: f64, standing: f64) -> ObjectiveMatch {
+        let text = "Friendly / Friendly Magram Clan Centaur";
+        ObjectiveMatch {
+            value: Some(standing),
+            ..matched(ObjectiveKind::Reputation, "Friendly Magram Clan Centaur", text, faction, 1)
+        }
+    }
+
+    #[test]
+    fn merges_the_reputation_objective_next_to_the_others_as_the_pair_seen_in_the_most_sessions() {
+        assert_eq!(
+            merge(&[obs(vec![item(254392.0, 0), reputation(93.0, 3000.0)], 1.0, 1)]),
+            QuestObjectivesValue {
+                reputation: Some((93.0, 3000.0)),
+                ..value(&[], &[], &[254392.0])
+            }
+        );
+        let observations = [
+            obs(vec![reputation(93.0, 9000.0)], 1.0, 1),
+            obs(vec![reputation(93.0, 3000.0)], 2.0, 2),
+            obs(vec![reputation(93.0, 3000.0)], 3.0, 3),
+        ];
+        assert_eq!(merge(&observations).reputation, Some((93.0, 3000.0)));
     }
 
     #[test]

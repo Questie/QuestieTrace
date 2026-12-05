@@ -14,6 +14,7 @@ macro_rules! resource {
 }
 
 const AREA_TABLE: &str = resource!("resources/AreaTable.1.60.1.70009.csv");
+const FACTION: &str = resource!("resources/Faction.1.60.1.71139.csv");
 const QUEST_SORT: &str = resource!("resources/QuestSort.1.60.1.70009.csv");
 const QUEST_XP: &str = resource!("merge/resources/QuestXP.1.60.1.70862.csv");
 const UI_MAP: &str = resource!("resources/UiMap.1.60.1.70009.csv");
@@ -93,6 +94,32 @@ fn ids_by_name(csv: &str, columns: &[&str], keep_lowest: bool) -> HashMap<String
         }
     }
     by_name
+}
+
+/// faction.ts: Faction display name (trimmed, lowercased) -> Faction id, the first row of a name
+/// winning.
+static FACTION_ID_BY_NAME: LazyLock<HashMap<String, f64>> = LazyLock::new(|| {
+    let rows = parse_csv(FACTION);
+    let mut by_name = HashMap::new();
+    let Some(header) = rows.first() else { return by_name };
+    let (Some(id_index), Some(name_index)) = (column(header, "ID"), column(header, "Name_lang")) else {
+        return by_name;
+    };
+    for row in &rows[1..] {
+        let id = js::number(row.get(id_index).map_or("", String::as_str));
+        let Some(name) = row.get(name_index).map(|name| normalize_name(name)).filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        if js::is_integer(id) {
+            by_name.entry(name).or_insert(id);
+        }
+    }
+    by_name
+});
+
+/// faction.ts `factionIdForName`: the Faction id of a display name, case-insensitively.
+pub fn faction_id_for_name(name: &str) -> Option<f64> {
+    FACTION_ID_BY_NAME.get(&normalize_name(name)).copied()
 }
 
 /// uiMapID -> AreaTable areaID: rows describe the same map when their display names match;
@@ -218,6 +245,13 @@ pub fn quest_xp_difficulty(level: f64, shown_xp: f64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_a_faction_name_case_insensitively() {
+        assert_eq!(faction_id_for_name("magram clan centaur"), Some(93.0));
+        assert_eq!(faction_id_for_name(" Magram Clan Centaur "), Some(93.0));
+        assert_eq!(faction_id_for_name("Not A Faction"), None);
+    }
 
     #[test]
     fn elwynn_forest_maps_from_its_ui_map_to_its_area() {
