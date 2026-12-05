@@ -1001,6 +1001,8 @@ const PARTICIPLE_ENDINGS: [&str; 20] = [
     "shown", "struck", "thrown",
 ];
 
+/// A word after an article is a noun, not the done action: "Bring the Seed to Tharnariun".
+const ARTICLES: [&str; 3] = ["the", "a", "an"];
 const PREPOSITIONS: [&str; 16] = [
     "to", "on", "onto", "into", "in", "at", "with", "by", "from", "for", "behind", "under", "near", "over", "inside", "upon",
 ];
@@ -1060,7 +1062,12 @@ fn progress_match_strength(text: &str, npc_name: &str) -> Option<MatchStrength> 
     }
     // `name.split(/\s+/)`: the name is trimmed, so no part is empty.
     let parts: Vec<&str> = name.split(js::is_whitespace).filter(|part| !part.is_empty()).collect();
-    let is_done = |at: usize| at > 0 && is_participle(parts[at]) && (at == parts.len() - 1 || PREPOSITIONS.contains(&parts[at + 1].to_lowercase().as_str()));
+    let is_done = |at: usize| {
+        at > 0
+            && !ARTICLES.contains(&parts[at - 1].to_lowercase().as_str())
+            && is_participle(parts[at])
+            && (at == parts.len() - 1 || PREPOSITIONS.contains(&parts[at + 1].to_lowercase().as_str()))
+    };
     let Some(done) = (0..parts.len()).find(|&at| is_done(at)) else {
         return Some(MatchStrength::Strong);
     };
@@ -2003,6 +2010,8 @@ mod tests {
             ("0/1 Farholde Scouts rescued", "Farholde Scout"),
             ("0/1 Inspect the Striped Frostsaber", "Riding Striped Frostsaber"),
             ("0/1 Offer aid to the Frightened Paladin", "Frightened Paladin"),
+            ("0/1 Bring the Seed to Tharnariun", "Tharnariun Treetender"),
+            ("0/1 Take the Helmet to Gorn", "Gorn Steelhelm"),
         ];
         for (text, npc) in cases {
             assert!(progress_kept(text, npc), "{text} matched to {npc}");
