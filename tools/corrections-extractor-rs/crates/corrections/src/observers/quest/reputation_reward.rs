@@ -23,7 +23,9 @@
 //!   its amount is that reward / 4, unrounded.
 //! - A faction is kept when it shows up in at least half of the quest's turn-ins with
 //!   reputation and one amount, seen in at least MIN_SESSIONS sessions, covers at least
-//!   MIN_AMOUNT_SHARE of the sessions not counted as bonuses. Amounts of the same sign and up to
+//!   MIN_AMOUNT_SHARE of the sessions not counted as bonuses (each session once), and no other
+//!   such amount is seen in MIN_SESSIONS sessions and more than the rest of them. Amounts of the
+//!   same sign and up to
 //!   MAX_BONUS_FACTOR times its size are rested/event bonuses, so a gain or loss of that size is
 //!   never counted against it. Lower amounts (e.g. cut off at a reputation cap) still count
 //!   against it.
@@ -538,12 +540,17 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
             }
         }
         let base = base.expect("the most common amount is its own candidate");
-        let counted_sessions: usize = amounts
-            .iter()
-            .filter(|(amount, _)| !is_bonus(amount.0, base))
-            .map(|(_, sessions)| sessions.len())
-            .sum();
+        let counted: Vec<(&Num, &IndexSet<SessionId>)> = amounts.iter().filter(|(amount, _)| !is_bonus(amount.0, base)).collect();
+        let counted_sessions = counted.iter().flat_map(|(_, sessions)| sessions.iter()).collect::<HashSet<_>>().len();
         if (amounts.get(&Num(base)).map_or(0, IndexSet::len) as f64) < counted_sessions as f64 * MIN_AMOUNT_SHARE {
+            continue;
+        }
+        // Another amount that is no bonus contradicts the base when seen in enough sessions of its
+        // own (sessions can see both, when they turned the quest in more than once).
+        let contradicted = counted.iter().any(|(amount, sessions)| {
+            amount.0 != base && sessions.len() >= MIN_SESSIONS && sessions.len() as f64 > counted_sessions as f64 * (1.0 - MIN_AMOUNT_SHARE)
+        });
+        if contradicted {
             continue;
         }
         rewards.push((faction_id.0, base));
@@ -1190,6 +1197,27 @@ mod tests {
         let mut observations: Vec<_> = (1..=3).map(|session| vote(session, H, [(68.0, 50.0)], [])).collect();
         observations.extend((4..=7).map(|session| vote(session, H, [(68.0, 55.0)], [])));
         observations.push(vote(8, H, [(68.0, 40.0)], []));
+        assert_eq!(merge(&observations), None);
+    }
+
+    #[test]
+    fn merge_counts_a_session_that_saw_the_base_amount_and_a_lower_one_once() {
+        let mut observations: Vec<_> = [1, 2, 3].map(|session| vote(session, H, [(68.0, 100.0)], [])).to_vec();
+        observations.push(vote(1, H, [(68.0, 50.0)], []));
+        assert_eq!(merge(&observations), Some(vec![(68.0, 100.0)]));
+    }
+
+    #[test]
+    fn merge_keeps_the_base_amount_next_to_a_lower_one_seen_in_a_few_of_many_sessions() {
+        let mut observations: Vec<_> = (0..50).map(|session| vote(session, H, [(68.0, 100.0)], [])).collect();
+        observations.extend([vote(50, H, [(68.0, 50.0)], []), vote(51, H, [(68.0, 50.0)], [])]);
+        assert_eq!(merge(&observations), Some(vec![(68.0, 100.0)]));
+    }
+
+    #[test]
+    fn merge_still_counts_a_session_that_only_saw_a_lower_amount_against_the_base_amount() {
+        let mut observations: Vec<_> = [1, 2, 3].map(|session| vote(session, H, [(68.0, 100.0)], [])).to_vec();
+        observations.extend([vote(1, H, [(68.0, 50.0)], []), vote(4, H, [(68.0, 50.0)], [])]);
         assert_eq!(merge(&observations), None);
     }
 
