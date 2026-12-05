@@ -39,7 +39,7 @@ const MIN_CLUSTER_SESSION_SHARE: f64 = 0.0025;
 const MIN_SESSIONS_TO_DROP_SINGLE_SESSION_CLUSTERS: usize = 20;
 /// Grid cells per radius, which is also how finely a cluster centre can be placed before it is
 /// refined.
-const CELLS_PER_RADIUS: f64 = 10.0;
+const CELLS_PER_RADIUS: f64 = 5.0;
 
 /// Merges spawn observations into the Questie spawns table.
 ///
