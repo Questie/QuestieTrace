@@ -1,19 +1,22 @@
 //! The merges of npc spawns and npc zoneID. Port of `extract/merge/npc/spawns.ts`.
 //!
-//! spawns: per zone, the observed coordinates clustered, each cluster placed at its median.
+//! spawns: per zone, the observed coordinates clustered within 20 yards of each cluster's centre,
+//! centres placed on the densest spots.
 //! zoneID: the zone with the most observations, weighted by token.
 //!
 //! Both receive, per NPC, its observed spawns followed by the quest turn-in POIs attached to it
 //! (token `questpoi`).
 
 use crate::aggregate::Num;
+use crate::js;
 use crate::observation::{Observation, SessionId};
+use crate::observers::npc::zone_sizes::zone_size_yards;
 use crate::observers::spawn::{
-    best_coordinates_by_zone, cluster_coordinates, cluster_threshold, compare_coords, compare_numbers, coord_key, distinct_coordinates_by_zone,
-    find_exclusive_token, in_js_property_order, round_2_decimals, CoordKey, SpawnObservation, SpawnToken,
+    best_coordinates_by_zone, compare_coords, compare_numbers, coord_key, distinct_coordinates_by_zone, find_exclusive_token, in_js_property_order,
+    round_2_decimals, CoordKey, SpawnObservation, SpawnToken,
 };
 use indexmap::IndexMap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// Identical to the object merge in TS.
 pub use crate::observers::spawn::{merge_zone_id, Spawns};
@@ -21,12 +24,22 @@ pub use crate::observers::spawn::{merge_zone_id, Spawns};
 /// Tokens whose coordinates replace all other sources, in priority order.
 const EXCLUSIVE_TOKENS: [SpawnToken; 2] = [SpawnToken::QuestPoi, SpawnToken::QuestNpc];
 
-/// A cluster seen in a single session is only kept when it holds at least this share of the
-/// sessions of the NPC's strongest cluster, so it only drops clusters once the strongest one has
-/// more than 20 sessions. Drops stray points from targeting at range while NPCs seen only a few
-/// times keep all their spawns.
-const MIN_CLUSTER_SESSIONS: usize = 2;
-const MIN_CLUSTER_SESSION_SHARE: f64 = 0.05;
+/// Spawn positions are recorded from where the player stood, up to ~28 yards from the unit, so
+/// positions closer together than this radius (in yards from a cluster's centre) can't be told
+/// apart. Map units cover very different distances per zone, so the radius is converted per zone
+/// and axis.
+const SPAWN_CLUSTER_RADIUS_YARDS: f64 = 20.0;
+/// Zones without a known size use 40 yards per map unit, which makes the radius 0.5 map units.
+const FALLBACK_YARDS_PER_UNIT: f64 = 40.0;
+/// A cluster must be seen in at least this share of the sessions that saw the NPC in the zone,
+/// which drops stray points from players passing by. Once 20 sessions saw it, single-session
+/// clusters are dropped too. The strongest cluster is always kept, so NPCs seen only a few times
+/// keep all their spawns.
+const MIN_CLUSTER_SESSION_SHARE: f64 = 0.0025;
+const MIN_SESSIONS_TO_DROP_SINGLE_SESSION_CLUSTERS: usize = 20;
+/// Grid cells per radius, which is also how finely a cluster centre can be placed before it is
+/// refined.
+const CELLS_PER_RADIUS: f64 = 10.0;
 
 /// Merges spawn observations into the Questie spawns table.
 ///
@@ -79,85 +92,264 @@ struct CoordSupport {
     sessions: HashSet<SessionId>,
 }
 
-/// A cluster placed at its median, with the number of sessions that saw one of its points.
-struct SupportedCluster {
-    coord: [f64; 2],
-    members: Vec<[f64; 2]>,
-    sessions: usize,
+/// A coordinate in yards, weighted by the sessions that saw it.
+struct WeightedPoint {
+    x: f64,
+    y: f64,
+    weight: f64,
 }
 
-/// Clusters each zone's distinct coordinates and drops weakly supported clusters. With
-/// `single_spawn_per_zone`, only the remaining cluster with the most observations is kept per
-/// zone; a zone without remaining clusters is left out.
+/// A cluster's centre in yards and its points, as indexes of the points clustered, ascending.
+struct Cluster {
+    x: f64,
+    y: f64,
+    members: Vec<usize>,
+}
+
+/// The weighted median: the value where half the weight lies on either side, or the mean of the
+/// two values the halfway point falls between.
+fn weighted_median(mut values: Vec<(f64, f64)>) -> f64 {
+    values.sort_by(|a, b| compare_numbers(a.0, b.0));
+    let half = values.iter().fold(0.0, |sum, &(_, weight)| sum + weight) / 2.0;
+    let mut cumulative = 0.0;
+    for (index, &(value, weight)) in values.iter().enumerate() {
+        cumulative += weight;
+        if cumulative > half + 1e-9 {
+            return value;
+        }
+        if (cumulative - half).abs() <= 1e-9 {
+            // JS reads past the end as undefined, which makes NaN.
+            return (value + values.get(index + 1).map_or(f64::NAN, |next| next.0)) / 2.0;
+        }
+    }
+    values.last().map_or(f64::NAN, |last| last.0)
+}
+
+/// A candidate centre in the max-heap: the most weight first, then the candidate made first.
+#[derive(PartialEq)]
+struct Candidate {
+    bound: f64,
+    index: usize,
+}
+
+impl Eq for Candidate {}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.bound.total_cmp(&other.bound).then_with(|| other.index.cmp(&self.index))
+    }
+}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The grid cell key `(ix + 100000) * 200000 + (iy + 100000)`, as TypeScript computes it.
+fn cell_key(ix: i64, iy: i64) -> i64 {
+    (ix + 100_000) * 200_000 + (iy + 100_000)
+}
+
+/// A grid cell holding points: its position and its points, in the order they were sorted.
+struct Cell {
+    ix: i64,
+    iy: i64,
+    points: Vec<usize>,
+    weight: f64,
+}
+
+/// Greedy density cover of weighted points (in yards): repeatedly takes the spot with the most
+/// uncovered weight within the radius, moves it to the weighted median of the points it covers
+/// and removes those, until every point is covered. Unlike sweeping through the points in order,
+/// the clusters sit on the densest spots and every point of a cluster is within the radius of its
+/// centre.
+fn cover_clusters(points: &[WeightedPoint], radius: f64) -> Vec<Cluster> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..points.len()).collect();
+    order.sort_by(|&a, &b| compare_coords(&[points[a].x, points[a].y], &[points[b].x, points[b].y]));
+    let res = radius / CELLS_PER_RADIUS;
+    let reach = (radius / res).ceil() as i64 + 1;
+    let mut offsets: Vec<(i64, i64)> = Vec::new();
+    for dx in -reach..=reach {
+        for dy in -reach..=reach {
+            if ((dx * dx + dy * dy) as f64).sqrt() * res <= radius + res {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    let cell_of = |x: f64| (x / res).floor() as i64;
+
+    // Cells holding points
+    let mut occupied: IndexMap<i64, Cell> = IndexMap::new();
+    for &i in &order {
+        let (ix, iy) = (cell_of(points[i].x), cell_of(points[i].y));
+        let cell = occupied.entry(cell_key(ix, iy)).or_insert_with(|| Cell {
+            ix,
+            iy,
+            points: Vec::new(),
+            weight: 0.0,
+        });
+        cell.points.push(i);
+        cell.weight += points[i].weight;
+    }
+
+    // Candidate centres: every cell near a point, scored with the weight of the cells around it.
+    // The reach is a cell wider than the radius, so the score never falls short of the weight
+    // really within the radius.
+    let mut candidate_index: HashMap<i64, usize> = HashMap::new();
+    let mut candidate_cell: Vec<(i64, i64)> = Vec::new();
+    let mut score: Vec<f64> = Vec::new();
+    for cell in occupied.values() {
+        for &(dx, dy) in &offsets {
+            let (ix, iy) = (cell.ix + dx, cell.iy + dy);
+            let candidate = *candidate_index.entry(cell_key(ix, iy)).or_insert_with(|| {
+                candidate_cell.push((ix, iy));
+                score.push(0.0);
+                score.len() - 1
+            });
+            score[candidate] += cell.weight;
+        }
+    }
+
+    // Max-heap of (upper bound of the weight a candidate covers, candidate). Covered weight only
+    // falls as points are removed, so the bound is replaced by the exact weight when a candidate is
+    // popped.
+    let mut heap: BinaryHeap<Candidate> = score.iter().enumerate().map(|(index, &bound)| Candidate { bound, index }).collect();
+
+    let mut alive = vec![true; points.len()];
+    let alive_points_near = |alive: &[bool], x: f64, y: f64| -> Vec<usize> {
+        let (ix, iy) = (cell_of(x), cell_of(y));
+        let mut found = Vec::new();
+        for dx in -reach..=reach {
+            for dy in -reach..=reach {
+                let Some(cell) = occupied.get(&cell_key(ix + dx, iy + dy)) else { continue };
+                for &i in &cell.points {
+                    if alive[i] && js::hypot(points[i].x - x, points[i].y - y) <= radius + 1e-9 {
+                        found.push(i);
+                    }
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    };
+
+    let mut clusters = Vec::new();
+    let mut uncovered = points.len();
+    while uncovered > 0 {
+        let Some(Candidate { bound, index: candidate }) = heap.pop() else { break };
+        let (cell_x, cell_y) = candidate_cell[candidate];
+        let (mut x, mut y) = ((cell_x as f64 + 0.5) * res, (cell_y as f64 + 0.5) * res);
+        let mut members = alive_points_near(&alive, x, y);
+        let exact = members.iter().fold(0.0, |sum, &i| sum + points[i].weight);
+        if exact <= 0.0 {
+            continue;
+        }
+        if exact < bound {
+            heap.push(Candidate {
+                bound: exact,
+                index: candidate,
+            });
+            continue;
+        }
+
+        for _ in 0..3 {
+            if members.is_empty() {
+                break;
+            }
+            x = weighted_median(members.iter().map(|&i| (points[i].x, points[i].weight)).collect());
+            y = weighted_median(members.iter().map(|&i| (points[i].y, points[i].weight)).collect());
+            members = alive_points_near(&alive, x, y);
+        }
+        if members.is_empty() {
+            continue;
+        }
+        for &i in &members {
+            alive[i] = false;
+        }
+        uncovered -= members.len();
+        clusters.push(Cluster { x, y, members });
+    }
+    clusters
+}
+
+/// Clusters each zone's distinct coordinates (weighted by the sessions that saw them) and drops
+/// weakly supported clusters. With `single_spawn_per_zone`, only the remaining cluster with the
+/// most observations is kept per zone.
 fn cluster_by_zone(by_zone: IndexMap<Num, Vec<[f64; 2]>>, support: &HashMap<CoordKey, CoordSupport>, single_spawn_per_zone: bool) -> Spawns {
-    // The strongest cluster of every zone, before any is dropped.
-    let mut strongest = 0;
-    let mut zone_clusters: Vec<(f64, Vec<SupportedCluster>)> = Vec::new();
+    let mut zones = Vec::new();
     for (zone, coords) in by_zone {
         let zone_id = zone.0;
-        let mut clusters = Vec::new();
-        for cluster in cluster_coordinates(&coords, cluster_threshold(zone_id)) {
+        let [yards_per_x, yards_per_y] = match zone_size_yards(zone_id) {
+            Some([width, height]) => [width / 100.0, height / 100.0],
+            None => [FALLBACK_YARDS_PER_UNIT; 2],
+        };
+        let supports: Vec<Option<&CoordSupport>> = coords.iter().map(|&[x, y]| support.get(&coord_key(zone_id, x, y))).collect();
+        let points: Vec<WeightedPoint> = coords
+            .iter()
+            .zip(&supports)
+            .map(|(&[x, y], coord)| WeightedPoint {
+                x: x * yards_per_x,
+                y: y * yards_per_y,
+                weight: coord.map_or(1.0, |coord| coord.sessions.len() as f64),
+            })
+            .collect();
+
+        let sessions_of = |members: &[usize]| -> usize {
             let mut sessions = HashSet::new();
-            for &[x, y] in &cluster.members {
-                if let Some(coord) = support.get(&coord_key(zone_id, x, y)) {
+            for &i in members {
+                if let Some(coord) = supports[i] {
                     sessions.extend(coord.sessions.iter().copied());
                 }
             }
-            strongest = strongest.max(sessions.len());
-            // The median keeps a few far-off points from pulling the spawn away.
-            let coord = [
-                round_2_decimals(median(cluster.members.iter().map(|m| m[0]).collect())),
-                round_2_decimals(median(cluster.members.iter().map(|m| m[1]).collect())),
-            ];
-            clusters.push(SupportedCluster {
-                coord,
-                members: cluster.members,
-                sessions: sessions.len(),
-            });
-        }
-        zone_clusters.push((zone_id, clusters));
-    }
-
-    let mut zones = Vec::new();
-    for (zone_id, candidates) in zone_clusters {
-        let mut clusters: Vec<SupportedCluster> = candidates
+            sessions.len()
+        };
+        let candidates: Vec<(Cluster, usize)> = cover_clusters(&points, SPAWN_CLUSTER_RADIUS_YARDS)
             .into_iter()
-            .filter(|c| c.sessions >= MIN_CLUSTER_SESSIONS || c.sessions as f64 >= strongest as f64 * MIN_CLUSTER_SESSION_SHARE)
+            .map(|cluster| {
+                let sessions = sessions_of(&cluster.members);
+                (cluster, sessions)
+            })
             .collect();
-        if clusters.is_empty() {
+        if candidates.is_empty() {
             continue;
         }
+        let zone_sessions = sessions_of(&(0..coords.len()).collect::<Vec<_>>());
+        let strongest = candidates.iter().map(|&(_, sessions)| sessions).max().expect("a zone with clusters");
+        let single_session_floor = if zone_sessions >= MIN_SESSIONS_TO_DROP_SINGLE_SESSION_CLUSTERS {
+            2.0
+        } else {
+            1.0
+        };
+        let min_sessions = (strongest as f64).min((zone_sessions as f64 * MIN_CLUSTER_SESSION_SHARE).max(single_session_floor));
+        let mut clusters: Vec<Cluster> = candidates
+            .into_iter()
+            .filter(|&(_, sessions)| sessions as f64 >= min_sessions)
+            .map(|(cluster, _)| cluster)
+            .collect();
         if single_spawn_per_zone {
-            let weight = |members: &[[f64; 2]]| -> usize {
-                members
-                    .iter()
-                    .map(|&[x, y]| support.get(&coord_key(zone_id, x, y)).map_or(1, |coord| coord.observations))
-                    .sum()
-            };
+            let weight = |cluster: &Cluster| -> usize { cluster.members.iter().map(|&i| supports[i].map_or(1, |coord| coord.observations)).sum() };
             // `reduce`: the first cluster of the highest weight wins.
             let mut best = 0;
             for index in 1..clusters.len() {
-                if weight(&clusters[index].members) > weight(&clusters[best].members) {
+                if weight(&clusters[index]) > weight(&clusters[best]) {
                     best = index;
                 }
             }
             clusters = vec![clusters.swap_remove(best)];
         }
-        let mut spawns: Vec<[f64; 2]> = clusters.into_iter().map(|c| c.coord).collect();
+        // Rounded to 2 decimal places
+        let mut spawns: Vec<[f64; 2]> = clusters
+            .iter()
+            .map(|cluster| [round_2_decimals(cluster.x / yards_per_x), round_2_decimals(cluster.y / yards_per_y)])
+            .collect();
         spawns.sort_by(compare_coords);
         zones.push((zone_id, spawns));
     }
     in_js_property_order(zones)
-}
-
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(|a, b| compare_numbers(*a, *b));
-    let mid = values.len() / 2;
-    if values.len() % 2 == 0 {
-        (values[mid - 1] + values[mid]) / 2.0
-    } else {
-        values[mid]
-    }
 }
 
 #[cfg(test)]
@@ -337,31 +529,62 @@ mod tests {
     }
 
     #[test]
-    fn uses_a_larger_grouping_radius_in_capital_cities() {
+    fn groups_the_same_map_distance_more_widely_in_a_small_zone_than_in_a_large_one() {
         let spread = |zone_id| [obs(zone_id, 50.0, 50.0, 1.0, Target), obs(zone_id, 50.8, 50.0, 2.0, Target)];
+        // Ironforge is ~8 yards per map unit horizontally, the Barrens ~100
         assert_eq!(merge_spawns(&spread(1537.0), false), [(1537.0, vec![[50.4, 50.0]])]);
-        assert_eq!(zone(&merge_spawns(&spread(40.0), false), 40.0).len(), 2);
+        assert_eq!(zone(&merge_spawns(&spread(17.0), false), 17.0).len(), 2);
     }
 
     #[test]
-    fn does_not_chain_a_line_of_nearby_points_into_one_cluster() {
-        let observations: Vec<_> = [10.0, 10.4, 10.8, 11.2, 11.6]
-            .iter()
-            .enumerate()
-            .map(|(i, &x)| obs(40.0, x, 50.0, i as f64 + 1.0, Target))
+    fn measures_the_grouping_radius_per_axis() {
+        let apart = |dx: f64, dy: f64| [obs(17.0, 50.0, 50.0, 1.0, Target), obs(17.0, 50.0 + dx, 50.0 + dy, 2.0, Target)];
+        // The Barrens are ~101 yards per unit horizontally and ~68 vertically: 0.3 units is 30 or 20 yards
+        assert_eq!(zone(&merge_spawns(&apart(0.3, 0.0), false), 17.0), [[50.15, 50.0]]);
+        assert_eq!(zone(&merge_spawns(&apart(0.8, 0.0), false), 17.0).len(), 2);
+        assert_eq!(zone(&merge_spawns(&apart(0.0, 0.8), false), 17.0).len(), 2);
+    }
+
+    #[test]
+    fn uses_40_yards_per_map_unit_for_zones_of_unknown_size() {
+        let apart = |dx: f64| [obs(99999.0, 50.0, 50.0, 1.0, Target), obs(99999.0, 50.0 + dx, 50.0, 2.0, Target)];
+        assert_eq!(zone(&merge_spawns(&apart(0.5), false), 99999.0).len(), 1);
+        assert_eq!(zone(&merge_spawns(&apart(1.3), false), 99999.0).len(), 2);
+    }
+
+    #[test]
+    fn does_not_chain_a_line_of_points_longer_than_the_radius_into_one_cluster() {
+        // Zone 40 is 35 yards per unit horizontally: six points 17.5 yards apart span 87.5 yards
+        let xs = [10.0, 10.5, 11.0, 11.5, 12.0, 12.5];
+        let observations: Vec<_> = xs.iter().enumerate().map(|(i, &x)| obs(40.0, x, 50.0, i as f64, Target)).collect();
+        let spawns = zone(&merge_spawns(&observations, false), 40.0);
+        assert_eq!(spawns.len(), 2);
+        for x in xs {
+            let nearest = spawns.iter().map(|spawn| (spawn[0] - x).abs() * 35.0).fold(f64::INFINITY, f64::min);
+            assert!(nearest <= 20.0, "{x} is {nearest} yards from its spawn");
+        }
+    }
+
+    #[test]
+    fn gives_the_same_spawns_whatever_order_the_observations_come_in() {
+        let observations: Vec<_> = (0..60)
+            .map(|i| obs_in(i, 40.0, 20.0 + (i % 10) as f64 * 0.4, 40.0 + (i / 10) as f64 * 0.4, i as f64, Target))
             .collect();
-        assert_eq!(merge_spawns(&observations, false), [(40.0, vec![[10.2, 50.0], [11.0, 50.0], [11.6, 50.0]])]);
+        let reversed: Vec<_> = observations.iter().rev().cloned().collect();
+        assert_eq!(merge_spawns(&reversed, false), merge_spawns(&observations, false));
     }
 
     #[test]
-    fn clusters_points_exactly_at_the_threshold_distance() {
-        let observations = [obs(40.0, 30.0, 86.0, 1.0, QuestNpc), obs(40.0, 30.5, 86.0, 2.0, QuestNpc)];
-        assert_eq!(zone(&merge_spawns(&observations, false), 40.0).len(), 1);
+    fn clusters_two_points_that_are_within_the_radius_of_their_shared_centre() {
+        // 0.9 units are 31.5 yards in zone 40, so each point is 15.75 yards from the middle
+        let observations = [obs(40.0, 30.0, 86.0, 1.0, QuestNpc), obs(40.0, 30.9, 86.0, 2.0, QuestNpc)];
+        assert_eq!(zone(&merge_spawns(&observations, false), 40.0), [[30.45, 86.0]]);
     }
 
     #[test]
-    fn does_not_cluster_points_just_beyond_the_threshold() {
-        let observations = [obs(40.0, 30.0, 86.0, 1.0, QuestNpc), obs(40.0, 30.51, 86.0, 2.0, QuestNpc)];
+    fn does_not_cluster_two_points_that_are_further_apart_than_twice_the_radius() {
+        // 1.3 units are 45.5 yards in zone 40
+        let observations = [obs(40.0, 30.0, 86.0, 1.0, QuestNpc), obs(40.0, 31.3, 86.0, 2.0, QuestNpc)];
         assert_eq!(zone(&merge_spawns(&observations, false), 40.0).len(), 2);
     }
 
@@ -402,6 +625,38 @@ mod tests {
     }
 
     #[test]
+    fn keeps_a_weak_cluster_for_rarely_seen_npcs_even_next_to_a_stronger_one() {
+        let mut observations: Vec<_> = (0..5).map(|i| obs_in(i, 40.0, 30.0, 30.0, i as f64, Target)).collect();
+        observations.push(obs_in(100, 40.0, 60.0, 60.0, 9.0, Target));
+        assert_eq!(merge_spawns(&observations, false), [(40.0, vec![[30.0, 30.0], [60.0, 60.0]])]);
+    }
+
+    #[test]
+    fn always_keeps_the_strongest_cluster_of_a_zone() {
+        let observations: Vec<_> = (0..40)
+            .map(|i| obs_in(i, 40.0, 2.0 + (i % 8) as f64 * 12.0, 5.0 + (i / 8) as f64 * 18.0, i as f64, Target))
+            .collect();
+        assert_eq!(zone(&merge_spawns(&observations, false), 40.0).len(), 40);
+    }
+
+    #[test]
+    fn drops_a_cluster_below_a_quarter_percent_of_the_sessions_seen_in_the_zone() {
+        let sessions = |first: u32, count: u32, x: f64| (first..first + count).map(move |i| obs_in(i, 40.0, x, 50.0, i as f64, Target));
+        // 2,000 sessions: 0.25% is 5 sessions
+        let four: Vec<_> = sessions(0, 1992, 20.0).chain(sessions(10_000, 4, 60.0)).collect();
+        let five: Vec<_> = sessions(0, 1992, 20.0).chain(sessions(10_000, 5, 60.0)).collect();
+        assert_eq!(merge_spawns(&four, false), [(40.0, vec![[20.0, 50.0]])]);
+        assert_eq!(merge_spawns(&five, false), [(40.0, vec![[20.0, 50.0], [60.0, 50.0]])]);
+    }
+
+    #[test]
+    fn does_not_let_one_sessions_many_positions_outweigh_the_sessions_of_another_cluster() {
+        let mut observations: Vec<_> = (0..25).map(|i| obs_in(i, 40.0, 30.0, 30.0, i as f64, Target)).collect();
+        observations.extend((0..50).map(|i| obs_in(100, 40.0, 60.0, 60.0 + i as f64 * 0.001, 100.0 + i as f64, Target)));
+        assert_eq!(merge_spawns(&observations, false), [(40.0, vec![[30.0, 30.0]])]);
+    }
+
+    #[test]
     fn picks_the_single_quest_entity_spawn_among_well_supported_clusters() {
         // The cluster at (60, 60) has more observations, but all from one session.
         let mut observations: Vec<_> = (0..25).map(|i| obs_in(i, 40.0, 30.0, 30.0, i as f64, Npc)).collect();
@@ -436,12 +691,12 @@ mod tests {
         let observations = [
             obs(40.0, 30.01, 86.02, 1.0, Target),
             obs(12.0, 47.46, 62.18, 2.0, Target),
-            obs(40.0, 31.0, 87.0, 3.0, Target),
-            obs(12.0, 48.0, 63.0, 4.0, Target),
+            obs(40.0, 34.0, 90.0, 3.0, Target),
+            obs(12.0, 52.0, 67.0, 4.0, Target),
         ];
         assert_eq!(
             merge_spawns(&observations, false),
-            [(12.0, vec![[47.46, 62.18], [48.0, 63.0]]), (40.0, vec![[30.01, 86.02], [31.0, 87.0]])]
+            [(12.0, vec![[47.46, 62.18], [52.0, 67.0]]), (40.0, vec![[30.01, 86.02], [34.0, 90.0]])]
         );
     }
 
