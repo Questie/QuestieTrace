@@ -69,16 +69,15 @@ fn parse_sample(value: &str) -> Result<f64, String> {
     Ok(percent)
 }
 
+/// An archive as named on the command line or in the environment: a directory, a remote.
+type NamedArchive = (Option<PathBuf>, Option<String>);
+
 /// The archive the flags name, or else the environment. One of a kind names it; a flag is
 /// taken over the environment, so a directory given on the command line reads that directory
 /// whatever TRACE_REMOTE is set to.
-fn archive_of(directory: Option<PathBuf>, remote: Option<String>, rclone_config: Option<PathBuf>) -> Result<Archive, String> {
-    let from_environment = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let (directory, remote) = match (directory, remote) {
-        (None, None) => (
-            from_environment("TRACE_DATA_DIR").map(PathBuf::from),
-            from_environment("TRACE_REMOTE").map(|remote| remote.to_string_lossy().into_owned()),
-        ),
+fn archive_of(flags: NamedArchive, environment: NamedArchive, rclone_config: Option<PathBuf>) -> Result<Archive, String> {
+    let (directory, remote) = match flags {
+        (None, None) => environment,
         flags => flags,
     };
     match (directory, remote) {
@@ -134,7 +133,12 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("Unknown argument {other}\n\n{USAGE}")),
         }
     }
-    let archive = archive_of(trace_data, remote, rclone_config)?;
+    let from_environment = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let environment = (
+        from_environment("TRACE_DATA_DIR").map(PathBuf::from),
+        from_environment("TRACE_REMOTE").map(|remote| remote.to_string_lossy().into_owned()),
+    );
+    let archive = archive_of((trace_data, remote), environment, rclone_config)?;
     // A sample gets its own output, so it never replaces the full one.
     let output = output.unwrap_or_else(|| match sample_percent {
         Some(percent) => PathBuf::from("output").join(format!("sample-{percent}")),
@@ -242,5 +246,37 @@ fn main() -> ExitCode {
             eprintln!("{message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// The archive named, as a word, or the start of why none was.
+    fn named(flags: (Option<&str>, Option<&str>), environment: (Option<&str>, Option<&str>)) -> String {
+        let of = |(directory, remote): (Option<&str>, Option<&str>)| (directory.map(PathBuf::from), remote.map(str::to_owned));
+        // No rclone configuration is there: a remote is named, and then fails to open.
+        match archive_of(of(flags), of(environment), Some(PathBuf::from("/nowhere/rclone.conf"))) {
+            Ok(Archive::Directory(directory)) if directory == Path::new("packs-here") => "the directory".into(),
+            Ok(_) => "another archive".into(),
+            Err(message) => message.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
+        }
+    }
+
+    #[test]
+    fn a_flag_names_the_archive_whatever_the_environment_says() {
+        let (directory, remote) = (Some("packs-here"), Some("ovhcloud-uk:bucket"));
+        assert_eq!(named((directory, None), (None, None)), "the directory");
+        assert_eq!(named((None, None), (directory, None)), "the directory");
+        // The other kind in the environment is not a second archive.
+        assert_eq!(named((directory, None), (None, remote)), "the directory");
+        assert_eq!(named((None, remote), (directory, None)), "--remote ovhcloud-uk:bucket: reading");
+        assert_eq!(named((None, None), (None, remote)), "--remote ovhcloud-uk:bucket: reading");
+        // Two at one level are a question, not a choice.
+        assert_eq!(named((directory, remote), (None, None)), "Name one archive:");
+        assert_eq!(named((None, None), (directory, remote)), "Name one archive:");
+        assert_eq!(named((None, None), (None, None)), "Set --trace-data or");
     }
 }

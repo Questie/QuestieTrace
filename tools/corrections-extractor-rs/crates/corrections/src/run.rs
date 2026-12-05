@@ -207,9 +207,15 @@ fn fold(submission: ObservedSubmission, acc: &mut Accumulator, tally: &mut Tally
     Ok(())
 }
 
-/// Batches each worker may observe past the fold: enough that a large submission rarely holds
-/// the others up, few enough that observed results do not pile up.
+/// Submissions each worker may observe past the fold: enough that a large submission rarely
+/// holds the others up, few enough that observed results do not pile up.
 const AHEAD_PER_THREAD: usize = 4;
+
+/// How many batches the workers together may be past the fold: [`AHEAD_PER_THREAD`] submissions
+/// each, in batches of the listing's mean size, and no less than a batch for each worker.
+fn batches_ahead(threads: usize, batches: usize, submissions: usize) -> usize {
+    (threads * AHEAD_PER_THREAD * batches).div_ceil(submissions.max(1)).max(threads)
+}
 const PROGRESS_EVERY: usize = 2000;
 
 /// Runs the extraction and writes every output file; meta.json last, as the mark of a complete run.
@@ -255,7 +261,7 @@ fn extract(options: &Options, files: &[StoredSubmission], spill_dir: &Path, log:
     let observed = process_in_order(
         &batches,
         threads,
-        threads * AHEAD_PER_THREAD,
+        batches_ahead(threads, batches.len(), files.len()),
         || (Inflater::new(), Arena::new()),
         |(inflater, arena), batch| observe_batch(&files[batch.clone()], inflater, arena, &used),
         |_, observed| {
@@ -603,54 +609,107 @@ mod tests {
         assert_eq!(output_files(&from_bucket.0), expected);
     }
 
-    /// One pack in a bucket: two submissions that each name a quest.
-    fn bucket_with_two_submissions() -> Arc<MemoryBucket> {
-        let (mut scratch, options, mut writer) = (Scratch::new(), PackOptions::default(), PackWriter::new());
-        for (key, quest, title) in [
-            ("2026-10/2026-10-01_000000Z_s0.json", 96659, "One"),
-            ("2026-10/2026-10-02_000000Z_s1.json", 96660, "Other"),
-        ] {
-            let file = json!({ "id": key, "export_string": export_string(&[titled_session(100.0, quest, title)]) }).to_string();
-            writer.add(build_frame(key, file.as_bytes(), &options, &mut scratch).unwrap());
-        }
+    /// Two packs in a bucket. The older holds one submission. The newer holds two, and its newer
+    /// one exports the session of its older one again, under another title.
+    fn bucket_of_two_packs() -> Arc<MemoryBucket> {
+        let packs = [
+            (
+                "packs/2026/10/01/00-x.pack",
+                vec![("2026-10/2026-10-01_000000Z_s0.json", vec![titled_session(50.0, 96661, "Oldest")])],
+            ),
+            (
+                "packs/2026/10/03/00-y.pack",
+                vec![
+                    ("2026-10/2026-10-02_000000Z_s1.json", vec![titled_session(100.0, 96659, "Old Title")]),
+                    (
+                        "2026-10/2026-10-03_000000Z_s2.json",
+                        vec![titled_session(100.0, 96659, "New Title"), titled_session(200.0, 96660, "Other")],
+                    ),
+                ],
+            ),
+        ];
+        let (mut scratch, options) = (Scratch::new(), PackOptions::default());
         let bucket = Arc::new(MemoryBucket::new());
-        bucket.put("packs/2026/10/03/00-x.pack", writer.finish(options.level).unwrap());
+        for (pack, submissions) in packs {
+            let mut writer = PackWriter::new();
+            for (key, sessions) in submissions {
+                let file = json!({ "id": key, "export_string": export_string(&sessions) }).to_string();
+                writer.add(build_frame(key, file.as_bytes(), &options, &mut scratch).unwrap());
+            }
+            bucket.put(pack, writer.finish(options.level).unwrap());
+        }
         bucket
+    }
+
+    fn bucket_run(bucket: &Arc<MemoryBucket>, directory: &TempDir, threads: usize) -> Options {
+        Options {
+            archive: Archive::Bucket(bucket.clone()),
+            output: directory.0.join("output"),
+            sample_percent: None,
+            threads,
+            stats: false,
+            spill_dir: directory.0.join("spill"),
+            segment_bytes: crate::spilled::SEGMENT_BYTES,
+        }
+    }
+
+    /// The two submissions of the newer pack come in one batch: its frames lie back to back.
+    #[test]
+    fn a_batch_is_folded_newest_first_like_the_listing() {
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-order"));
+        let options = bucket_run(&bucket, &directory, 2);
+
+        let meta = run(&options, &|_| {}).unwrap();
+
+        let quests = read(&options.output.join("foreverQuestTraces.lua"));
+        for title in ["New Title", "Other", "Oldest"] {
+            assert!(quests.contains(title), "{title} is missing: {quests}");
+        }
+        // The older copy of the session both submissions hold is skipped.
+        assert!(!quests.contains("Old Title"), "{quests}");
+        assert_eq!((meta.submission_count, meta.session_count, meta.duplicate_sessions_skipped), (3, 3, 1));
     }
 
     #[test]
     fn a_download_that_fails_ends_the_run_and_keeps_the_previous_output() {
-        let bucket = bucket_with_two_submissions();
-        let directory = TempDir::new("bucket-run");
-        let options = Options {
-            archive: Archive::Bucket(bucket.clone()),
-            output: directory.0.join("output"),
-            sample_percent: None,
-            threads: 2,
-            stats: false,
-            spill_dir: directory.0.join("spill"),
-            segment_bytes: crate::spilled::SEGMENT_BYTES,
-        };
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-run"));
+        // One thread: the batches are read one after the other.
+        let options = bucket_run(&bucket, &directory, 1);
         run(&options, &|_| {}).unwrap();
         let before = output_files(&options.output);
-        assert!(before["foreverQuestTraces.lua"].contains("Other"), "{}", before["foreverQuestTraces.lua"]);
-
-        // The listing still answers; the submissions do not arrive.
         let downloads_before = bucket.downloads().len();
         source::list_remote(bucket.clone()).unwrap();
-        bucket.fail_after(Some(bucket.downloads().len() - downloads_before));
-        let error = run(&options, &|_| {}).unwrap_err();
-        assert!(
-            error.starts_with("Reading bucket memory failed: ") && error.ends_with("keeping the previous output"),
-            "{error}"
-        );
-        assert_eq!(output_files(&options.output), before);
+        let for_the_listing = bucket.downloads().len() - downloads_before;
+
+        // The listing answers, and then no batch, or only the first: its submissions are
+        // folded by the time the second fails.
+        for batches_that_arrive in [0, 1] {
+            bucket.fail_after(Some(for_the_listing + batches_that_arrive));
+            let error = run(&options, &|_| {}).unwrap_err();
+            assert!(
+                error.starts_with("Reading bucket memory failed: ") && error.ends_with("keeping the previous output"),
+                "{error}"
+            );
+            assert_eq!(output_files(&options.output), before, "{batches_that_arrive} batch(es) arrived");
+        }
 
         // Nor does a bucket that cannot be listed read as an empty one.
         bucket.fail_after(Some(0));
         let error = run(&options, &|_| {}).unwrap_err();
         assert!(error.starts_with("The packs of bucket memory could not be listed: "), "{error}");
         assert_eq!(output_files(&options.output), before);
+    }
+
+    #[test]
+    fn workers_stay_a_few_submissions_ahead_of_the_fold_however_large_the_batches() {
+        // Batches of one submission, as a checkout or a sparse sample gives: four each.
+        assert_eq!(batches_ahead(12, 1000, 1000), 48);
+        // 15,869 submissions in 934 batches, 17 to a batch: four submissions each would be less
+        // than a batch, and every worker needs one.
+        assert_eq!(batches_ahead(28, 934, 15_869), 28);
+        // Batches of two: half as many of them.
+        assert_eq!(batches_ahead(10, 500, 1000), 20);
+        assert_eq!(batches_ahead(2, 0, 0), 2);
     }
 
     #[test]
