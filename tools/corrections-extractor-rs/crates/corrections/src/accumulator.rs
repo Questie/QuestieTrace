@@ -9,7 +9,7 @@ use crate::observation::{Localized, Observation, SessionId, Sessions};
 use crate::observe::{StagedLookups, StagedSession};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
-use crate::observers::quest::characters::CharacterValue;
+use crate::observers::quest::characters::{CharacterTally, ContributorId};
 use crate::observers::quest::finished_by::FinishedByFinisher;
 use crate::observers::quest::objectives::ObjectiveSlot;
 use crate::observers::quest::objectives_text::QuestObjectivesTextValue;
@@ -22,6 +22,7 @@ use crate::observers::spawn::SpawnObservation;
 use crate::probes::Faction;
 use crate::spilled::ObservationLog;
 use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 use spill::Result;
 use std::hash::Hash;
 use std::path::Path;
@@ -38,8 +39,12 @@ pub struct Accumulator {
     pub npc_sub_name: ScalarSummary<String>,
     pub item_name: ScalarSummary<String>,
     pub object_name: ScalarSummary<String>,
-    pub quest_characters: ScalarSummary<CharacterValue>,
-    pub character_levels: ScalarSummary<CharacterValue>,
+    pub quest_characters: CharacterTally,
+    pub character_levels: CharacterTally,
+    /// Contributors by their pseudonymous id, and the number of contributors so far, sessions
+    /// without one included.
+    contributors: FxHashMap<String, ContributorId>,
+    contributor_count: u32,
 
     pub required_level: ObservationLog<f64>,
     pub objectives: ObservationLog<Vec<ObjectiveSlot>>,
@@ -116,8 +121,10 @@ impl Accumulator {
             npc_sub_name: ScalarSummary::default(),
             item_name: ScalarSummary::default(),
             object_name: ScalarSummary::default(),
-            quest_characters: ScalarSummary::default(),
-            character_levels: ScalarSummary::default(),
+            quest_characters: CharacterTally::default(),
+            character_levels: CharacterTally::default(),
+            contributors: FxHashMap::default(),
+            contributor_count: 0,
             required_level: ObservationLog::create(dir, "requiredLevel", segment_bytes)?,
             objectives: ObservationLog::create(dir, "objectives", segment_bytes)?,
             trigger_end: ObservationLog::create(dir, "triggerEnd", segment_bytes)?,
@@ -138,6 +145,19 @@ impl Accumulator {
         })
     }
 
+    /// The id of a session's contributor: its submission's, or one of its own without one.
+    fn contributor(&mut self, contributor_id: Option<String>) -> ContributorId {
+        if let Some(&known) = contributor_id.as_ref().and_then(|id| self.contributors.get(id)) {
+            return known;
+        }
+        let new = ContributorId(self.contributor_count);
+        self.contributor_count += 1;
+        if let Some(id) = contributor_id {
+            self.contributors.insert(id, new);
+        }
+        new
+    }
+
     /// Folded sessions so far.
     pub fn session_count(&self) -> usize {
         self.sessions.len()
@@ -148,6 +168,7 @@ impl Accumulator {
     pub fn add(&mut self, staged: StagedSession) -> Result<()> {
         let StagedSession {
             server_time,
+            contributor_id,
             zone_or_sort,
             quest_name,
             quest_level,
@@ -177,6 +198,7 @@ impl Accumulator {
             object_spawns,
             lookups,
         } = staged;
+        let contributor = self.contributor(contributor_id);
         let s = self.sessions.add(server_time);
         let sessions = &self.sessions;
         self.zone_or_sort.add_session(zone_or_sort, s, sessions);
@@ -188,8 +210,8 @@ impl Accumulator {
         self.npc_sub_name.add_session(npc_sub_name, s, sessions);
         self.item_name.add_session(item_name, s, sessions);
         self.object_name.add_session(object_name, s, sessions);
-        self.quest_characters.add_session(quest_characters, s, sessions);
-        self.character_levels.add_session(character_levels, s, sessions);
+        self.quest_characters.add(quest_characters, contributor);
+        self.character_levels.add(character_levels, contributor);
 
         self.lookups.add(lookups, s, sessions);
 

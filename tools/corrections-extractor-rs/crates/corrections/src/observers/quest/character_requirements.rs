@@ -8,7 +8,8 @@
 //! the quest's sightings times its share of the characters within LEVEL_BAND levels of the quest.
 //! Races are weighed among characters of the allowed classes, classes among those of the allowed
 //! races, so a rare combination (Undead Paladins) is not taken for a race or class restriction.
-//! A faction none of whose races was seen is judged as a whole, never race by race.
+//! A faction none of whose races was seen is judged as a whole, never race by race. Characters are
+//! counted as distinct contributors, not sessions (see characters.rs).
 //!
 //! Below MIN_SIGHTINGS nothing is decided and the base data stays. When everything stays allowed,
 //! 0 is exported, which overrides a wrong base mask.
@@ -21,7 +22,10 @@ use indexmap::{IndexMap, IndexSet};
 pub type CharacterCounts = IndexMap<CharacterValue, usize>;
 
 const MIN_SIGHTINGS: usize = 20;
-const EXPECTED_MIN: f64 = 5.0;
+// Backtested in TS against Questie's Classic masks: with these, the only Classic restrictions
+// contradicted are quests Forever moved to the other faction, starting-area quests only one race
+// does, and a profession quest.
+const EXPECTED_MIN: f64 = 8.0;
 const LEVEL_BAND: f64 = 5.0;
 
 /// QuestieDB raceMaskById (src/corrections/enum/expansions.lua): (raceId, bit). Added, not OR-ed,
@@ -310,8 +314,15 @@ mod tests {
 
     #[test]
     fn restricts_to_the_class_seen_when_the_others_were_expected_often_but_never_seen() {
-        let mages = sightings(&every_race(), &[MAGE], 3);
+        let mages = sightings(&every_race(), &[MAGE], 4);
         assert_eq!(merge_character_requirements(&mages, &even(), Some(10.0)), merged(Some(0.0), Some(128.0)));
+    }
+
+    #[test]
+    fn keeps_a_class_allowed_that_was_expected_fewer_than_8_times() {
+        // 30 Mage sightings: each other class was expected 7.5 times.
+        let mages = sightings(&every_race(), &[MAGE], 3);
+        assert_eq!(merge_character_requirements(&mages, &even(), Some(10.0)).required_classes, Some(0.0));
     }
 
     #[test]
@@ -394,7 +405,8 @@ mod tests {
         // Every class plays at level 10, only Mages at level 40.
         let mages: CharacterCounts = every_race().into_iter().map(|race_id| (key(race_id, MAGE), 100)).collect();
         let levels = CharacterPopulation::new(IndexMap::from([(10, level_counts(|_, _| 100)), (40, mages)]));
-        let seen = sightings(&every_race(), &[MAGE], 3);
+        // 40 Mage sightings: counting every level, each other class would be expected 8 times.
+        let seen = sightings(&every_race(), &[MAGE], 4);
         assert_eq!(merge_character_requirements(&seen, &levels, Some(40.0)).required_classes, Some(0.0));
         // At level 10 the other classes were expected and never seen.
         assert_eq!(merge_character_requirements(&seen, &levels, Some(10.0)).required_classes, Some(128.0));

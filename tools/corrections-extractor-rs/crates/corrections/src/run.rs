@@ -92,6 +92,8 @@ struct ObservedSession {
 /// submissions: their copies here are duplicates and not observed.
 fn observe_submission(file: &StoredSubmission, inflater: &mut Inflater, arena: &mut Arena, used: &RwLock<HashSet<SessionKey>>) -> ObservedSubmission {
     let submission = file.read(inflater);
+    // A character is counted once per contributor (see observers/quest/characters.rs).
+    let contributor_id = (!submission.contributor_id.is_empty()).then(|| submission.contributor_id.clone());
     let decoded = submission.decode(arena);
     // Only the first copy of a session in a submission is used.
     let mut seen = HashSet::new();
@@ -100,7 +102,14 @@ fn observe_submission(file: &StoredSubmission, inflater: &mut Inflater, arena: &
         for session in trace.sessions() {
             let key = session.key();
             let duplicate = key.is_some_and(|k| !seen.insert(k) || used.read().expect("no thread panics holding the lock").contains(&k));
-            let staged = if duplicate { None } else { observe_session(&session) };
+            let staged = if duplicate {
+                None
+            } else {
+                observe_session(&session).map(|staged| StagedSession {
+                    contributor_id: contributor_id.clone(),
+                    ..staged
+                })
+            };
             sessions.push(ObservedSession { key, duplicate, staged });
         }
     }
@@ -424,9 +433,18 @@ mod tests {
 
         /// Writes `submissions/<key>` holding `export_string`.
         fn submission(&self, key: &str, export_string: &str) -> &Self {
+            self.write(key, json!({ "id": key, "export_string": export_string, "nickname": "never read" }))
+        }
+
+        /// Writes `submissions/<key>` holding `export_string`, sent by `contributor_id`.
+        fn submission_by(&self, key: &str, contributor_id: &str, export_string: &str) -> &Self {
+            self.write(key, json!({ "id": key, "contributor_id": contributor_id, "export_string": export_string }))
+        }
+
+        fn write(&self, key: &str, submission: Json) -> &Self {
             let path = self.dir.0.join("submissions").join(key);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, json!({ "id": key, "export_string": export_string, "nickname": "never read" }).to_string()).unwrap();
+            std::fs::write(path, submission.to_string()).unwrap();
             self
         }
 
@@ -579,6 +597,41 @@ mod tests {
             on_disk.contains("\"duplicateSessionsSkipped\": 2,\n  \"itemsMissingFromCsv\": [],\n  \"generatedAt\""),
             "{on_disk}"
         );
+    }
+
+    /// A session of a level 10 Undead Paladin that saw quest 96659.
+    fn undead_paladin_session(started_at: f64) -> Json {
+        let player = |value: Json| json!({ "player": stream([(0.0, value)]) });
+        json!({
+            "startedAt": started_at,
+            "startedAtPrecise": started_at + 0.5,
+            "events": [],
+            "functions": {
+                "UnitRace": player(json!({ "n": 3, "1": "Undead", "2": "Scourge", "3": 5 })),
+                "UnitClass": player(json!({ "n": 3, "1": "Paladin", "2": "PALADIN", "3": 2 })),
+                "UnitLevel": player(json!(10)),
+                "GetQuestID": stream([(3.0, json!(96659))]),
+            },
+        })
+    }
+
+    #[test]
+    fn counts_the_characters_of_one_contributor_once_for_required_races() {
+        // 20 sightings decide a quest's races and classes: 20 contributors do, one does not.
+        let quest_record = |contributor: &dyn Fn(usize) -> String| {
+            let checkout = Checkout::new();
+            for i in 0..20 {
+                let key = format!("2026-10/2026-10-01_0000{i:02}Z_s{i}.json");
+                checkout.submission_by(&key, &contributor(i), &export_string(&[undead_paladin_session(100.0 * i as f64)]));
+            }
+            let output = TempDir::new("output");
+            checkout.run(&output.0, 2).unwrap();
+            read(&output.0.join("foreverQuestTraces.lua"))
+        };
+        let by_twenty = quest_record(&|i| format!("contributor-{i}"));
+        assert!(by_twenty.contains("[questKeys.requiredRaces] = 0,"), "{by_twenty}");
+        let by_one = quest_record(&|_| "contributor".to_owned());
+        assert!(!by_one.contains("requiredRaces"), "{by_one}");
     }
 
     #[test]

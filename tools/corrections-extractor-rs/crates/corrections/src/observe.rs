@@ -74,6 +74,8 @@ pub fn is_forever_session(session: &Session) -> bool {
 #[derive(Default)]
 pub struct StagedSession {
     pub server_time: Option<f64>,
+    /// The pseudonymous contributor of the session's submission; None when it names none.
+    pub contributor_id: Option<String>,
 
     // Scalar fields.
     pub zone_or_sort: SessionScalars<Num>,
@@ -85,10 +87,10 @@ pub struct StagedSession {
     pub npc_sub_name: SessionScalars<String>,
     pub item_name: SessionScalars<String>,
     pub object_name: SessionScalars<String>,
-    pub quest_characters: SessionScalars<CharacterValue>,
-    pub character_levels: SessionScalars<CharacterValue>,
 
     // Fields with a custom merge.
+    pub quest_characters: Vec<Observation<CharacterValue>>,
+    pub character_levels: Vec<Observation<CharacterValue>>,
     pub required_level: Vec<Observation<f64>>,
     pub objectives: Vec<Observation<Vec<ObjectiveSlot>>>,
     pub trigger_end: Vec<Observation<QuestTriggerEndValue>>,
@@ -143,6 +145,8 @@ pub fn observe_session(session: &Session) -> Option<StagedSession> {
     }
     Some(StagedSession {
         server_time: session_server_time(session),
+        // The submission's, set where the submission is read.
+        contributor_id: None,
         zone_or_sort: SessionScalars::new(quest::zone_or_sort::observe(session)),
         quest_name: SessionScalars::new(quest::name::observe(session)),
         quest_level: SessionScalars::new(quest::quest_level::observe(session)),
@@ -152,8 +156,8 @@ pub fn observe_session(session: &Session) -> Option<StagedSession> {
         npc_sub_name: SessionScalars::new(npc::sub_name::observe(session)),
         item_name: SessionScalars::new(item::name::observe(session)),
         object_name: SessionScalars::new(object::name::observe(session)),
-        quest_characters: SessionScalars::new(quest::characters::observe_quest_characters(session)),
-        character_levels: SessionScalars::new(quest::characters::observe_character_levels(session)),
+        quest_characters: quest::characters::observe_quest_characters(session),
+        character_levels: quest::characters::observe_character_levels(session),
         required_level: quest::required_level::observe(session),
         objectives: quest::objectives::per_session(quest::objectives::observe(session)),
         trigger_end: quest::trigger_end::observe(session),

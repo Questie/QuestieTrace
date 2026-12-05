@@ -6,7 +6,7 @@
 //! renders ([`Js`]) only when its record is built.
 
 use crate::accumulator::{Accumulator, LookupAccumulator};
-use crate::aggregate::{Num, ScalarGroup, ScalarSummary};
+use crate::aggregate::{Num, ScalarSummary};
 use crate::js::format_number;
 use crate::lua::{write_corrections, write_dynamic_corrections, write_lookup, write_quest_xp, Header, Js, LookupTable, Record};
 use crate::observation::Confidence;
@@ -14,8 +14,8 @@ use crate::observe::{MaxIds, MAX_IDS};
 use crate::observers::item::drops_merge;
 use crate::observers::npc::{friendly_to_faction, level, rank, spawns_merge};
 use crate::observers::object::spawns_merge as object_spawns_merge;
-use crate::observers::quest::character_requirements::{merge_character_requirements, CharacterCounts, CharacterPopulation, CharacterRequirements};
-use crate::observers::quest::characters::CharacterValue;
+use crate::observers::quest::character_requirements::{merge_character_requirements, CharacterPopulation, CharacterRequirements};
+use crate::observers::quest::characters::CharacterTally;
 use crate::observers::quest::faction_split::{givers_by_faction, is_faction_split, FactionValues, SessionFactions};
 use crate::observers::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
 use crate::observers::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
@@ -548,27 +548,17 @@ fn relations_to_new_entities(starters: Option<Ids>, finishers: Option<Ids>, max:
     (record, starts, ends)
 }
 
-/// index.ts `characterCounts`: characters per (raceId, classId) of an entity's value groups.
-fn character_counts<'g>(groups: impl Iterator<Item = &'g ScalarGroup<CharacterValue>>) -> CharacterCounts {
-    let mut counts = CharacterCounts::new();
-    for group in groups {
-        *counts.entry(group.value).or_default() += group.count;
-    }
-    counts
-}
-
 /// index.ts `mergeAllCharacterRequirements`: requiredRaces and requiredClasses of every quest the
-/// characters of the sessions saw.
+/// characters of the sessions saw, counted by their distinct contributors.
 fn merge_all_character_requirements(
-    quest_characters: &ScalarSummary<CharacterValue>,
-    character_levels: &ScalarSummary<CharacterValue>,
+    quest_characters: &CharacterTally,
+    character_levels: &CharacterTally,
     quest_levels: &IndexMap<i64, Num>,
 ) -> IndexMap<i64, CharacterRequirements> {
-    let population = CharacterPopulation::new(character_levels.entities().map(|(level, groups)| (level, character_counts(groups))).collect());
+    let population = CharacterPopulation::new(character_levels.counts().collect());
     quest_characters
-        .entities()
-        .map(|(quest_id, groups)| {
-            let sightings = character_counts(groups);
+        .counts()
+        .map(|(quest_id, sightings)| {
             (
                 quest_id,
                 merge_character_requirements(&sightings, &population, quest_levels.get(&quest_id).map(|level| level.0)),
@@ -866,26 +856,26 @@ mod tests {
     fn character(race_id: f64, class_id: f64, quest: Option<i64>) -> StagedSession {
         let value = (Num(race_id), Num(class_id));
         let mut staged = StagedSession {
-            character_levels: SessionScalars::new(vec![obs(10, value)]),
+            character_levels: vec![obs(10, value)],
             ..StagedSession::default()
         };
         if let Some(quest) = quest {
-            staged.quest_characters = SessionScalars::new(vec![obs(quest, value)]);
+            staged.quest_characters = vec![obs(quest, value)];
             staged.quest_level = SessionScalars::new(vec![obs(quest, Num(10.0))]);
         }
         staged
     }
 
-    /// The quest module after 10 sessions of every race and class that never saw the quest, so
+    /// The quest module after 20 sessions of every race and class that never saw the quest, so
     /// each is common, and then `count` sessions that saw `quest`, cycling through the races and
-    /// classes given.
+    /// classes given. No session has a contributor, so each counts as its own.
     fn seen_by(count: usize, races: &[f64], classes: &[f64], quest: i64) -> String {
         let mut sessions: Vec<StagedSession> = [HUMAN, ORC, DWARF, UNDEAD]
             .into_iter()
             .flat_map(|race_id| {
                 [WARRIOR, PALADIN, MAGE]
                     .into_iter()
-                    .flat_map(move |class_id| (0..10).map(move |_| character(race_id, class_id, None)))
+                    .flat_map(move |class_id| (0..20).map(move |_| character(race_id, class_id, None)))
             })
             .collect();
         sessions.extend((0..count).map(|i| character(races[i % races.len()], classes[i % classes.len()], Some(quest))));
@@ -901,7 +891,7 @@ mod tests {
 
     #[test]
     fn exports_the_races_of_an_undead_paladin_quest() {
-        let quests = seen_by(40, &[UNDEAD], &[PALADIN], QUEST);
+        let quests = seen_by(80, &[UNDEAD], &[PALADIN], QUEST);
         assert!(
             quests.contains("[questKeys.requiredRaces] = 16,\n            [questKeys.requiredClasses] = 2,"),
             "{quests}"
