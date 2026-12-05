@@ -6,6 +6,7 @@ use crate::js::{self, format_number};
 use crate::observation::{Localized, Observation};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
+use crate::observers::quest::characters::CharacterValue;
 use crate::observers::quest::finished_by::FinishedByFinisher;
 use crate::observers::quest::objectives::ObjectiveSlot;
 use crate::observers::quest::objectives_text::QuestObjectivesTextValue;
@@ -84,6 +85,8 @@ pub struct StagedSession {
     pub npc_sub_name: SessionScalars<String>,
     pub item_name: SessionScalars<String>,
     pub object_name: SessionScalars<String>,
+    pub quest_characters: SessionScalars<CharacterValue>,
+    pub character_levels: SessionScalars<CharacterValue>,
 
     // Fields with a custom merge.
     pub required_level: Vec<Observation<f64>>,
@@ -131,9 +134,8 @@ fn translations<T: Clone + Eq + Hash>(observations: Vec<Observation<Localized<T>
 }
 
 /// Runs every observer over one session; None for sessions that are not observed (not Forever).
-/// npcFriendlyToFaction is kept for every NPC: Classic NPCs start Forever quests, and their
-/// reactions decide those quests' requiredRaces. questXp is kept for every quest: Forever's XP can
-/// differ from Classic's, so the XP of known quests is exported too.
+/// questXp is kept for every quest: Forever's XP can differ from Classic's, so the XP of known
+/// quests is exported too.
 pub fn observe_session(session: &Session) -> Option<StagedSession> {
     let max_ids = MAX_IDS;
     if !is_forever_session(session) {
@@ -150,6 +152,8 @@ pub fn observe_session(session: &Session) -> Option<StagedSession> {
         npc_sub_name: SessionScalars::new(npc::sub_name::observe(session)),
         item_name: SessionScalars::new(item::name::observe(session)),
         object_name: SessionScalars::new(object::name::observe(session)),
+        quest_characters: SessionScalars::new(quest::characters::observe_quest_characters(session)),
+        character_levels: SessionScalars::new(quest::characters::observe_character_levels(session)),
         required_level: quest::required_level::observe(session),
         objectives: quest::objectives::per_session(quest::objectives::observe(session)),
         trigger_end: quest::trigger_end::observe(session),
@@ -161,7 +165,7 @@ pub fn observe_session(session: &Session) -> Option<StagedSession> {
         turn_in_poi: quest::turn_in_poi::observe(session),
         npc_spawns: above(npc::spawns::observe(session), max_ids.npc),
         npc_level: above(npc::level::observe(session), max_ids.npc),
-        npc_friendly_to_faction: npc::friendly_to_faction::observe(session),
+        npc_friendly_to_faction: above(npc::friendly_to_faction::observe(session), max_ids.npc),
         npc_rank: above(npc::rank::observe(session), max_ids.npc),
         npc_drops: above(item::npc_drops::observe(session), max_ids.item),
         object_drops: above(item::object_drops::observe(session), max_ids.item),

@@ -6,7 +6,7 @@
 //! renders ([`Js`]) only when its record is built.
 
 use crate::accumulator::{Accumulator, LookupAccumulator};
-use crate::aggregate::{Num, ScalarSummary};
+use crate::aggregate::{Num, ScalarGroup, ScalarSummary};
 use crate::js::format_number;
 use crate::lua::{write_corrections, write_dynamic_corrections, write_lookup, write_quest_xp, Header, Js, LookupTable, Record};
 use crate::observation::Confidence;
@@ -14,13 +14,13 @@ use crate::observe::{MaxIds, MAX_IDS};
 use crate::observers::item::drops_merge;
 use crate::observers::npc::{friendly_to_faction, level, rank, spawns_merge};
 use crate::observers::object::spawns_merge as object_spawns_merge;
+use crate::observers::quest::character_requirements::{merge_character_requirements, CharacterCounts, CharacterPopulation, CharacterRequirements};
+use crate::observers::quest::characters::CharacterValue;
 use crate::observers::quest::faction_split::{givers_by_faction, is_faction_split, FactionValues, SessionFactions};
-use crate::observers::quest::required_races::{merge_quest_factions, merge_required_races, summarize_reactions, ReactionSummary};
 use crate::observers::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
 use crate::observers::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
-use crate::probes::Faction;
 use crate::resources::item_name_for;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use spill::Result;
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -201,14 +201,14 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     };
 
     let zone_or_sort = acc.zone_or_sort.aggregate();
-    // Each quest's factions, and for the quests above the Classic maximum the faction each session
-    // saw it as: their starters and finishers are merged once per faction too, for the Dynamic
-    // Corrections. Quests known from Classic already have their faction corrections in QuestieDB.
-    let (quest_factions, session_factions) = unzip(acc.quest_factions.finish()?.merge(|observations| {
-        let new_quest = observations[0].entity_id > max.quest;
-        (merge_quest_factions(observations), new_quest.then(|| SessionFactions::new(observations)))
-    })?);
-    let session_factions = only_defined(session_factions);
+    // For the quests above the Classic maximum, the faction each session saw it as: their starters
+    // and finishers are merged once per faction too, for the Dynamic Corrections. Quests known from
+    // Classic already have their faction corrections in QuestieDB.
+    let session_factions = only_defined(
+        acc.quest_factions
+            .finish()?
+            .merge(|observations| (observations[0].entity_id > max.quest).then(|| SessionFactions::new(observations)))?,
+    );
     let by_faction = |id: i64| (id > max.quest).then(|| session_factions.get(&id));
     let (finished_by, finished_by_factions) = unzip(acc.finished_by.finish()?.merge(|observations| {
         let id = observations[0].entity_id;
@@ -240,16 +240,19 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     let (started_by, started_by_factions) = unzip(acc.started_by.finish()?.merge(|observations| {
         let id = observations[0].entity_id;
         let factions = by_faction(id).map(|factions| givers_by_faction(observations, factions, started_by::merge));
-        ((started_by::merge(observations), started_by::has_non_npc_starter(observations)), factions)
+        (started_by::merge(observations), factions)
     })?);
-    let (started_by, non_npc_starter) = unzip(started_by);
     let started_by = only_defined(started_by);
-    let (friendly_to_faction, npc_reactions) = unzip(
-        acc.npc_friendly_to_faction
-            .finish()?
-            .merge(|observations| (friendly_to_faction::merge(observations), summarize_reactions(observations)))?,
-    );
-    let required_races = required_races(&started_by, &non_npc_starter, &npc_reactions, &quest_factions);
+    let friendly_to_faction = acc.npc_friendly_to_faction.finish()?.merge(friendly_to_faction::merge)?;
+    let character_requirements = merge_all_character_requirements(&acc.quest_characters, &acc.character_levels, &quest_level);
+    let required_races: IndexMap<i64, f64> = character_requirements
+        .iter()
+        .filter_map(|(&id, value)| Some((id, value.required_races?)))
+        .collect();
+    let required_classes: IndexMap<i64, f64> = character_requirements
+        .iter()
+        .filter_map(|(&id, value)| Some((id, value.required_classes?)))
+        .collect();
 
     // Forever reveals a quest's objectives in stages: the highest count two sessions saw.
     let objective_count = acc.objective_count.aggregate_highest();
@@ -334,7 +337,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         Js::Array(vec![Js::str(&value.text), zone_coordinates(locations)])
     });
     quests.field("startedBy", &started_by, started_by_js);
-    quests.field("requiredRaces", &required_races, |mask| Js::Num(*mask as f64));
+    quests.field("requiredRaces", &required_races, |mask| Js::Num(*mask));
+    quests.field("requiredClasses", &required_classes, |mask| Js::Num(*mask));
     quests.field("finishedBy", &finished_by, finished_by_js);
     let (reputation_reward, reputation_reward_factions) = unzip(acc.reputation_reward.finish()?.merge(|observations| {
         let new_quest = observations[0].entity_id > max.quest;
@@ -544,42 +548,33 @@ fn relations_to_new_entities(starters: Option<Ids>, finishers: Option<Ids>, max:
     (record, starts, ends)
 }
 
-/// requiredRaces from the factions that saw each quest, the reactions of its NPC starters, and
-/// the factions that saw the other quests of those starters.
-fn required_races(
-    started_by: &IndexMap<i64, started_by::StartedByValue>,
-    non_npc_starter: &IndexMap<i64, bool>,
-    npc_reactions: &IndexMap<i64, ReactionSummary>,
-    quest_factions: &IndexMap<i64, IndexSet<Faction>>,
-) -> IndexMap<i64, u64> {
-    let mut factions_by_starter: IndexMap<i64, IndexMap<i64, &IndexSet<Faction>>> = IndexMap::new();
-    for (&quest_id, factions) in quest_factions {
-        for &npc_id in started_by.get(&quest_id).map(|s| s.creatures.as_slice()).unwrap_or_default() {
-            factions_by_starter.entry(npc_id).or_default().insert(quest_id, factions);
-        }
+/// index.ts `characterCounts`: characters per (raceId, classId) of an entity's value groups.
+fn character_counts<'g>(groups: impl Iterator<Item = &'g ScalarGroup<CharacterValue>>) -> CharacterCounts {
+    let mut counts = CharacterCounts::new();
+    for group in groups {
+        *counts.entry(group.value).or_default() += group.count;
     }
-    let mut required_races = IndexMap::new();
-    for (&quest_id, seen_factions) in quest_factions {
-        let starters = started_by.get(&quest_id);
-        let npc_starters: Vec<ReactionSummary> = match starters {
-            Some(s) if non_npc_starter.get(&quest_id) != Some(&true) => {
-                s.creatures.iter().map(|id| npc_reactions.get(id).copied().unwrap_or_default()).collect()
-            }
-            _ => Vec::new(),
-        };
-        let mut sibling_factions = IndexSet::new();
-        for npc_id in starters.map(|s| s.creatures.as_slice()).unwrap_or_default() {
-            for (&sibling_id, factions) in factions_by_starter.get(npc_id).into_iter().flatten() {
-                if sibling_id != quest_id {
-                    sibling_factions.extend(factions.iter().copied());
-                }
-            }
-        }
-        if let Some(mask) = merge_required_races(seen_factions, &npc_starters, &sibling_factions) {
-            required_races.insert(quest_id, mask);
-        }
-    }
-    required_races
+    counts
+}
+
+/// index.ts `mergeAllCharacterRequirements`: requiredRaces and requiredClasses of every quest the
+/// characters of the sessions saw.
+fn merge_all_character_requirements(
+    quest_characters: &ScalarSummary<CharacterValue>,
+    character_levels: &ScalarSummary<CharacterValue>,
+    quest_levels: &IndexMap<i64, Num>,
+) -> IndexMap<i64, CharacterRequirements> {
+    let population = CharacterPopulation::new(character_levels.entities().map(|(level, groups)| (level, character_counts(groups))).collect());
+    quest_characters
+        .entities()
+        .map(|(quest_id, groups)| {
+            let sightings = character_counts(groups);
+            (
+                quest_id,
+                merge_character_requirements(&sightings, &population, quest_levels.get(&quest_id).map(|level| level.0)),
+            )
+        })
+        .collect()
 }
 
 /// lookups.ts `valuesFor`: one value per entity in `locale`, Classic ones included, chosen by `aggregate`.
@@ -695,7 +690,6 @@ mod tests {
     use crate::observe::StagedSession;
     use crate::observers::item::npc_drops::NpcDrop;
     use crate::observers::item::object_drops::ObjectDrop;
-    use crate::observers::npc::friendly_to_faction::FactionReactionValue;
     use crate::observers::quest::finished_by::FinishedByFinisher;
     use crate::observers::quest::givers::MIN_GIVER_SESSIONS;
     use crate::observers::quest::objectives::{ObjectiveKind, ObjectiveSlot};
@@ -704,6 +698,7 @@ mod tests {
     use crate::observers::quest::trigger_end::QuestTriggerEndValue;
     use crate::observers::quest::turn_in_poi::TurnInPoiValue;
     use crate::observers::spawn::{SpawnObservation, SpawnToken};
+    use crate::probes::Faction;
 
     const QUEST: i64 = 96659;
 
@@ -856,37 +851,73 @@ mod tests {
         assert!(!spawns.contains("[12]="), "{finisher}");
     }
 
-    /// Five sessions in which the Alliance saw `QUEST`, started by NPC 20001, which was hostile
-    /// to the Horde in three of them and friendly to the Alliance in two: proof enough that
-    /// the Horde cannot get the quest, if 20001 is its only starter.
-    fn alliance_only_quest() -> Vec<StagedSession> {
-        let mut sessions = started(QUEST, StartedByStarter::Creature(20001), 5);
-        for (index, staged) in sessions.iter_mut().enumerate() {
-            staged.quest_factions = vec![obs(QUEST, Faction::Alliance)];
-            let faction = if index < 3 { Faction::Horde } else { Faction::Alliance };
-            let reaction = FactionReactionValue {
-                faction,
-                friendly: faction == Faction::Alliance,
-                session_time: None,
-            };
-            staged.npc_friendly_to_faction = vec![obs(20001, reaction)];
+    // describe("requiredRaces and requiredClasses")
+
+    const HUMAN: f64 = 1.0;
+    const ORC: f64 = 2.0;
+    const DWARF: f64 = 3.0;
+    const UNDEAD: f64 = 5.0;
+    const WARRIOR: f64 = 1.0;
+    const PALADIN: f64 = 2.0;
+    const MAGE: f64 = 8.0;
+
+    /// A session of a level 10 character of `race_id` and `class_id`, which saw `quest` (of level
+    /// 10) when given.
+    fn character(race_id: f64, class_id: f64, quest: Option<i64>) -> StagedSession {
+        let value = (Num(race_id), Num(class_id));
+        let mut staged = StagedSession {
+            character_levels: SessionScalars::new(vec![obs(10, value)]),
+            ..StagedSession::default()
+        };
+        if let Some(quest) = quest {
+            staged.quest_characters = SessionScalars::new(vec![obs(quest, value)]);
+            staged.quest_level = SessionScalars::new(vec![obs(quest, Num(10.0))]);
         }
-        sessions
+        staged
+    }
+
+    /// The quest module after 10 sessions of every race and class that never saw the quest, so
+    /// each is common, and then `count` sessions that saw `quest`, cycling through the races and
+    /// classes given.
+    fn seen_by(count: usize, races: &[f64], classes: &[f64], quest: i64) -> String {
+        let mut sessions: Vec<StagedSession> = [HUMAN, ORC, DWARF, UNDEAD]
+            .into_iter()
+            .flat_map(|race_id| {
+                [WARRIOR, PALADIN, MAGE]
+                    .into_iter()
+                    .flat_map(move |class_id| (0..10).map(move |_| character(race_id, class_id, None)))
+            })
+            .collect();
+        sessions.extend((0..count).map(|i| character(races[i % races.len()], classes[i % classes.len()], Some(quest))));
+        module(&finalized(sessions), "foreverQuestTraces.lua").to_owned()
     }
 
     #[test]
-    fn restricts_races_from_the_reactions_of_npc_starters() {
-        let quest = record(module(&finalized(alliance_only_quest()), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
-        assert!(quest.contains("[questKeys.requiredRaces] = 4294967373"), "{quest}");
+    fn exports_the_classes_seen_when_the_others_were_expected_often_but_never_seen() {
+        let quests = seen_by(40, &[HUMAN, ORC, DWARF, UNDEAD], &[MAGE], QUEST);
+        assert!(quests.contains("[questKeys.requiredClasses] = 128,"), "{quests}");
+        assert!(quests.contains("[questKeys.requiredRaces] = 0,"), "{quests}");
     }
 
     #[test]
-    fn does_not_restrict_races_when_an_item_started_the_quest_however_rarely() {
-        let mut sessions = alliance_only_quest();
-        // Seen once, so not exported as a starter, but the quest is not NPC-only.
-        sessions[0].started_by.push(obs(QUEST, StartedByStarter::Item(750)));
-        let quest = record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
-        assert!(!quest.contains("requiredRaces") && !quest.contains("750"), "{quest}");
+    fn exports_the_races_of_an_undead_paladin_quest() {
+        let quests = seen_by(40, &[UNDEAD], &[PALADIN], QUEST);
+        assert!(
+            quests.contains("[questKeys.requiredRaces] = 16,\n            [questKeys.requiredClasses] = 2,"),
+            "{quests}"
+        );
+    }
+
+    #[test]
+    fn exports_no_races_or_classes_for_a_quest_seen_fewer_than_20_times() {
+        let quests = seen_by(19, &[UNDEAD], &[PALADIN], QUEST);
+        assert!(!quests.contains("requiredRaces") && !quests.contains("requiredClasses"), "{quests}");
+    }
+
+    #[test]
+    fn exports_no_races_or_classes_for_quests_known_from_classic() {
+        let quests = seen_by(40, &[UNDEAD], &[PALADIN], 1393);
+        assert!(!quests.contains("requiredRaces") && !quests.contains("requiredClasses"), "{quests}");
     }
 
     const NPC: i64 = 30000;

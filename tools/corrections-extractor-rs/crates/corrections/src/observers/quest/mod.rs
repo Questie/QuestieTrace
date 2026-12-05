@@ -1,5 +1,7 @@
 //! Quest field observers, one module per field.
 
+pub mod character_requirements;
+pub mod characters;
 pub mod encounters;
 pub mod faction_split;
 pub mod finished_by;

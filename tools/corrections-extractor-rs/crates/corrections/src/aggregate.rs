@@ -225,6 +225,11 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
         }
     }
 
+    /// Every entity with its value groups, both in the order they were first observed.
+    pub fn entities(&self) -> impl Iterator<Item = (i64, impl Iterator<Item = &ScalarGroup<T>>)> {
+        self.entities.iter().map(|(&id, groups)| (id, groups.values()))
+    }
+
     /// aggregate.ts `aggregateScalarSummary`: one fact per entity by the default policy.
     pub fn aggregate(&self) -> IndexMap<i64, T> {
         self.entities

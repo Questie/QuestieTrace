@@ -141,6 +141,16 @@ pub fn player_race_at<'v>(session: &Session<'v, '_>, t: f64) -> Option<&'v str> 
     as_non_empty_str(raw.get(2))
 }
 
+/// The character's race and class ids (`UnitRace("player")` / `UnitClass("player")`, third value)
+/// at or before `t`, e.g. (5, 2) for an Undead Paladin; None when either is unknown.
+pub fn player_character_at(session: &Session, t: f64) -> Option<(f64, f64)> {
+    let id_of = |name: &str| -> Option<f64> {
+        let raw = stream_value_at(session, name, &PLAYER, t).filter(|v| v.is_table())?;
+        raw.get(3)?.as_num().filter(|&id| id > 0.0)
+    };
+    Some((id_of("UnitRace")?, id_of("UnitClass")?))
+}
+
 /// The first `GetServerTime()` sample of the session: the realm time around its start.
 pub fn session_server_time(session: &Session) -> Option<f64> {
     get_stream(session, "GetServerTime", &[])?.first()?.get("v")?.as_num()

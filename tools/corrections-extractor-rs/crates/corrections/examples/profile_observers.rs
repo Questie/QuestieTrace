@@ -37,6 +37,8 @@ const OBSERVERS: &[Observer] = &[
     observer!("quest.reputation_reward", quest::reputation_reward::observe),
     observer!("quest.quest_xp", quest::quest_xp::observe),
     observer!("quest.factions", quest::required_races::observe_quest_factions),
+    observer!("quest.characters", quest::characters::observe_quest_characters),
+    observer!("quest.characterLevels", quest::characters::observe_character_levels),
     observer!("quest.turn_in_poi", quest::turn_in_poi::observe),
     observer!("npc.spawns", npc::spawns::observe),
     observer!("npc.level", npc::level::observe),

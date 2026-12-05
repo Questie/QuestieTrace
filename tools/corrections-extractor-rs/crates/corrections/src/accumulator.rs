@@ -9,6 +9,7 @@ use crate::observation::{Localized, Observation, SessionId, Sessions};
 use crate::observe::{StagedLookups, StagedSession};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
+use crate::observers::quest::characters::CharacterValue;
 use crate::observers::quest::finished_by::FinishedByFinisher;
 use crate::observers::quest::objectives::ObjectiveSlot;
 use crate::observers::quest::objectives_text::QuestObjectivesTextValue;
@@ -37,6 +38,8 @@ pub struct Accumulator {
     pub npc_sub_name: ScalarSummary<String>,
     pub item_name: ScalarSummary<String>,
     pub object_name: ScalarSummary<String>,
+    pub quest_characters: ScalarSummary<CharacterValue>,
+    pub character_levels: ScalarSummary<CharacterValue>,
 
     pub required_level: ObservationLog<f64>,
     pub objectives: ObservationLog<Vec<ObjectiveSlot>>,
@@ -113,6 +116,8 @@ impl Accumulator {
             npc_sub_name: ScalarSummary::default(),
             item_name: ScalarSummary::default(),
             object_name: ScalarSummary::default(),
+            quest_characters: ScalarSummary::default(),
+            character_levels: ScalarSummary::default(),
             required_level: ObservationLog::create(dir, "requiredLevel", segment_bytes)?,
             objectives: ObservationLog::create(dir, "objectives", segment_bytes)?,
             trigger_end: ObservationLog::create(dir, "triggerEnd", segment_bytes)?,
@@ -152,6 +157,8 @@ impl Accumulator {
             npc_sub_name,
             item_name,
             object_name,
+            quest_characters,
+            character_levels,
             required_level,
             objectives,
             trigger_end,
@@ -181,6 +188,8 @@ impl Accumulator {
         self.npc_sub_name.add_session(npc_sub_name, s, sessions);
         self.item_name.add_session(item_name, s, sessions);
         self.object_name.add_session(object_name, s, sessions);
+        self.quest_characters.add_session(quest_characters, s, sessions);
+        self.character_levels.add_session(character_levels, s, sessions);
 
         self.lookups.add(lookups, s, sessions);
 
@@ -218,6 +227,8 @@ impl Accumulator {
         add("npcSubName (scalar)", self.npc_sub_name.memory());
         add("itemName (scalar)", self.item_name.memory());
         add("objectName (scalar)", self.object_name.memory());
+        add("questCharacters (scalar)", self.quest_characters.memory());
+        add("characterLevels (scalar)", self.character_levels.memory());
         let lookups = [
             ("lookup npcName", sum_locales(&self.lookups.npc_name)),
             ("lookup npcSubName", sum_locales(&self.lookups.npc_sub_name)),
