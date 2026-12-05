@@ -14,13 +14,13 @@ use crate::observe::{MaxIds, MAX_IDS};
 use crate::observers::item::drops_merge;
 use crate::observers::npc::{friendly_to_faction, level, rank, spawns_merge};
 use crate::observers::object::spawns_merge as object_spawns_merge;
-use crate::observers::quest::character_requirements::{merge_character_requirements, CharacterPopulation, CharacterRequirements};
+use crate::observers::quest::character_requirements::{merge_character_requirements, CharacterRequirements};
 use crate::observers::quest::characters::CharacterTally;
 use crate::observers::quest::faction_split::{givers_by_faction, is_faction_split, FactionValues, SessionFactions};
 use crate::observers::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
 use crate::observers::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
 use crate::resources::item_name_for;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
 use spill::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -472,7 +472,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     })?);
     let started_by = only_defined(started_by);
     let friendly_to_faction = acc.npc_friendly_to_faction.finish()?.merge(friendly_to_faction::merge)?;
-    let character_requirements = merge_all_character_requirements(&acc.quest_characters, &acc.character_levels, &quest_level);
+    let character_requirements = merge_all_character_requirements(&acc.quest_characters, &acc.character_levels);
     let required_races: IndexMap<i64, f64> = character_requirements
         .iter()
         .filter_map(|(&id, value)| Some((id, value.required_races?)))
@@ -819,20 +819,14 @@ fn relations_to_new_entities(starters: Option<Ids>, finishers: Option<Ids>, max:
 
 /// index.ts `mergeAllCharacterRequirements`: requiredRaces and requiredClasses of every quest the
 /// characters of the sessions saw, counted by their distinct contributors.
-fn merge_all_character_requirements(
-    quest_characters: &CharacterTally,
-    character_levels: &CharacterTally,
-    quest_levels: &IndexMap<i64, Num>,
-) -> IndexMap<i64, CharacterRequirements> {
-    let population = CharacterPopulation::new(character_levels.counts().collect());
+fn merge_all_character_requirements(quest_characters: &CharacterTally, character_levels: &CharacterTally) -> IndexMap<i64, CharacterRequirements> {
+    let played_classes: IndexSet<Num> = character_levels
+        .counts()
+        .flat_map(|(_, characters)| characters.into_keys().map(|(_, class_id)| class_id))
+        .collect();
     quest_characters
         .counts()
-        .map(|(quest_id, sightings)| {
-            (
-                quest_id,
-                merge_character_requirements(&sightings, &population, quest_levels.get(&quest_id).map(|level| level.0)),
-            )
-        })
+        .map(|(quest_id, sightings)| (quest_id, merge_character_requirements(&sightings, &played_classes)))
         .collect()
 }
 
@@ -1296,25 +1290,19 @@ mod tests {
     }
 
     #[test]
-    fn exports_the_classes_seen_when_the_others_were_expected_often_but_never_seen() {
-        let quests = seen_by(40, &[HUMAN, ORC, DWARF, UNDEAD], &[MAGE], QUEST);
+    fn exports_the_classes_seen_and_every_race_when_both_factions_saw_the_quest() {
+        let quests = seen_by(4, &[HUMAN, ORC, DWARF, UNDEAD], &[MAGE], QUEST);
         assert!(quests.contains("[questKeys.requiredClasses] = 128,"), "{quests}");
         assert!(quests.contains("[questKeys.requiredRaces] = 0,"), "{quests}");
     }
 
     #[test]
-    fn exports_the_races_of_an_undead_paladin_quest() {
-        let quests = seen_by(80, &[UNDEAD], &[PALADIN], QUEST);
+    fn exports_the_horde_and_paladins_for_a_quest_a_single_undead_paladin_saw() {
+        let quests = seen_by(1, &[UNDEAD], &[PALADIN], QUEST);
         assert!(
-            quests.contains("[questKeys.requiredRaces] = 16,\n            [questKeys.requiredClasses] = 2,"),
+            quests.contains("[questKeys.requiredRaces] = 8589934770,\n            [questKeys.requiredClasses] = 2,"),
             "{quests}"
         );
-    }
-
-    #[test]
-    fn exports_no_races_or_classes_for_a_quest_seen_fewer_than_20_times() {
-        let quests = seen_by(19, &[UNDEAD], &[PALADIN], QUEST);
-        assert!(!quests.contains("requiredRaces") && !quests.contains("requiredClasses"), "{quests}");
     }
 
     #[test]

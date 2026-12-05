@@ -436,11 +436,6 @@ mod tests {
             self.write(key, json!({ "id": key, "export_string": export_string, "nickname": "never read" }))
         }
 
-        /// Writes `submissions/<key>` holding `export_string`, sent by `contributor_id`.
-        fn submission_by(&self, key: &str, contributor_id: &str, export_string: &str) -> &Self {
-            self.write(key, json!({ "id": key, "contributor_id": contributor_id, "export_string": export_string }))
-        }
-
         fn write(&self, key: &str, submission: Json) -> &Self {
             let path = self.dir.0.join("submissions").join(key);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -616,22 +611,26 @@ mod tests {
     }
 
     #[test]
-    fn counts_the_characters_of_one_contributor_once_for_required_races() {
-        // 20 sightings decide a quest's races and classes: 20 contributors do, one does not.
-        let quest_record = |contributor: &dyn Fn(usize) -> String| {
+    fn gives_the_sessions_of_a_submission_its_contributor() {
+        // Characters and objective progress count once per contributor.
+        let contributor_of = |submission: Json| {
             let checkout = Checkout::new();
-            for i in 0..20 {
-                let key = format!("2026-10/2026-10-01_0000{i:02}Z_s{i}.json");
-                checkout.submission_by(&key, &contributor(i), &export_string(&[undead_paladin_session(100.0 * i as f64)]));
-            }
-            let output = TempDir::new("output");
-            checkout.run(&output.0, 2).unwrap();
-            read(&output.0.join("foreverQuestTraces.lua"))
+            let key = "2026-10/2026-10-01_000000Z_s0.json";
+            checkout.write(key, submission);
+            let file = StoredSubmission::file(key.to_owned(), checkout.dir.0.join("submissions").join(key));
+            let observed = observe_submission(&file, &mut Inflater::new(), &mut Arena::new(), &RwLock::new(HashSet::new()));
+            observed
+                .sessions
+                .into_iter()
+                .map(|session| session.staged.expect("a Forever session").contributor_id)
+                .collect::<Vec<_>>()
         };
-        let by_twenty = quest_record(&|i| format!("contributor-{i}"));
-        assert!(by_twenty.contains("[questKeys.requiredRaces] = 0,"), "{by_twenty}");
-        let by_one = quest_record(&|_| "contributor".to_owned());
-        assert!(!by_one.contains("requiredRaces"), "{by_one}");
+        let export = export_string(&[undead_paladin_session(100.0), undead_paladin_session(200.0)]);
+        let named = json!({ "id": "s0", "contributor_id": "c0ffee", "export_string": export });
+        assert_eq!(contributor_of(named), [Some("c0ffee".to_owned()), Some("c0ffee".to_owned())]);
+        // An empty contributor id names none, as in the TS reader.
+        let anonymous = json!({ "id": "s0", "contributor_id": "", "export_string": export });
+        assert_eq!(contributor_of(anonymous), [None, None]);
     }
 
     #[test]
