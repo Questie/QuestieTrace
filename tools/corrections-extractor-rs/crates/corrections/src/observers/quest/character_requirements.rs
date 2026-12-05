@@ -16,16 +16,16 @@ pub type CharacterCounts = IndexMap<CharacterValue, usize>;
 /// A faction's races and QuestieDB mask (ALL_ALLIANCE / ALL_HORDE for Forever, raceMaskById in
 /// src/corrections/enum/expansions.lua). Added, not OR-ed, as TS adds them (JavaScript's bitwise
 /// operators truncate to 32 bits), and Skyborne uses bits 32 and 33.
-struct FactionRaces {
+pub(crate) struct FactionRaces {
     races: [f64; 5],
-    mask: f64,
+    pub(crate) mask: f64,
 }
 
-const ALLIANCE: FactionRaces = FactionRaces {
+pub(crate) const ALLIANCE: FactionRaces = FactionRaces {
     races: [1.0, 3.0, 4.0, 7.0, 95.0],
     mask: 1.0 + 4.0 + 8.0 + 64.0 + 4294967296.0,
 };
-const HORDE: FactionRaces = FactionRaces {
+pub(crate) const HORDE: FactionRaces = FactionRaces {
     races: [2.0, 5.0, 6.0, 8.0, 96.0],
     mask: 2.0 + 16.0 + 32.0 + 128.0 + 8589934592.0,
 };

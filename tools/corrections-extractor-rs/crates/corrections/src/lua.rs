@@ -5,6 +5,7 @@
 //! shape TS builds; [`Js::object`] keeps JS property order.
 
 use crate::js::{self, format_number};
+use crate::observers::quest::character_requirements::{ALLIANCE, HORDE};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -202,16 +203,25 @@ pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record
     lines.extend(header.lines());
     lines.push(format!("function {module}:Load()"));
     lines.push(format!("    local {keys_local} = QuestieDB.{keys_local}"));
-    if keys_local == "questKeys" {
-        lines.push("    local raceIDs = QuestieDB.raceKeys".into());
-        lines.push("    local classIDs = QuestieDB.classKeys".into());
-    }
+    lines.extend(mask_table_locals(keys_local));
     lines.push(String::new());
     lines.push("    return {".into());
     lines.extend(render_records(records, keys_local, questie_field_name, &HashMap::new()));
     lines.push("    }".into());
     lines.push("end".into());
     lines.join("\n")
+}
+
+/// The locals quest modules write required races and classes with.
+fn mask_table_locals(keys_local: &str) -> Vec<String> {
+    if keys_local == "questKeys" {
+        vec![
+            "    local raceIDs = QuestieDB.raceKeys".into(),
+            "    local classIDs = QuestieDB.classKeys".into(),
+        ]
+    } else {
+        vec![]
+    }
 }
 
 /// corrections-writer.ts `writeQuestieDynamicCorrectionsLua`: a Dynamic Corrections module, whose
@@ -244,6 +254,7 @@ pub fn write_dynamic_corrections(
     lines.push("-- Dynamic Corrections: the values of the player's faction, where Alliance and Horde differ.".into());
     lines.push(format!("function {module}:LoadDynamic()"));
     lines.push(format!("    local {keys_local} = QuestieDB.{keys_local}"));
+    lines.extend(mask_table_locals(keys_local));
     lines.push(String::new());
     lines.push("    local questFixesHorde = {".into());
     lines.extend(render_records(horde, keys_local, plain_field_name, names));
@@ -317,11 +328,7 @@ const RACE_NAMES: [(f64, &str); 11] = [
     (8589934592.0, "SKYBORNE_HORDE"),
 ];
 /// Race masks QuestieDB names as a whole.
-const RACE_GROUPS: [(f64, &str); 3] = [
-    (0.0, "NONE"),
-    (1.0 + 4.0 + 8.0 + 64.0 + 4294967296.0, "ALL_ALLIANCE"),
-    (2.0 + 16.0 + 32.0 + 128.0 + 8589934592.0, "ALL_HORDE"),
-];
+const RACE_GROUPS: [(f64, &str); 3] = [(0.0, "NONE"), (ALLIANCE.mask, "ALL_ALLIANCE"), (HORDE.mask, "ALL_HORDE")];
 /// QuestieDB.classKeys of Forever, by mask bit.
 const CLASS_NAMES: [(f64, &str); 11] = [
     (1.0, "WARRIOR"),
@@ -606,6 +613,8 @@ mod tests {
             "-- Dynamic Corrections: the values of the player's faction, where Alliance and Horde differ.",
             "function ForeverQuestDynamicTraces:LoadDynamic()",
             "    local questKeys = QuestieDB.questKeys",
+            "    local raceIDs = QuestieDB.raceKeys",
+            "    local classIDs = QuestieDB.classKeys",
             "",
             "    local questFixesHorde = {",
             "        [94212] = {",
