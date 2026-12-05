@@ -262,8 +262,8 @@ function giversByFaction<T extends object, R>(merge: (observations: Observation<
 /**
  * The quest fields above `maxQuestId` whose Alliance and Horde values differ, as one record per quest
  * and faction. Quests known from Classic already have their faction corrections in QuestieDB.
- * The split is decided on every giver seen; the values exported leave out the ignored NPCs and objects
- * (emit/ignored.ts), so a faction left with no giver has no value of that field.
+ * The givers split when those seen or those exported differ; the values exported leave out the ignored NPCs
+ * and objects (emit/ignored.ts), so a faction left with no giver has no value of that field.
  */
 function factionSplitQuestValues(
   field: StoredField,
@@ -294,7 +294,8 @@ function factionSplitQuestValues(
   for (const [name, facts] of givers) {
     for (const [questId, fact] of facts) {
       const seen = { alliance: fact.value.alliance?.seen, horde: fact.value.horde?.seen };
-      if (questId > maxQuestId && isFactionSplit(seen)) add(name, questId, { alliance: fact.value.alliance?.exported, horde: fact.value.horde?.exported });
+      const exported = { alliance: fact.value.alliance?.exported, horde: fact.value.horde?.exported };
+      if (questId > maxQuestId && (isFactionSplit(seen) || isFactionSplit(exported))) add(name, questId, exported);
     }
   }
   for (const [name, facts] of others) {
