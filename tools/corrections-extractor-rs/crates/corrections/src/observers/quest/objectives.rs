@@ -23,6 +23,7 @@ use crate::probes::{locale_at, stream_value_at, unit_name_at};
 use crate::resources::faction_id_for_name;
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use trace_data::stream::{emulated_list, entry_t, entry_v, get_stream, param_keys, value_at, Stream};
@@ -459,9 +460,11 @@ fn candidate_for_objective(kind: ObjectiveKind, name: &str, evidence: &[Evidence
 }
 
 // Talk objectives are "monster" objectives credited by talking to an NPC, e.g. "0/1 Speak with
-// Elrick and learn more" or "0/1 Elder Mistpaw met". Their text is no NPC name, so the NPC is the
-// one the player had the mouse over (or targeted, or talked to) right before the objective
-// completed whose name shares the most words with the text. On real traces, that NPC is recorded
+// Elrick and learn more" or "0/1 Elder Mistpaw met". Their text is no NPC name. When it has the
+// full name (two or more words) of an NPC seen in the session before the completion ("Listen to
+// Rathiril Sunlance"), that NPC is matched: a quest giver can speak for a while after the quest
+// was accepted. Otherwise the NPC is the one the player had the mouse over (or targeted, or talked
+// to) right before the objective completed whose name shares the most words with the text. On real traces, that NPC is recorded
 // mostly within 8 seconds before the completion, but up to 20 seconds when the dialog was read.
 const TALK_TOKENS: [&str; 4] = ["mouseover", "target", "npc", "questnpc"];
 /// Longest time (seconds) between the NPC being seen and the talk objective completing.
@@ -516,18 +519,18 @@ struct TalkMatch {
     icon: CreatureIcon,
 }
 
-/// The NPC seen between `from` and `to` whose name shares the most words with `text`; the latest
-/// on ties.
-fn talk_partner(session: &Session, text: &str, from: f64, to: f64) -> Option<(f64, String)> {
-    let text_words: HashSet<String> = name_words(text).into_iter().collect();
-    // (id, name, score, t)
-    let mut best: Option<(f64, String, usize, f64)> = None;
+/// An NPC recorded on one of the talk tokens, with when it was recorded.
+struct NpcSighting {
+    id: f64,
+    name: String,
+    t: f64,
+}
+
+/// Every NPC recorded on the talk tokens in the session, token by token.
+fn npc_sightings(session: &Session) -> Vec<NpcSighting> {
+    let mut sightings = Vec::new();
     for token in TALK_TOKENS {
         for entry in get_stream(session, "UnitGUID", &[KeyRef::Str(token)]).unwrap_or(&[]) {
-            let t = entry_t(entry);
-            if t < from || t > to {
-                continue;
-            }
             let Some(guid) = entry_v(entry).and_then(Value::as_str) else { continue };
             let parsed = parse_guid(Some(guid));
             let Some(id) = parsed.id.filter(|&id| id != 0.0 && !id.is_nan()) else {
@@ -536,27 +539,61 @@ fn talk_partner(session: &Session, text: &str, from: f64, to: f64) -> Option<(f6
             if parsed.kind != GuidKind::Npc {
                 continue;
             }
-            let Some(name) = unit_name_at(session, token, t).filter(|name| !name.is_empty()) else {
-                continue;
-            };
-            let score = name_words(&name).iter().filter(|word| text_words.contains(*word)).count();
-            if score == 0 {
-                continue;
-            }
-            if best
-                .as_ref()
-                .is_none_or(|(_, _, best_score, best_t)| score > *best_score || (score == *best_score && t > *best_t))
-            {
-                best = Some((id, name, score, t));
+            let t = entry_t(entry);
+            if let Some(name) = unit_name_at(session, token, t).filter(|name| !name.is_empty()) {
+                sightings.push(NpcSighting { id, name, t });
             }
         }
     }
-    best.map(|(id, name, ..)| (id, name))
+    sightings
+}
+
+/// The NPC with the longest name of two or more words that `text` has in full, among the sightings
+/// up to `until`; of NPCs sharing that name, the one seen last. One-word names ("Peasant", "Guard")
+/// are too generic to be matched without the time window.
+fn npc_named_in(sightings: &[NpcSighting], text: &str, until: f64) -> Option<(f64, String)> {
+    let normalized = format!(" {} ", name_words(text).join(" "));
+    // (sighting, length of its name's words in UTF-16 units)
+    let mut best: Option<(&NpcSighting, usize)> = None;
+    for sighting in sightings {
+        if sighting.t > until {
+            continue;
+        }
+        let words = name_words(&sighting.name).join(" ");
+        if name_words(&sighting.name).len() < 2 || !normalized.contains(&format!(" {words} ")) {
+            continue;
+        }
+        let length = words.encode_utf16().count();
+        if best.is_none_or(|(best, best_length)| length > best_length || (length == best_length && sighting.t > best.t)) {
+            best = Some((sighting, length));
+        }
+    }
+    best.map(|(sighting, _)| (sighting.id, sighting.name.clone()))
+}
+
+/// The NPC seen between `from` and `to` whose name shares the most words with `text`; the latest
+/// on ties.
+fn talk_partner(sightings: &[NpcSighting], text: &str, from: f64, to: f64) -> Option<(f64, String)> {
+    let text_words: HashSet<String> = name_words(text).into_iter().collect();
+    let mut best: Option<(&NpcSighting, usize)> = None;
+    for sighting in sightings {
+        if sighting.t < from || sighting.t > to {
+            continue;
+        }
+        let score = name_words(&sighting.name).iter().filter(|word| text_words.contains(*word)).count();
+        if score == 0 {
+            continue;
+        }
+        if best.is_none_or(|(best, best_score)| score > best_score || (score == best_score && sighting.t > best.t)) {
+            best = Some((sighting, score));
+        }
+    }
+    best.map(|(sighting, _)| (sighting.id, sighting.name.clone()))
 }
 
 /// Talk objectives of one quest's objective stream, by their text without progress, matched at
 /// their completion.
-fn talk_objective_matches(session: &Session, stream: &[Value]) -> HashMap<String, TalkMatch> {
+fn talk_objective_matches(session: &Session, stream: &[Value], sightings: &OnceCell<Vec<NpcSighting>>) -> HashMap<String, TalkMatch> {
     let mut matches: HashMap<String, TalkMatch> = HashMap::new();
     // Objective text -> (finished, t) of its previous sample.
     let mut previous: HashMap<String, (bool, f64)> = HashMap::new();
@@ -584,7 +621,10 @@ fn talk_objective_matches(session: &Session, stream: &[Value]) -> HashMap<String
             if !finished || matches.contains_key(name) {
                 continue;
             }
-            if let Some((id, partner)) = talk_partner(session, name, js::max(&[before_t, t - TALK_WINDOW_SECONDS]), t + 1.0) {
+            let sightings = sightings.get_or_init(|| npc_sightings(session));
+            let partner =
+                npc_named_in(sightings, name, t + 1.0).or_else(|| talk_partner(sightings, name, js::max(&[before_t, t - TALK_WINDOW_SECONDS]), t + 1.0));
+            if let Some((id, partner)) = partner {
                 matches.insert(name.to_owned(), TalkMatch { id, name: partner, icon });
             }
         }
@@ -600,6 +640,8 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
     // TS collects the evidence before this check; it is pure, so collecting after is the same.
     let item_evidence: Vec<Evidence> = collect_loot_evidence(session).into_iter().chain(collect_link_evidence(session)).collect();
     let unit_evidence = collect_unit_evidence(session, &UNIT_EVIDENCE_TOKENS);
+    // Every NPC of the session, collected once, when a talk objective first completes.
+    let sightings = OnceCell::new();
 
     for quest_id_key in param_keys(objectives_root) {
         let quest_id = js::number(&quest_id_key);
@@ -607,7 +649,7 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
             continue;
         }
         let stream = get_stream(session, OBJECTIVES, &[KeyRef::Str(&quest_id_key)]).unwrap_or(&[]);
-        let talk_matches = talk_objective_matches(session, stream);
+        let talk_matches = talk_objective_matches(session, stream, &sightings);
         for entry in stream {
             let t = entry_t(entry);
             // Older traces may not contain GetLocale: no locale is the legacy enUS default.
@@ -904,21 +946,50 @@ mod tests {
     #[test]
     fn does_not_match_npcs_hovered_more_than_30_seconds_before_the_objective_completed() {
         let text = "Speak with Elrick and learn more";
-        let functions = talk_session(text, &[(25.0, 221575, "Elrick")], Some(&[(5.0, false), (60.0, true)]));
+        let functions = talk_session(text, &[(25.0, 221575, "Elrick Stormhand")], Some(&[(5.0, false), (60.0, true)]));
         assert_eq!(talk_matches(functions), Vec::<Vec<ObjectiveMatch>>::new());
     }
 
     #[test]
     fn does_not_match_npcs_hovered_before_the_previous_objective_sample() {
         let text = "Speak with Elrick and learn more";
-        let functions = talk_session(text, &[(14.0, 221575, "Elrick")], Some(&[(15.0, false), (20.0, true)]));
+        let functions = talk_session(text, &[(14.0, 221575, "Elrick Stormhand")], Some(&[(15.0, false), (20.0, true)]));
         assert_eq!(talk_matches(functions), Vec::<Vec<ObjectiveMatch>>::new());
     }
 
     #[test]
     fn prefers_the_npc_seen_last_when_several_share_as_many_words_with_the_text() {
-        let units = [(15.0, 1, "Talaanis Shadowsong"), (18.0, 2, "Talaanis Shadowsong")];
-        assert_eq!(talk_matches(talk_session("Speak with Talaanis Shadowsong", &units, None))[0][0].id, 2.0);
+        let units = [(15.0, 1, "Talaanis Brightleaf"), (18.0, 2, "Talaanis Shadowsong")];
+        assert_eq!(talk_matches(talk_session("Speak with Talaanis", &units, None))[0][0].id, 2.0);
+    }
+
+    #[test]
+    fn matches_the_npc_whose_full_name_the_text_has_seen_anywhere_in_the_session() {
+        // Rathiril gives the quest and speaks for about 40 seconds before the objective completes.
+        let matched = &talk_matches(talk_session("Listen to Rathiril Sunlance", &[(1.0, 251903, "Rathiril Sunlance")], None))[0][0];
+        assert_eq!((matched.id, matched.icon), (251903.0, Some(CreatureIcon::Event)));
+    }
+
+    #[test]
+    fn prefers_the_npc_whose_full_name_the_text_has_over_one_seen_closer_to_the_completion() {
+        let units = [(1.0, 246152, "Shari Stilwell"), (19.0, 2, "Brill Innkeeper")];
+        assert_eq!(talk_matches(talk_session("Report to Shari Stilwell in Brill", &units, None))[0][0].id, 246152.0);
+    }
+
+    #[test]
+    fn takes_the_sighting_closest_before_the_completion_among_npcs_of_the_same_name() {
+        let units = [
+            (1.0, 10181, "Lady Sylvanas Windrunner"),
+            (3.0, 999, "Lady Sylvanas Windrunner"),
+            (25.0, 1, "Lady Sylvanas Windrunner"),
+        ];
+        assert_eq!(talk_matches(talk_session("Speak with Lady Sylvanas Windrunner", &units, None))[0][0].id, 999.0);
+    }
+
+    #[test]
+    fn only_matches_one_word_names_seen_right_before_the_completion() {
+        let functions = talk_session("Speak with the Peasant", &[(1.0, 251320, "Peasant")], None);
+        assert_eq!(talk_matches(functions), Vec::<Vec<ObjectiveMatch>>::new());
     }
 
     #[test]
