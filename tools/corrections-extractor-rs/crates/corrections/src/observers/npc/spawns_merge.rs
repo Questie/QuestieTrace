@@ -31,8 +31,8 @@ const EXCLUSIVE_TOKENS: [SpawnToken; 2] = [SpawnToken::QuestPoi, SpawnToken::Que
 const SPAWN_CLUSTER_RADIUS_YARDS: f64 = 20.0;
 /// Zones without a known size use 40 yards per map unit, which makes the radius 0.5 map units.
 const FALLBACK_YARDS_PER_UNIT: f64 = 40.0;
-/// A cluster must be seen in at least this share of the sessions that saw the NPC in the zone,
-/// which drops stray points from players passing by. Once 20 sessions saw it, single-session
+/// A cluster must be seen in at least this share of the sessions that saw the NPC, which drops
+/// stray points from players passing by. Once 20 sessions saw it, single-session
 /// clusters are dropped too. The strongest cluster is always kept, so NPCs seen only a few times
 /// keep all their spawns.
 const MIN_CLUSTER_SESSION_SHARE: f64 = 0.0025;
@@ -257,15 +257,15 @@ fn cover_clusters(points: &[WeightedPoint], radius: f64) -> Vec<Cluster> {
         }
 
         for _ in 0..3 {
-            if members.is_empty() {
+            let refined_x = weighted_median(members.iter().map(|&i| (points[i].x, points[i].weight)).collect());
+            let refined_y = weighted_median(members.iter().map(|&i| (points[i].y, points[i].weight)).collect());
+            let refined = alive_points_near(&alive, refined_x, refined_y);
+            // The medians of an uneven spread can sit away from every member: keep the last centre
+            // that covers some
+            if refined.is_empty() {
                 break;
             }
-            x = weighted_median(members.iter().map(|&i| (points[i].x, points[i].weight)).collect());
-            y = weighted_median(members.iter().map(|&i| (points[i].y, points[i].weight)).collect());
-            members = alive_points_near(&alive, x, y);
-        }
-        if members.is_empty() {
-            continue;
+            (x, y, members) = (refined_x, refined_y, refined);
         }
         for &i in &members {
             alive[i] = false;
@@ -276,60 +276,101 @@ fn cover_clusters(points: &[WeightedPoint], radius: f64) -> Vec<Cluster> {
     clusters
 }
 
+/// One zone's coordinates and clusters, before weakly supported clusters are dropped.
+struct ZoneClusters<'s> {
+    zone_id: f64,
+    yards_per: [f64; 2],
+    /// Per coordinate, what backs it.
+    supports: Vec<Option<&'s CoordSupport>>,
+    /// The clusters, each with the number of sessions that saw one of its points.
+    candidates: Vec<(Cluster, usize)>,
+    /// The sessions that saw any of the zone's coordinates.
+    sessions: HashSet<SessionId>,
+}
+
 /// Clusters each zone's distinct coordinates (weighted by the sessions that saw them) and drops
 /// weakly supported clusters. With `single_spawn_per_zone`, only the remaining cluster with the
 /// most observations is kept per zone.
 fn cluster_by_zone(by_zone: IndexMap<Num, Vec<[f64; 2]>>, support: &HashMap<CoordKey, CoordSupport>, single_spawn_per_zone: bool) -> Spawns {
-    let mut zones = Vec::new();
-    for (zone, coords) in by_zone {
-        let zone_id = zone.0;
-        let [yards_per_x, yards_per_y] = match zone_size_yards(zone_id) {
-            Some([width, height]) => [width / 100.0, height / 100.0],
-            None => [FALLBACK_YARDS_PER_UNIT; 2],
-        };
-        let supports: Vec<Option<&CoordSupport>> = coords.iter().map(|&[x, y]| support.get(&coord_key(zone_id, x, y))).collect();
-        let points: Vec<WeightedPoint> = coords
-            .iter()
-            .zip(&supports)
-            .map(|(&[x, y], coord)| WeightedPoint {
-                x: x * yards_per_x,
-                y: y * yards_per_y,
-                weight: coord.map_or(1.0, |coord| coord.sessions.len() as f64),
-            })
-            .collect();
-
-        let sessions_of = |members: &[usize]| -> usize {
-            let mut sessions = HashSet::new();
-            for &i in members {
-                if let Some(coord) = supports[i] {
-                    sessions.extend(coord.sessions.iter().copied());
-                }
+    let sessions_of = |supports: &[Option<&CoordSupport>], members: &mut dyn Iterator<Item = usize>| -> HashSet<SessionId> {
+        let mut sessions = HashSet::new();
+        for i in members {
+            if let Some(coord) = supports[i] {
+                sessions.extend(coord.sessions.iter().copied());
             }
-            sessions.len()
-        };
-        let candidates: Vec<(Cluster, usize)> = cover_clusters(&points, SPAWN_CLUSTER_RADIUS_YARDS)
-            .into_iter()
-            .map(|cluster| {
-                let sessions = sessions_of(&cluster.members);
-                (cluster, sessions)
-            })
-            .collect();
-        if candidates.is_empty() {
-            continue;
         }
-        let zone_sessions = sessions_of(&(0..coords.len()).collect::<Vec<_>>());
-        let strongest = candidates.iter().map(|&(_, sessions)| sessions).max().expect("a zone with clusters");
-        let single_session_floor = if zone_sessions >= MIN_SESSIONS_TO_DROP_SINGLE_SESSION_CLUSTERS {
-            2.0
-        } else {
-            1.0
-        };
-        let min_sessions = (strongest as f64).min((zone_sessions as f64 * MIN_CLUSTER_SESSION_SHARE).max(single_session_floor));
+        sessions
+    };
+    let zones: Vec<ZoneClusters> = by_zone
+        .into_iter()
+        .map(|(zone, coords)| {
+            let zone_id = zone.0;
+            let yards_per = match zone_size_yards(zone_id) {
+                Some([width, height]) => [width / 100.0, height / 100.0],
+                None => [FALLBACK_YARDS_PER_UNIT; 2],
+            };
+            let supports: Vec<Option<&CoordSupport>> = coords.iter().map(|&[x, y]| support.get(&coord_key(zone_id, x, y))).collect();
+            let points: Vec<WeightedPoint> = coords
+                .iter()
+                .zip(&supports)
+                .map(|(&[x, y], coord)| WeightedPoint {
+                    x: x * yards_per[0],
+                    y: y * yards_per[1],
+                    weight: coord.map_or(1.0, |coord| coord.sessions.len() as f64).max(1.0),
+                })
+                .collect();
+            let candidates = cover_clusters(&points, SPAWN_CLUSTER_RADIUS_YARDS)
+                .into_iter()
+                .map(|cluster| {
+                    let sessions = sessions_of(&supports, &mut cluster.members.iter().copied()).len();
+                    (cluster, sessions)
+                })
+                .collect();
+            let sessions = sessions_of(&supports, &mut (0..coords.len()));
+            ZoneClusters {
+                zone_id,
+                yards_per,
+                supports,
+                candidates,
+                sessions,
+            }
+        })
+        .collect();
+
+    // The support is relative to all sessions that saw the NPC, so a zone only a stray session
+    // passed through is dropped
+    let mut npc_sessions = HashSet::new();
+    let mut strongest = 0;
+    for zone in &zones {
+        npc_sessions.extend(zone.sessions.iter().copied());
+        for &(_, sessions) in &zone.candidates {
+            strongest = strongest.max(sessions);
+        }
+    }
+    let single_session_floor = if npc_sessions.len() >= MIN_SESSIONS_TO_DROP_SINGLE_SESSION_CLUSTERS {
+        2.0
+    } else {
+        1.0
+    };
+    let min_sessions = (strongest as f64).min((npc_sessions.len() as f64 * MIN_CLUSTER_SESSION_SHARE).max(single_session_floor));
+
+    let mut result = Vec::new();
+    for zone in zones {
+        let ZoneClusters {
+            zone_id,
+            yards_per,
+            supports,
+            candidates,
+            ..
+        } = zone;
         let mut clusters: Vec<Cluster> = candidates
             .into_iter()
             .filter(|&(_, sessions)| sessions as f64 >= min_sessions)
             .map(|(cluster, _)| cluster)
             .collect();
+        if clusters.is_empty() {
+            continue;
+        }
         if single_spawn_per_zone {
             let weight = |cluster: &Cluster| -> usize { cluster.members.iter().map(|&i| supports[i].map_or(1, |coord| coord.observations)).sum() };
             // `reduce`: the first cluster of the highest weight wins.
@@ -344,12 +385,12 @@ fn cluster_by_zone(by_zone: IndexMap<Num, Vec<[f64; 2]>>, support: &HashMap<Coor
         // Rounded to 2 decimal places
         let mut spawns: Vec<[f64; 2]> = clusters
             .iter()
-            .map(|cluster| [round_2_decimals(cluster.x / yards_per_x), round_2_decimals(cluster.y / yards_per_y)])
+            .map(|cluster| [round_2_decimals(cluster.x / yards_per[0]), round_2_decimals(cluster.y / yards_per[1])])
             .collect();
         spawns.sort_by(compare_coords);
-        zones.push((zone_id, spawns));
+        result.push((zone_id, spawns));
     }
-    in_js_property_order(zones)
+    in_js_property_order(result)
 }
 
 #[cfg(test)]
@@ -647,6 +688,49 @@ mod tests {
         let five: Vec<_> = sessions(0, 1992, 20.0).chain(sessions(10_000, 5, 60.0)).collect();
         assert_eq!(merge_spawns(&four, false), [(40.0, vec![[20.0, 50.0]])]);
         assert_eq!(merge_spawns(&five, false), [(40.0, vec![[20.0, 50.0], [60.0, 50.0]])]);
+    }
+
+    #[test]
+    fn drops_a_zone_an_npc_was_only_seen_in_by_a_stray_session_once_many_sessions_saw_it_elsewhere() {
+        let seen = |zone_id: f64, first: u32, count: u32, x: f64| (first..first + count).map(move |i| obs_in(i, zone_id, x, 50.0, i as f64, Target));
+        let many: Vec<_> = seen(40.0, 0, 30, 20.0).chain(seen(12.0, 1000, 1, 60.0)).collect();
+        let few: Vec<_> = seen(40.0, 0, 3, 20.0).chain(seen(12.0, 1000, 1, 60.0)).collect();
+        assert_eq!(merge_spawns(&many, false), [(40.0, vec![[20.0, 50.0]])]);
+        assert_eq!(merge_spawns(&few, false), [(12.0, vec![[60.0, 50.0]]), (40.0, vec![[20.0, 50.0]])]);
+    }
+
+    #[test]
+    fn only_drops_single_session_clusters_once_20_sessions_saw_the_npc() {
+        let seen = |first: u32, count: u32, x: f64| (first..first + count).map(move |i| obs_in(i, 40.0, x, 50.0, i as f64, Target));
+        let eighteen: Vec<_> = seen(0, 18, 20.0).chain(seen(1000, 1, 60.0)).collect();
+        let nineteen: Vec<_> = seen(0, 19, 20.0).chain(seen(1000, 1, 60.0)).collect();
+        assert_eq!(zone(&merge_spawns(&eighteen, false), 40.0).len(), 2);
+        assert_eq!(zone(&merge_spawns(&nineteen, false), 40.0).len(), 1);
+    }
+
+    #[test]
+    fn leaves_no_kept_observation_further_than_the_radius_from_a_spawn() {
+        // 10 sessions only, so no cluster is dropped; zone 40 is 35 x 23.3 yards per unit
+        let mut seed = 7.0f64;
+        let mut random = || {
+            seed = (seed * 16807.0) % 2147483647.0;
+            seed / 2147483647.0
+        };
+        let mut observations = Vec::new();
+        for i in 0..400u32 {
+            let x = js::round((20.0 + random() * 8.0) * 1000.0) / 1000.0;
+            let y = js::round((40.0 + random() * 8.0) * 1000.0) / 1000.0;
+            observations.push(obs_in(i % 10, 40.0, x, y, i as f64, Target));
+        }
+        let spawns = zone(&merge_spawns(&observations, false), 40.0);
+        for observation in &observations {
+            let (x, y) = (observation.value.x, observation.value.y);
+            let nearest = spawns
+                .iter()
+                .map(|spawn| js::hypot((spawn[0] - x) * 35.0, (spawn[1] - y) * 23.33))
+                .fold(f64::INFINITY, f64::min);
+            assert!(nearest <= 20.5, "({x}, {y}) is {nearest} yards from the nearest spawn");
+        }
     }
 
     #[test]
