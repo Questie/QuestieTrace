@@ -4,9 +4,11 @@ How a recorded play session becomes Questie DB corrections.
 
 ```mermaid
 flowchart LR
-  addon[QuestieTrace addon<br>/qlt export] --> intake[questie.dev<br>trace-intake]
-  intake -->|accepted only| bucket[(OVH bucket<br>trace-intake-ovh<br>raw, immutable)]
-  bucket -->|new keys only<br>rclone, batches of 500| observe[corrections-extractor<br>decode + observers]
+  addon[QuestieTrace addon<br>/qlt export] --> intake[trace.questie.dev<br>trace-intake]
+  intake -->|accepted only,<br>packed hourly| packs[(OVH London<br>intake-archive-bucket<br>packs/)]
+  packs -->|rclone sync,<br>read-only key| rust[corrections-extractor-rs<br>reads every pack]
+  rust --> out
+  frankfurt[(OVH Frankfurt<br>trace-intake-ovh<br>Railway's JSON,<br>until retired)] -->|new keys only<br>rclone, batches of 500| observe[corrections-extractor<br>decode + observers]
   observe --> store[(trace-session-store<br>manifest + Parquet)]
   store -->|newest copy<br>per session| merge[merge + emit]
   merge --> out[output/<br>forever*Traces.lua<br>lookups, meta.json]
@@ -17,20 +19,26 @@ flowchart LR
 | Stage | Where | Notes |
 |---|---|---|
 | Record | `Modules/` (addon) | Events and API results per session, exported as a string |
-| Intake | `questie.dev/trace` | Stores accepted submissions in the bucket; deletes rejected ones. Exports are cumulative, so one session shows up in many submissions |
-| Raw | `ovhcloud-de:trace-intake-ovh/submissions/<yyyy-mm>/<stamp>_<id>.json` | Source of truth. Downloads are free |
+| Intake | `trace.questie.dev` | Puts accepted submissions in the London archive bucket, where the compactor packs them about 48 hours later; deletes rejected ones. Exports are cumulative, so one session shows up in many submissions |
+| Packs | `ovhcloud-uk:intake-archive-bucket/packs/YYYY/MM/DD/HH-<md5>.pack` | Every accepted submission, Railway's included. Source of truth since 2026-12-03. Read with a personal read-only key; downloads are free |
+| Railway's JSON | `ovhcloud-de:trace-intake-ovh/submissions/<yyyy-mm>/<stamp>_<id>.json` | The originals of submissions accepted before 2026-12-03, each also in a pack. Nothing is added; kept until the bucket is retired |
 | Observe | `tools/corrections-extractor/src/extract/observers/` | One file per field. Runs per session, emits observations with provenance |
 | Store | `../trace-session-store/` | Observations of every processed submission. A run only observes new submissions |
 | Merge + emit | `tools/corrections-extractor/src/extract/` | One fact per entity and field, written as Lua modules |
-| Inspect | `tools/trace-analyzer/` | Web UI for single sessions and the extract output |
+| Inspect | `tools/trace-analyzer/` | Web UI for single sessions and the extract output. Reads Railway's JSON only, until it gets a pack source |
 
 ## Running
 
 ```sh
+cd tools/corrections-extractor-rs
+cargo run --release -- --trace-data ../../../trace-packs   # every pack, from a local copy of packs/
+
 cd tools/corrections-extractor
-npm run extract                                      # from the bucket (rclone remote ovhcloud-de)
+npm run extract                                      # Railway's JSON in Frankfurt (rclone remote ovhcloud-de), until it is retired
 TRACE_DATA_DIR=../../../trace-data npm run extract   # from a local checkout
 ```
+
+Mirroring `packs/` is described in the [Rust extractor's README](../tools/corrections-extractor-rs/README.md#usage).
 
 Changing any observer code empties the store, and the next run observes everything again. Develop observers on a sample first (see [ADR 0004](adr/0004-develop-observers-on-a-sample.md)).
 

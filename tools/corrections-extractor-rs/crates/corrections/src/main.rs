@@ -1,0 +1,185 @@
+//! `corrections-extractor-rs`: extracts Questie corrections and translations from a local
+//! trace-data checkout. See README.md.
+
+use corrections::run::{run, Options};
+
+/// Decoding allocates many small values on every thread; the system allocator contends on them.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// `mi_option_purge_delay` in mimalloc v3's `mi_option_e` (include/mimalloc.h); libmimalloc-sys
+/// names no constant for it.
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+/// Every submission allocates and frees its decoded sessions: purging freed memory after
+/// mimalloc's default 1 s made the OS fault it back in constantly. Measured on a 5% sample:
+/// 10 s cuts the run by 10% for 18% more peak memory; never purging gains 2% more for 30%.
+const PURGE_DELAY_MS: std::os::raw::c_long = 10_000;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+const USAGE: &str = "\
+Usage: corrections-extractor-rs [--trace-data DIR] [--output DIR] [--sample PERCENT] [--threads N]
+                                [--spill-dir DIR] [--spill-segment-mib N]
+
+  --trace-data DIR   trace-data checkout (default: $TRACE_DATA_DIR)
+  --output DIR       where the modules go (default: output, or output/sample-<PERCENT>)
+  --sample PERCENT   only this percentage of submissions, the same ones every run
+                     (default: $EXTRACT_SAMPLE)
+  --threads N        decoding threads (default: one per core)
+  --stats            log approximately how much memory the fold holds per field
+  --spill-dir DIR    where the observations are written while the run lasts: about 50 KB per
+                     submission, plus a copy of the largest field while it is split. It must be
+                     missing, empty or left by a stopped run; it is emptied at the end
+                     (default: the output directory's name plus .spill, beside it)
+  --spill-segment-mib N
+                     MiB of a field's observations merged at a time: memory follows it, at a
+                     few times as much (default: 256)";
+
+struct Args {
+    trace_data: PathBuf,
+    output: PathBuf,
+    sample_percent: Option<f64>,
+    threads: Option<usize>,
+    stats: bool,
+    spill_dir: Option<PathBuf>,
+    segment_mib: Option<u64>,
+}
+
+fn parse_sample(value: &str) -> Result<f64, String> {
+    let percent: f64 = value.parse().map_err(|_| format!("--sample must be a percentage (got \"{value}\")"))?;
+    if !(percent > 0.0 && percent <= 100.0) {
+        return Err(format!("--sample must be above 0 and at most 100 (got \"{value}\")"));
+    }
+    Ok(percent)
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut trace_data = std::env::var_os("TRACE_DATA_DIR").map(PathBuf::from);
+    let mut output = None;
+    let mut sample_percent = match std::env::var("EXTRACT_SAMPLE") {
+        Ok(value) if !value.is_empty() => Some(parse_sample(&value)?),
+        _ => None,
+    };
+    let mut threads = None;
+    let mut stats = false;
+    let mut spill_dir = None;
+    let mut segment_mib = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--trace-data" => trace_data = Some(PathBuf::from(value()?)),
+            "--output" => output = Some(PathBuf::from(value()?)),
+            "--sample" => sample_percent = Some(parse_sample(&value()?)?),
+            "--threads" => {
+                let raw = value()?;
+                threads = Some(raw.parse().map_err(|_| format!("--threads must be a whole number (got \"{raw}\")"))?);
+            }
+            "--stats" => stats = true,
+            "--spill-dir" => spill_dir = Some(PathBuf::from(value()?)),
+            "--spill-segment-mib" => {
+                let raw = value()?;
+                // Kept in MiB, so that it converts to bytes without overflowing.
+                let mib = raw.parse::<u64>().ok().filter(|&mib| (1..=1 << 30).contains(&mib));
+                segment_mib = Some(mib.ok_or_else(|| format!("--spill-segment-mib must be a whole number from 1 to 1073741824 (got \"{raw}\")"))?);
+            }
+            "-h" | "--help" => return Err(USAGE.into()),
+            other => return Err(format!("Unknown argument {other}\n\n{USAGE}")),
+        }
+    }
+    let trace_data = trace_data.ok_or_else(|| format!("Set --trace-data or TRACE_DATA_DIR to a trace-data checkout.\n\n{USAGE}"))?;
+    // A sample gets its own output, so it never replaces the full one.
+    let output = output.unwrap_or_else(|| match sample_percent {
+        Some(percent) => PathBuf::from("output").join(format!("sample-{percent}")),
+        None => PathBuf::from("output"),
+    });
+    Ok(Args {
+        trace_data,
+        output,
+        sample_percent,
+        threads,
+        stats,
+        spill_dir,
+        segment_mib,
+    })
+}
+
+/// `<output>.spill` beside the output directory: on the same disk, and never inside the output.
+fn default_spill_dir(output: &std::path::Path) -> Result<PathBuf, String> {
+    let name = output
+        .file_name()
+        .ok_or_else(|| format!("{} has no name to put the spill directory beside: set --spill-dir", output.display()))?;
+    let mut spill = name.to_owned();
+    spill.push(".spill");
+    Ok(output.with_file_name(spill))
+}
+
+fn main() -> ExitCode {
+    // SAFETY: sets a process-wide allocator option before any other thread exists.
+    unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS) };
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let spill_dir = match args.spill_dir.clone().map_or_else(|| default_spill_dir(&args.output), Ok) {
+        Ok(dir) => dir,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let started = Instant::now();
+    let options = Options {
+        trace_data: args.trace_data,
+        output: args.output.clone(),
+        sample_percent: args.sample_percent,
+        threads,
+        stats: args.stats,
+        spill_dir,
+        segment_bytes: args.segment_mib.map_or(corrections::spilled::SEGMENT_BYTES, |mib| mib << 20),
+    };
+    match run(&options, &|line| eprintln!("{line}")) {
+        Ok(meta) => {
+            let seconds = started.elapsed().as_secs();
+            let took = if seconds < 60 {
+                format!("{seconds}s")
+            } else {
+                format!("{}m {}s", seconds / 60, seconds % 60)
+            };
+            println!(
+                "Extracted {} session(s) from {} submission(s) into {} in {took}",
+                meta.session_count,
+                meta.submission_count,
+                args.output.display()
+            );
+            for skipped in &meta.skipped_files {
+                eprintln!("Skipped {}: {}", skipped.name, skipped.error);
+            }
+            if !meta.partial_files.is_empty() {
+                let meta_path = args.output.join("meta.json");
+                eprintln!(
+                    "{} submission(s) partly decoded (details in {})",
+                    meta.partial_files.len(),
+                    std::path::absolute(&meta_path).unwrap_or(meta_path).display()
+                );
+            }
+            if meta.duplicate_sessions_skipped > 0 {
+                println!(
+                    "Ignored {} older copies of sessions that later submissions exported again (the newest copy is used)",
+                    meta.duplicate_sessions_skipped
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
