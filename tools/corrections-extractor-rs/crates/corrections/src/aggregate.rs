@@ -444,6 +444,7 @@ fn default_order<T>(a: &ScalarGroup<T>, b: &ScalarGroup<T>) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observation::ContributorId;
 
     fn obs(entity: i64, value: &str, confidence: Confidence, t: f64, session: SessionId) -> Observation<String> {
         Observation {
@@ -458,7 +459,7 @@ mod tests {
     #[test]
     fn higher_confidence_beats_more_observations() {
         let mut sessions = Sessions::default();
-        let s = sessions.add(None);
+        let s = sessions.add(None, ContributorId(0));
         let mut summary = ScalarSummary::default();
         summary.add(
             [
@@ -474,7 +475,7 @@ mod tests {
     #[test]
     fn a_full_tie_goes_to_the_value_seen_first() {
         let mut sessions = Sessions::default();
-        let s = sessions.add(None);
+        let s = sessions.add(None, ContributorId(0));
         let mut summary = ScalarSummary::default();
         summary.add(
             [obs(1, "first", Confidence::Medium, 5.0, s), obs(1, "second", Confidence::Medium, 5.0, s)],
@@ -486,16 +487,16 @@ mod tests {
     #[test]
     fn newest_wins_only_with_two_timed_sessions() {
         let mut sessions = Sessions::default();
-        let old_a = sessions.add(Some(100.0));
-        let old_b = sessions.add(Some(200.0));
-        let new = sessions.add(Some(300.0));
+        let old_a = sessions.add(Some(100.0), ContributorId(0));
+        let old_b = sessions.add(Some(200.0), ContributorId(0));
+        let new = sessions.add(Some(300.0), ContributorId(0));
         let mut summary = ScalarSummary::default();
         summary.add([obs(1, "Old Name", Confidence::High, 1.0, old_a)], &sessions);
         summary.add([obs(1, "Old Name", Confidence::High, 1.0, old_b)], &sessions);
         summary.add([obs(1, "New Name", Confidence::High, 1.0, new)], &sessions);
         // "New Name" is newest but seen in one session only; "Old Name" qualifies.
         assert_eq!(summary.aggregate_newest()[&1], "Old Name");
-        let newer = sessions.add(Some(400.0));
+        let newer = sessions.add(Some(400.0), ContributorId(0));
         summary.add([obs(1, "New Name", Confidence::High, 1.0, newer)], &sessions);
         assert_eq!(summary.aggregate_newest()[&1], "New Name");
     }
@@ -514,13 +515,13 @@ mod tests {
             session,
         };
         for _ in 0..3 {
-            let session = sessions.add(Some(100.0));
+            let session = sessions.add(Some(100.0), ContributorId(0));
             summary.add([count(1.0, session), count(1.0, session)], &sessions);
         }
-        let first = sessions.add(Some(200.0));
+        let first = sessions.add(Some(200.0), ContributorId(0));
         summary.add([count(2.0, first)], &sessions);
         assert_eq!(summary.aggregate_highest()[&1], Num(1.0), "seen in one session only");
-        let second = sessions.add(Some(300.0));
+        let second = sessions.add(Some(300.0), ContributorId(0));
         summary.add([count(2.0, second)], &sessions);
         assert_eq!(summary.aggregate_highest()[&1], Num(2.0));
     }
@@ -530,7 +531,7 @@ mod tests {
         let mut sessions = Sessions::default();
         let mut summary = ScalarSummary::default();
         for &(value, server_time, t) in values {
-            let session = sessions.add(server_time);
+            let session = sessions.add(server_time, ContributorId(0));
             summary.add([obs(1, value, Confidence::High, t, session)], &sessions);
         }
         summary
@@ -574,7 +575,7 @@ mod tests {
     #[test]
     fn a_tie_takes_the_latest_time_within_a_session_not_the_last_observed() {
         let mut sessions = Sessions::default();
-        let (first, second) = (sessions.add(Some(200.0)), sessions.add(Some(200.0)));
+        let (first, second) = (sessions.add(Some(200.0), ContributorId(0)), sessions.add(Some(200.0), ContributorId(0)));
         let mut summary = ScalarSummary::default();
         summary.add(
             [obs(1, "A", Confidence::High, 50.0, first), obs(1, "A", Confidence::High, 10.0, first)],
@@ -612,7 +613,7 @@ mod tests {
         for &(value, count) in values {
             for _ in 0..count {
                 time += 100.0;
-                let session = sessions.add(Some(time));
+                let session = sessions.add(Some(time), ContributorId(0));
                 summary.add([obs(1, value, Confidence::High, 1.0, session)], &sessions);
             }
         }
@@ -711,10 +712,10 @@ mod tests {
     fn agreement_counts_sessions_not_observations() {
         let mut sessions = Sessions::default();
         let mut summary = ScalarSummary::default();
-        let one = sessions.add(Some(100.0));
+        let one = sessions.add(Some(100.0), ContributorId(0));
         summary.add((0..10).map(|t| obs(1, "Leatherworker", Confidence::High, f64::from(t), one)), &sessions);
         for time in [200.0, 300.0, 400.0] {
-            let session = sessions.add(Some(time));
+            let session = sessions.add(Some(time), ContributorId(0));
             summary.add([obs(1, "Tailor", Confidence::High, 1.0, session)], &sessions);
         }
         assert_eq!(summary.aggregate_agreed()[&1], "Tailor");
@@ -750,8 +751,8 @@ mod tests {
     #[test]
     fn agreement_only_counts_sessions_with_a_server_time() {
         let mut sessions = Sessions::default();
-        let untimed = sessions.add(None);
-        let timed = sessions.add(Some(200.0));
+        let untimed = sessions.add(None, ContributorId(0));
+        let timed = sessions.add(Some(200.0), ContributorId(0));
         let mut summary = ScalarSummary::default();
         summary.add(
             [obs(1, "Tailor", Confidence::High, 1.0, untimed), obs(1, "Tailor", Confidence::High, 1.0, timed)],

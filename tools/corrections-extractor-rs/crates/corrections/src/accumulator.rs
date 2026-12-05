@@ -5,11 +5,11 @@
 
 use crate::aggregate::{Num, ScalarSummary, SessionScalars};
 use crate::memory::FieldMemory;
-use crate::observation::{Localized, Observation, SessionId, Sessions};
+use crate::observation::{ContributorId, Localized, Observation, SessionId, Sessions};
 use crate::observe::{StagedLookups, StagedSession};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
-use crate::observers::quest::characters::{CharacterTally, ContributorId};
+use crate::observers::quest::characters::CharacterTally;
 use crate::observers::quest::finished_by::FinishedByFinisher;
 use crate::observers::quest::objectives::ObjectiveSlot;
 use crate::observers::quest::objectives_text::QuestObjectivesTextValue;
@@ -199,7 +199,7 @@ impl Accumulator {
             lookups,
         } = staged;
         let contributor = self.contributor(contributor_id);
-        let s = self.sessions.add(server_time);
+        let s = self.sessions.add(server_time, contributor);
         let sessions = &self.sessions;
         self.zone_or_sort.add_session(zone_or_sort, s, sessions);
         self.quest_name.add_session(quest_name, s, sessions);

@@ -21,6 +21,7 @@ use crate::observers::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
 use crate::observers::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
 use crate::resources::item_name_for;
 use indexmap::IndexMap;
+use serde::Serialize;
 use spill::Result;
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -131,7 +132,66 @@ impl FactionSplits {
 
 /// index.ts `matchedObjectiveCount`: the objectives matched to an id, the reputation pair as one.
 fn matched_objective_count(value: &objectives::QuestObjectivesValue) -> usize {
-    value.creatures.len() + value.objects.len() + value.items.len() + usize::from(value.reputation.is_some())
+    value.creatures.len() + value.objects.len() + value.items.len() + usize::from(value.reputation.is_some()) + value.kill_credits.len()
+}
+
+/// killCredit-review.json: per exported kill credit objective, the NPCs it names and those its
+/// threshold left out (index.ts `killCreditReview`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KillCreditReviewEntry<'a> {
+    quest_id: i64,
+    index: usize,
+    text: &'a str,
+    kept: Vec<ReviewedNpcEntry<'a>>,
+    dropped: Vec<ReviewedNpcEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct ReviewedNpcEntry<'a> {
+    #[serde(serialize_with = "js_number")]
+    id: f64,
+    name: &'a str,
+    contributors: usize,
+}
+
+impl<'a> From<&'a objectives::ReviewedNpc> for ReviewedNpcEntry<'a> {
+    fn from(npc: &'a objectives::ReviewedNpc) -> Self {
+        ReviewedNpcEntry {
+            id: npc.id,
+            name: &npc.name,
+            contributors: npc.contributors,
+        }
+    }
+}
+
+/// A number as `JSON.stringify` writes it: an integer without a fraction.
+fn js_number<S: serde::Serializer>(value: &f64, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    if value.fract() == 0.0 && value.abs() < 2f64.powi(53) {
+        serializer.serialize_i64(*value as i64)
+    } else {
+        serializer.serialize_f64(*value)
+    }
+}
+
+/// The review of the kill credits of `quests` (`JSON.stringify(entries, null, 2)`).
+fn kill_credit_review(quests: &[(i64, Record)], objectives: &IndexMap<i64, objectives::QuestObjectivesValue>) -> String {
+    let entries: Vec<KillCreditReviewEntry> = quests
+        .iter()
+        .filter(|(_, record)| record.iter().any(|(field, _)| field == "objectives"))
+        .flat_map(|&(quest_id, _)| {
+            let reviews = objectives.get(&quest_id).map_or(&[][..], |value| &value.kill_credit_review);
+            reviews.iter().map(move |review| (quest_id, review))
+        })
+        .map(|(quest_id, review)| KillCreditReviewEntry {
+            quest_id,
+            index: review.index,
+            text: &review.text,
+            kept: review.kept.iter().map(ReviewedNpcEntry::from).collect(),
+            dropped: review.dropped.iter().map(ReviewedNpcEntry::from).collect(),
+        })
+        .collect();
+    serde_json::to_string_pretty(&entries).expect("the review is JSON-representable")
 }
 
 /// A quest's starters or finishers as exported: creatures and objects (starters also items).
@@ -262,10 +322,11 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     // Forever reveals a quest's objectives in stages: the highest count two sessions saw.
     let objective_count = acc.objective_count.aggregate_highest();
     // Objectives left without any objective (every match of the quest was rejected) are dropped.
+    let sessions = &acc.sessions;
     let merged_objectives: IndexMap<i64, objectives::QuestObjectivesValue> = acc
         .objectives
         .finish()?
-        .merge(objectives::merge)?
+        .merge(|observations| objectives::merge(observations, |session| sessions.contributor(session)))?
         .into_iter()
         .filter(|(_, value)| matched_objective_count(value) > 0)
         .collect();
@@ -324,6 +385,20 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     quests.field("objectives", &quest_objectives, |value| {
         let reputation: Vec<f64> = value.reputation.map(|(faction, standing)| vec![faction, standing]).unwrap_or_default();
         let positions = [("1", &value.creatures), ("2", &value.objects), ("3", &value.items), ("4", &reputation)];
+        let kill_credits = (!value.kill_credits.is_empty()).then(|| {
+            let credits = value.kill_credits.iter().map(|credit| {
+                let icon = credit.icon.map(|icon| ("icon".to_owned(), Js::str(icon.name())));
+                Js::object(
+                    [
+                        ("ids".to_owned(), Js::nums(credit.ids.iter().copied())),
+                        ("baseId".to_owned(), Js::Num(credit.base_id)),
+                    ]
+                    .into_iter()
+                    .chain(icon),
+                )
+            });
+            ("5".to_owned(), Js::Array(credits.collect()))
+        });
         let icons = (!value.creature_icons.is_empty()).then(|| {
             let icons = value.creature_icons.iter().map(|&(id, icon)| (format_number(id), Js::str(icon.name())));
             ("creatureIcons".to_owned(), Js::object(icons))
@@ -333,6 +408,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
                 .into_iter()
                 .filter(|(_, list)| !list.is_empty())
                 .map(|(key, list)| (key.to_owned(), Js::nums(list.iter().copied())))
+                .chain(kill_credits)
                 .chain(icons),
         )
     });
@@ -522,6 +598,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
                     &header,
                 ),
             ),
+            ("killCredit-review.json", kill_credit_review(&static_quests, &quest_objectives)),
         ],
         lookups,
         items_missing_from_csv,
@@ -758,7 +835,8 @@ mod tests {
             index,
             id: Num(id),
             value: None,
-            icon: None,
+            name: format!("Npc {id}"),
+            progress: None,
         }
     }
 
@@ -869,6 +947,89 @@ mod tests {
         let quest = record(module(&finalized(vec![session]), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
         assert!(!quest.contains("questKeys.objectives"), "{quest}");
         assert!(quest.contains("[questKeys.triggerEnd] = {\"Defias Thug\""), "{quest}");
+    }
+
+    // describe("kill credit objectives")
+
+    /// The bundle after 8 contributors' "Lost One slain" objective of quest 93429 progressed with
+    /// NPC 759, 6 with 760 and one with 757.
+    fn lost_ones_progressed() -> Bundle {
+        lost_ones_progressed_by(|i| format!("h{i}"))
+    }
+
+    /// As [`lost_ones_progressed`], the sessions of NPC 759 by the contributors `hunter_key` names.
+    fn lost_ones_progressed_by(hunter_key: impl Fn(usize) -> String) -> Bundle {
+        let progressed = |key: String, id: f64, name: &str| {
+            let lost_one = ObjectiveMatch {
+                kind: ObjectiveKind::Monster,
+                name: name.into(),
+                text: "0/10 Lost One slain".into(),
+                id,
+                value: None,
+                index: 0,
+                progress: true,
+            };
+            StagedSession {
+                contributor_id: Some(key),
+                objective_count: SessionScalars::new(vec![obs(93429, Num(1.0))]),
+                objectives: objectives::per_session(vec![obs(93429, vec![lost_one])]),
+                ..StagedSession::default()
+            }
+        };
+        let sessions = (0..8)
+            .map(|i| progressed(hunter_key(i), 759.0, "Lost One Hunter"))
+            .chain((0..6).map(|i| progressed(format!("m{i}"), 760.0, "Lost One Muckdweller")))
+            .chain([progressed("f0".into(), 757.0, "Lost One Fisherman")])
+            .collect();
+        finalized(sessions)
+    }
+
+    #[test]
+    fn exports_an_objective_that_progressed_with_several_npcs_as_a_kill_credit() {
+        let quests = module(&lost_ones_progressed(), "foreverQuestTraces.lua").to_owned();
+        assert!(
+            quests.contains("[questKeys.objectives] = {nil,nil,nil,nil,{{{759,760},759,nil,Questie.ICON_TYPE_SLAY}}},"),
+            "{quests}"
+        );
+    }
+
+    #[test]
+    fn counts_the_sessions_of_one_contributor_once_for_a_kill_credit() {
+        // One contributor's 8 sessions with 759 are under a quarter of 760's 6 contributors.
+        let quests = module(&lost_ones_progressed_by(|_| "hunter".into()), "foreverQuestTraces.lua").to_owned();
+        assert!(quests.contains("[questKeys.objectives] = {{{760}}},"), "{quests}");
+    }
+
+    #[test]
+    fn lists_each_kill_credits_npcs_also_those_left_out_for_review() {
+        let expected = r#"[
+  {
+    "questId": 93429,
+    "index": 0,
+    "text": "Lost One slain",
+    "kept": [
+      {
+        "id": 759,
+        "name": "Lost One Hunter",
+        "contributors": 8
+      },
+      {
+        "id": 760,
+        "name": "Lost One Muckdweller",
+        "contributors": 6
+      }
+    ],
+    "dropped": [
+      {
+        "id": 757,
+        "name": "Lost One Fisherman",
+        "contributors": 1
+      }
+    ]
+  }
+]"#;
+        assert_eq!(module(&lost_ones_progressed(), "killCredit-review.json"), expected);
+        assert_eq!(module(&finalized(vec![]), "killCredit-review.json"), "[]");
     }
 
     // describe("requiredRaces and requiredClasses")

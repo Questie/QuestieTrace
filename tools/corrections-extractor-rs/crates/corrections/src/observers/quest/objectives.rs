@@ -18,7 +18,7 @@ use crate::aggregate::Num;
 use crate::guid::{parse_guid, GuidKind};
 use crate::item_link::parse_item_link;
 use crate::js;
-use crate::observation::{Confidence, Observation, SessionId};
+use crate::observation::{Confidence, ContributorId, Observation, SessionId};
 use crate::probes::{locale_at, stream_value_at, unit_name_at};
 use crate::resources::faction_id_for_name;
 use indexmap::{IndexMap, IndexSet};
@@ -94,8 +94,9 @@ impl CreatureIcon {
 pub const REDACTED_NAME: &str = "<name>";
 
 /// Questie's positional objectives table. JS shape `{1: creatures, 2: objects, 3: items, 4:
-/// [faction, value]}`, each key only present when its list is non-empty or its pair is known (TS
-/// `QuestObjectivesValue`).
+/// [faction, value], 5: kill credits}`, each key only present when its list is non-empty or its
+/// pair is known, plus the map icon of the creatures matched by an objective's progress and the
+/// NPCs behind each kill credit for review (TS `QuestObjectivesValue`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QuestObjectivesValue {
     pub creatures: Vec<f64>,
@@ -103,8 +104,72 @@ pub struct QuestObjectivesValue {
     pub items: Vec<f64>,
     /// The reputation objective: (faction id, standing value).
     pub reputation: Option<(f64, f64)>,
-    /// The map icon of the creatures matched by talk objectives, in `creatures` order.
+    /// Objectives credited by any of several NPCs (Questie's killCreditObjective).
+    pub kill_credits: Vec<KillCredit>,
+    /// The map icon of the creatures matched by an objective's progress, in `creatures` order.
     pub creature_icons: Vec<(f64, CreatureIcon)>,
+    /// The NPCs each kill credit was built from, for review (killCredit-review.json); not exported.
+    pub kill_credit_review: Vec<KillCreditReview>,
+}
+
+/// The map icon of an objective: Questie's ICON_TYPE_<name>.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ObjectiveIcon {
+    Talk,
+    Event,
+    Interact,
+    Slay,
+}
+
+impl ObjectiveIcon {
+    /// As TS writes it: `"talk"`, `"event"`, `"interact"`, `"slay"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ObjectiveIcon::Talk => "talk",
+            ObjectiveIcon::Event => "event",
+            ObjectiveIcon::Interact => "interact",
+            ObjectiveIcon::Slay => "slay",
+        }
+    }
+}
+
+impl From<CreatureIcon> for ObjectiveIcon {
+    fn from(icon: CreatureIcon) -> ObjectiveIcon {
+        match icon {
+            CreatureIcon::Talk => ObjectiveIcon::Talk,
+            CreatureIcon::Event => ObjectiveIcon::Event,
+            CreatureIcon::Interact => ObjectiveIcon::Interact,
+        }
+    }
+}
+
+/// One objective credited by any of several NPCs: Questie's `{{ids}, baseId, nil, icon}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KillCredit {
+    /// Ascending.
+    pub ids: Vec<f64>,
+    /// The NPC most characters progressed the objective with.
+    pub base_id: f64,
+    pub icon: Option<ObjectiveIcon>,
+}
+
+/// The NPCs a kill credit was built from, for review.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KillCreditReview {
+    /// Position of the objective in the quest log.
+    pub index: usize,
+    /// The objective's text without progress.
+    pub text: String,
+    pub kept: Vec<ReviewedNpc>,
+    pub dropped: Vec<ReviewedNpc>,
+}
+
+/// An NPC a progress-matched objective progressed with, and how many contributors saw it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReviewedNpc {
+    pub id: f64,
+    pub name: String,
+    pub contributors: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -873,19 +938,21 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
     observations
 }
 
-/// Objective index -> matched id -> sessions that matched it.
-/// What the merge needs of a match: which objective (kind and position) and which id. The
-/// matched name and text only explain the match; the fold keeps just this.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+/// What the merge needs of a match: which objective (kind and position) and which id, and for the
+/// kill credits of monster objectives, the matched name and the text of a progress match.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ObjectiveSlot {
     pub kind: ObjectiveKind,
     pub index: usize,
     pub id: Num,
     /// Reputation objectives only: the standing value.
     pub value: Option<Num>,
-    /// The map icon of a creature matched by its progress. TS gives it in the merge, from the
-    /// match's text; it depends on nothing else, so the fold keeps the icon instead of the text.
-    pub icon: Option<CreatureIcon>,
+    /// Monster objectives: the matched name, which the kill credit review lists; empty for the
+    /// other kinds.
+    pub name: String,
+    /// Matched by the objective's progress: its text without progress, which gives the match its
+    /// map icon. Kept without progress so a session's samples of one objective make one slot.
+    pub progress: Option<String>,
 }
 
 impl ObjectiveMatch {
@@ -900,7 +967,12 @@ impl ObjectiveMatch {
             index: self.index,
             id: Num(self.id),
             value: self.value.map(Num),
-            icon: if self.progress { progress_icon(&self.text) } else { None },
+            name: if self.kind == ObjectiveKind::Monster {
+                self.name.clone()
+            } else {
+                String::new()
+            },
+            progress: self.progress.then(|| js::trim(strip_objective_progress(&self.text)).to_owned()),
         })
     }
 }
@@ -977,23 +1049,42 @@ pub fn per_session(observations: Vec<Observation<Vec<ObjectiveMatch>>>) -> Vec<O
         .collect()
 }
 
-type SessionsBySlot = IndexMap<usize, IndexMap<Num, IndexSet<SessionId>>>;
+/// Share of the most common NPC's contributors an NPC needs to be part of a kill credit. A stopgap:
+/// an NPC targeted right after the one that made the objective progress is sometimes taken for it,
+/// and rare NPCs that do credit the objective are left out with them.
+const KILL_CREDIT_MIN_SHARE: f64 = 0.25;
+
+/// One NPC an objective slot was matched to, across sessions.
+struct Candidate {
+    /// The name of its first match.
+    name: String,
+    sessions: HashSet<SessionId>,
+    contributors: HashSet<ContributorId>,
+}
+
+/// Objective index -> matched id -> its candidate, both in the order first seen.
+type CandidatesBySlot = IndexMap<usize, IndexMap<Num, Candidate>>;
 
 /// Merges matched objectives across observations into Questie's positional buckets.
 ///
-/// Ids are ordered by their objective's index in the GetQuestObjectives result, since
-/// unmatched objectives leave gaps in each observation's matches. Observations may resolve one
-/// objective to different ids (creatures sharing a name), so each objective gets one id: the
-/// one matched in the most sessions, lowest id on ties.
-pub fn merge(observations: &[Observation<Vec<ObjectiveSlot>>]) -> QuestObjectivesValue {
-    let (mut monsters, mut objects, mut items) = (SessionsBySlot::new(), SessionsBySlot::new(), SessionsBySlot::new());
+/// Ids are ordered by their objective's index in the GetQuestObjectives result, since unmatched
+/// objectives leave gaps in each observation's matches. Observations may resolve one objective to
+/// different ids (creatures sharing a name), so a slot matched by name gets one id: the one matched
+/// in the most sessions, lowest id on ties. A slot matched by its progress keeps every NPC that
+/// made it progress often enough: with several, it is one objective credited by any of them.
+/// `contributor_of` names the contributor of a session.
+pub fn merge(observations: &[Observation<Vec<ObjectiveSlot>>], contributor_of: impl Fn(SessionId) -> ContributorId) -> QuestObjectivesValue {
+    let (mut monsters, mut objects, mut items) = (CandidatesBySlot::new(), CandidatesBySlot::new(), CandidatesBySlot::new());
+    // Objective index -> the text of the progress match last seen there.
+    let mut progress_slots: HashMap<usize, &str> = HashMap::new();
     // (faction, value) -> sessions that matched it, in the order first seen.
     let mut reputation_sessions: IndexMap<(Num, Num), IndexSet<SessionId>> = IndexMap::new();
     // Matched creature id -> the icon it was last matched with.
     let mut icons: HashMap<Num, CreatureIcon> = HashMap::new();
     for observation in observations {
+        let contributor = contributor_of(observation.session);
         for objective in &observation.value {
-            if let Some(icon) = objective.icon {
+            if let Some(icon) = objective.progress.as_deref().and_then(progress_icon) {
                 icons.insert(objective.id, icon);
             }
             let slots = match objective.kind {
@@ -1006,27 +1097,79 @@ pub fn merge(observations: &[Observation<Vec<ObjectiveSlot>>]) -> QuestObjective
                     continue;
                 }
             };
-            slots
-                .entry(objective.index)
-                .or_default()
-                .entry(objective.id)
-                .or_default()
-                .insert(observation.session);
+            if let Some(text) = &objective.progress {
+                progress_slots.insert(objective.index, text);
+            }
+            let candidate = slots.entry(objective.index).or_default().entry(objective.id).or_insert_with(|| Candidate {
+                name: objective.name.clone(),
+                sessions: HashSet::new(),
+                contributors: HashSet::new(),
+            });
+            candidate.sessions.insert(observation.session);
+            candidate.contributors.insert(contributor);
         }
     }
 
-    let pick = |candidates: &IndexMap<Num, IndexSet<SessionId>>| -> f64 {
-        let mut ranked: Vec<(&Num, &IndexSet<SessionId>)> = candidates.iter().collect();
+    let pick = |candidates: &IndexMap<Num, Candidate>| -> Num {
+        let mut ranked: Vec<(&Num, &Candidate)> = candidates.iter().collect();
         // Ids are finite, so total_cmp orders them like `a - b`.
-        ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0)));
-        ranked[0].0 .0
+        ranked.sort_by(|a, b| b.1.sessions.len().cmp(&a.1.sessions.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0)));
+        *ranked[0].0
     };
-    let ordered = |slots: SessionsBySlot| -> Vec<f64> {
+    let by_index = |slots: CandidatesBySlot| -> Vec<(usize, IndexMap<Num, Candidate>)> {
         let mut slots: Vec<_> = slots.into_iter().collect();
         slots.sort_by_key(|(index, _)| *index);
-        let ids: IndexSet<Num> = slots.iter().map(|(_, candidates)| Num(pick(candidates))).collect();
+        slots
+    };
+    let ordered = |slots: CandidatesBySlot| -> Vec<f64> {
+        let ids: IndexSet<Num> = by_index(slots).iter().map(|(_, candidates)| pick(candidates)).collect();
         ids.into_iter().map(|id| id.0).collect()
     };
+
+    let mut kill_credits = Vec::new();
+    let mut kill_credit_review = Vec::new();
+    let mut creature_ids: IndexSet<Num> = IndexSet::new();
+    for (index, candidates) in by_index(monsters) {
+        let Some(&text) = progress_slots.get(&index) else {
+            creature_ids.insert(pick(&candidates));
+            continue;
+        };
+        let mut ranked: Vec<(Num, Candidate)> = candidates.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.contributors.len().cmp(&a.1.contributors.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0)));
+        let most = ranked[0].1.contributors.len() as f64;
+        // Ranked by contributors, so the NPCs kept come first.
+        let kept = ranked
+            .iter()
+            .take_while(|(_, candidate)| candidate.contributors.len() as f64 >= most * KILL_CREDIT_MIN_SHARE)
+            .count();
+        if kept == 1 {
+            creature_ids.insert(ranked[0].0);
+            continue;
+        }
+        let icon = if is_kill_objective(text) {
+            Some(ObjectiveIcon::Slay)
+        } else {
+            progress_icon(text).map(ObjectiveIcon::from)
+        };
+        let mut ids: Vec<f64> = ranked[..kept].iter().map(|(id, _)| id.0).collect();
+        ids.sort_by(f64::total_cmp);
+        kill_credits.push(KillCredit {
+            ids,
+            base_id: ranked[0].0 .0,
+            icon,
+        });
+        let reviewed = |(id, candidate): &(Num, Candidate)| ReviewedNpc {
+            id: id.0,
+            name: candidate.name.clone(),
+            contributors: candidate.contributors.len(),
+        };
+        kill_credit_review.push(KillCreditReview {
+            index,
+            text: text.to_owned(),
+            kept: ranked[..kept].iter().map(reviewed).collect(),
+            dropped: ranked[kept..].iter().map(reviewed).collect(),
+        });
+    }
 
     // The pair seen in the most sessions; ties to the lowest faction, then the lowest value.
     let mut reputations: Vec<(&(Num, Num), &IndexSet<SessionId>)> = reputation_sessions.iter().collect();
@@ -1037,14 +1180,16 @@ pub fn merge(observations: &[Observation<Vec<ObjectiveSlot>>]) -> QuestObjective
             .then_with(|| a.0 .1 .0.total_cmp(&b.0 .1 .0))
     });
 
-    let creatures = ordered(monsters);
+    let creatures: Vec<f64> = creature_ids.into_iter().map(|id| id.0).collect();
     let creature_icons = creatures.iter().filter_map(|&id| Some((id, *icons.get(&Num(id))?))).collect();
     QuestObjectivesValue {
         creatures,
         objects: ordered(objects),
         items: ordered(items),
         reputation: reputations.first().map(|((faction, value), _)| (faction.0, value.0)),
+        kill_credits,
         creature_icons,
+        kill_credit_review,
     }
 }
 
@@ -1713,9 +1858,13 @@ mod tests {
             creatures: creatures.to_vec(),
             objects: objects.to_vec(),
             items: items.to_vec(),
-            reputation: None,
-            creature_icons: vec![],
+            ..QuestObjectivesValue::default()
         }
+    }
+
+    /// The merge with every session its own contributor.
+    fn merged(observations: &[Observation<Vec<ObjectiveSlot>>]) -> QuestObjectivesValue {
+        merge(observations, |session| ContributorId(session.0))
     }
 
     #[test]
@@ -1741,14 +1890,14 @@ mod tests {
             ("0/8 Deathguards motivated", "Deathguard Cyrus", Some(CreatureIcon::Interact)),
         ];
         for (text, npc, icon) in cases {
-            let merged = merge(&[obs(vec![by_progress(npc, text, 7.0, 0)], 1.0, 1)]);
+            let merged = merged(&[obs(vec![by_progress(npc, text, 7.0, 0)], 1.0, 1)]);
             assert_eq!(merged.creature_icons, icon.map(|icon| (7.0, icon)).into_iter().collect::<Vec<_>>(), "{text}");
         }
     }
 
     /// Whether a progress match of `text` to the NPC `npc` reaches the merged creatures.
     fn progress_kept(text: &str, npc: &str) -> bool {
-        !merge(&[obs(vec![by_progress(npc, text, 7.0, 0)], 1.0, 1)]).creatures.is_empty()
+        !merged(&[obs(vec![by_progress(npc, text, 7.0, 0)], 1.0, 1)]).creatures.is_empty()
     }
 
     #[test]
@@ -1788,10 +1937,108 @@ mod tests {
         }
     }
 
+    // describe("kill credits")
+
+    /// `contributors` sessions of different contributors whose objective at `index` progressed with
+    /// NPC `id`; sessions numbered from `first_session`.
+    fn progressed(id: f64, name: &str, text: &str, contributors: u32, index: usize, first_session: u32) -> Vec<Observation<Vec<ObjectiveSlot>>> {
+        (0..contributors)
+            .map(|i| {
+                let slots = [by_progress(name, text, id, index)].iter().filter_map(ObjectiveMatch::slot).collect();
+                Observation {
+                    session: SessionId(first_session + i),
+                    ..Observation::new(93429, slots, Confidence::Low, 1.0)
+                }
+            })
+            .collect()
+    }
+
+    fn lost_ones() -> Vec<Observation<Vec<ObjectiveSlot>>> {
+        let text = "0/10 Lost One slain";
+        [
+            progressed(759.0, "Lost One Hunter", text, 40, 0, 0),
+            progressed(760.0, "Lost One Muckdweller", text, 39, 0, 100),
+            progressed(762.0, "Lost One Riftseeker", text, 22, 0, 200),
+            progressed(761.0, "Lost One Seer", text, 19, 0, 300),
+            progressed(757.0, "Lost One Fisherman", text, 5, 0, 400),
+        ]
+        .concat()
+    }
+
+    fn credit(ids: &[f64], base_id: f64, icon: Option<ObjectiveIcon>) -> KillCredit {
+        KillCredit {
+            ids: ids.to_vec(),
+            base_id,
+            icon,
+        }
+    }
+
+    #[test]
+    fn credits_an_objective_that_progressed_with_several_npcs_to_each_of_them_the_most_common_as_base() {
+        let value = merged(&lost_ones());
+        // Fewer than a quarter of the most common one's contributors saw the Fisherman (757).
+        assert_eq!(value.kill_credits, [credit(&[759.0, 760.0, 761.0, 762.0], 759.0, Some(ObjectiveIcon::Slay))]);
+        assert_eq!(value.creatures, Vec::<f64>::new());
+    }
+
+    #[test]
+    fn gives_a_kill_credit_of_another_action_its_progress_icon() {
+        let kodos = [
+            progressed(4700.0, "Tamed Kodo", "0/5 Kodos Tamed", 10, 0, 0),
+            progressed(4701.0, "Tamed Kodo", "0/5 Kodos Tamed", 9, 0, 100),
+        ]
+        .concat();
+        assert_eq!(merged(&kodos).kill_credits, [credit(&[4700.0, 4701.0], 4700.0, Some(ObjectiveIcon::Interact))]);
+    }
+
+    #[test]
+    fn keeps_an_objective_with_a_single_npc_a_creature_objective_next_to_a_kill_credit() {
+        let quest = [lost_ones(), progressed(1.0, "Pinto", "0/1 Pinto Horse", 30, 1, 1000)].concat();
+        let value = merged(&quest);
+        assert_eq!(value.creatures, [1.0]);
+        assert_eq!(value.kill_credits, [credit(&[759.0, 760.0, 761.0, 762.0], 759.0, Some(ObjectiveIcon::Slay))]);
+    }
+
+    #[test]
+    fn counts_the_contributors_not_the_sessions_of_each_npc() {
+        // 40 sessions of one contributor saw 760, 8 contributors 759: 760 is under a quarter.
+        let text = "0/10 Lost One slain";
+        let quest = [
+            progressed(759.0, "Lost One Hunter", text, 8, 0, 0),
+            progressed(760.0, "Lost One Muckdweller", text, 40, 0, 100),
+        ]
+        .concat();
+        let value = merge(&quest, |session| ContributorId(if session.0 >= 100 { 100 } else { session.0 }));
+        assert_eq!((value.creatures, value.kill_credits), (vec![759.0], vec![]));
+    }
+
+    #[test]
+    fn reports_the_npcs_of_each_kill_credit_also_those_left_out() {
+        let npc = |id: f64, name: &str, contributors: usize| ReviewedNpc {
+            id,
+            name: name.into(),
+            contributors,
+        };
+        assert_eq!(
+            merged(&lost_ones()).kill_credit_review,
+            [KillCreditReview {
+                index: 0,
+                text: "Lost One slain".into(),
+                kept: vec![
+                    npc(759.0, "Lost One Hunter", 40),
+                    npc(760.0, "Lost One Muckdweller", 39),
+                    npc(762.0, "Lost One Riftseeker", 22),
+                    npc(761.0, "Lost One Seer", 19),
+                ],
+                dropped: vec![npc(757.0, "Lost One Fisherman", 5)],
+            }]
+        );
+    }
+
     #[test]
     fn gives_creatures_matched_by_name_no_icon() {
         let killed = matched(ObjectiveKind::Monster, "Kobold Vermin", "0/1 Pinto Horse", 299.0, 1);
-        assert_eq!(merge(&[obs(vec![killed], 1.0, 1)]), value(&[299.0], &[], &[]));
+        assert_eq!(merged(&[obs(vec![killed], 1.0, 1)]), value(&[299.0], &[], &[]));
     }
 
     fn reputation(faction: f64, standing: f64) -> ObjectiveMatch {
@@ -1805,7 +2052,7 @@ mod tests {
     #[test]
     fn merges_the_reputation_objective_next_to_the_others_as_the_pair_seen_in_the_most_sessions() {
         assert_eq!(
-            merge(&[obs(vec![item(254392.0, 0), reputation(93.0, 3000.0)], 1.0, 1)]),
+            merged(&[obs(vec![item(254392.0, 0), reputation(93.0, 3000.0)], 1.0, 1)]),
             QuestObjectivesValue {
                 reputation: Some((93.0, 3000.0)),
                 ..value(&[], &[], &[254392.0])
@@ -1816,7 +2063,7 @@ mod tests {
             obs(vec![reputation(93.0, 3000.0)], 2.0, 2),
             obs(vec![reputation(93.0, 3000.0)], 3.0, 3),
         ];
-        assert_eq!(merge(&observations).reputation, Some((93.0, 3000.0)));
+        assert_eq!(merged(&observations).reputation, Some((93.0, 3000.0)));
     }
 
     #[test]
@@ -1825,20 +2072,20 @@ mod tests {
             matched(ObjectiveKind::Object, "Suspicious Cache", "0/1 Suspicious Cache", 2843.0, 0),
             matched(ObjectiveKind::Item, "Tough Wolf Meat", "Tough Wolf Meat: 0/8", 750.0, 1),
         ];
-        assert_eq!(merge(&[obs(matches, 1.0, 0)]), value(&[], &[2843.0], &[750.0]));
+        assert_eq!(merged(&[obs(matches, 1.0, 0)]), value(&[], &[2843.0], &[750.0]));
     }
 
     #[test]
     fn merge_dedupes_ids_of_one_objective_seen_in_several_observations() {
         let matches = vec![matched(ObjectiveKind::Monster, "Kobold Vermin", "0/10 Kobold Vermin slain", 299.0, 0)];
-        assert_eq!(merge(&[obs(matches.clone(), 1.0, 0), obs(matches, 2.0, 0)]), value(&[299.0], &[], &[]));
+        assert_eq!(merged(&[obs(matches.clone(), 1.0, 0), obs(matches, 2.0, 0)]), value(&[299.0], &[], &[]));
     }
 
     #[test]
     fn merge_emits_one_id_per_objective_when_observations_disagree() {
         let hecklefang = |id| matched(ObjectiveKind::Monster, "Hecklefang Stalker", "0/7 Hecklefang Stalker slain", id, 0);
         let stormhide = |id| matched(ObjectiveKind::Monster, "Stormhide", "0/7 Stormhide slain", id, 1);
-        let result = merge(&[
+        let result = merged(&[
             obs(vec![hecklefang(4128.0), stormhide(3456.0)], 1.0, 1),
             obs(vec![hecklefang(4128.0), stormhide(3238.0)], 2.0, 2),
             obs(vec![stormhide(3238.0)], 3.0, 3),
@@ -1848,13 +2095,13 @@ mod tests {
 
     #[test]
     fn merge_prefers_the_lowest_id_seen_in_equally_many_sessions() {
-        let result = merge(&[obs(vec![item(20.0, 0)], 1.0, 1), obs(vec![item(10.0, 0)], 2.0, 2)]);
+        let result = merged(&[obs(vec![item(20.0, 0)], 1.0, 1), obs(vec![item(10.0, 0)], 2.0, 2)]);
         assert_eq!(result.items, [10.0]);
     }
 
     #[test]
     fn merge_counts_repeated_observations_of_one_session_once() {
-        let result = merge(&[
+        let result = merged(&[
             obs(vec![item(10.0, 0)], 1.0, 1),
             obs(vec![item(10.0, 0)], 2.0, 1),
             obs(vec![item(10.0, 0)], 3.0, 1),
@@ -1866,19 +2113,19 @@ mod tests {
 
     #[test]
     fn merge_of_no_observations_is_empty() {
-        assert_eq!(merge(&[]), QuestObjectivesValue::default());
+        assert_eq!(merged(&[]), QuestObjectivesValue::default());
     }
 
     #[test]
     fn merge_orders_ids_by_api_objective_index_not_numerically() {
-        let result = merge(&[obs(vec![item(251291.0, 0), item(251284.0, 1), item(251261.0, 2)], 1.0, 0)]);
+        let result = merged(&[obs(vec![item(251291.0, 0), item(251284.0, 1), item(251261.0, 2)], 1.0, 0)]);
         assert_eq!(result.items, [251291.0, 251284.0, 251261.0]);
     }
 
     #[test]
     fn merge_keeps_api_order_when_observations_matched_only_some_objectives() {
         // Water(0), Earth(1), Fire(2), Air(3): evidence for each totem shows up at different times.
-        let result = merge(&[
+        let result = merged(&[
             obs(vec![item(274046.0, 2)], 1.0, 0),
             obs(vec![item(274044.0, 1), item(274046.0, 2), item(274047.0, 3)], 2.0, 0),
             obs(vec![item(274045.0, 0), item(274044.0, 1), item(274046.0, 2), item(274047.0, 3)], 3.0, 1),
@@ -1896,7 +2143,7 @@ mod tests {
             matched(ObjectiveKind::Object, "Obj B", "0/1 Obj B", 200.0, 4),
             matched(ObjectiveKind::Item, "Item A", "Item A: 0/1", 100.0, 5),
         ];
-        assert_eq!(merge(&[obs(matches, 1.0, 0)]), value(&[200.0, 100.0], &[100.0, 200.0], &[300.0, 100.0]));
+        assert_eq!(merged(&[obs(matches, 1.0, 0)]), value(&[200.0, 100.0], &[100.0, 200.0], &[300.0, 100.0]));
     }
 
     #[test]
@@ -1925,6 +2172,6 @@ mod tests {
             .filter(|o| o.entity_id == 33)
             .map(|o| o.clone().map(|m| m.iter().filter_map(ObjectiveMatch::slot).collect()))
             .collect();
-        assert_eq!(merge(&reduced[..1]), merge(&quest_33));
+        assert_eq!(merged(&reduced[..1]), merged(&quest_33));
     }
 }

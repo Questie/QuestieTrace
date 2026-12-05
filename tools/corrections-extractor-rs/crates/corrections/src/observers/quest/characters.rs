@@ -13,7 +13,7 @@ use super::character_requirements::CharacterCounts;
 use super::required_races::quest_sightings;
 use crate::aggregate::Num;
 use crate::memory::MAP_ENTRY_OVERHEAD;
-use crate::observation::{Confidence, Observation};
+use crate::observation::{Confidence, ContributorId, Observation};
 use crate::probes::player_character_at;
 use indexmap::IndexMap;
 use rustc_hash::FxHashSet;
@@ -22,11 +22,6 @@ use trace_data::{KeyRef, Session, Value};
 
 /// (raceId, classId) of `UnitRace` / `UnitClass("player")`. JS shape `[raceId, classId]`.
 pub type CharacterValue = (Num, Num);
-
-/// A contributor of sessions, as the fold numbers them: the pseudonymous contributor of the
-/// session's submission, or the session itself when its submission names none.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ContributorId(pub u32);
 
 /// What the fold keeps of a character field: per entity, each character (race and class) seen and
 /// its distinct contributors, all in first-seen order. A character is played in many sessions,

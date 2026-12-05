@@ -278,11 +278,11 @@ fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&s
     lines
 }
 
-/// Quest objectives: a positional `{creatureObj, objectObj, itemObj, reputationObj}` table with
-/// each id in its own table; missing positions are nil and trailing ones are dropped. Position 4
-/// (reputation) is a single `{faction, value}` pair, not a list of ids. Creatures matched by talk
-/// objectives carry a map icon (`creatureIcons`, by id): `{id,nil,Questie.ICON_TYPE_TALK}` (or
-/// `_EVENT`).
+/// Quest objectives: a positional `{creatureObj, objectObj, itemObj, reputationObj,
+/// killCreditObj}` table with each id in its own table; missing positions are nil and trailing ones
+/// are dropped. Position 4 (reputation) is a single `{faction, value}` pair, not a list of ids.
+/// Creatures matched by an objective's progress carry a map icon (`creatureIcons`, by id):
+/// `{id,nil,Questie.ICON_TYPE_TALK}` (or `_EVENT`, `_INTERACT`). Position 5 holds kill credits.
 fn render_objectives(entries: &[(String, Js)]) -> Option<String> {
     let position = |index: &str| -> Option<&Js> { entries.iter().find(|(k, _)| k == index).map(|(_, v)| v).filter(|v| !matches!(v, Js::Null)) };
     let icons: &[(String, Js)] = match position("creatureIcons") {
@@ -298,7 +298,7 @@ fn render_objectives(entries: &[(String, Js)]) -> Option<String> {
             _ => format!("{{{rendered}}}"),
         }
     };
-    let mut positions: Vec<Option<&Js>> = vec![position("1"), position("2"), position("3"), position("4")];
+    let mut positions: Vec<Option<&Js>> = vec![position("1"), position("2"), position("3"), position("4"), position("5")];
     if positions.iter().all(Option::is_none) {
         return None;
     }
@@ -311,11 +311,30 @@ fn render_objectives(entries: &[(String, Js)]) -> Option<String> {
         .map(|(index, p)| match p {
             None => "nil".into(),
             Some(Js::Array(pair)) if index == 3 => format!("{{{}}}", pair.iter().map(lua_value).collect::<Vec<_>>().join(",")),
+            Some(Js::Array(credits)) if index == 4 => format!("{{{}}}", credits.iter().map(render_kill_credit).collect::<Vec<_>>().join(",")),
             Some(Js::Array(ids)) => format!("{{{}}}", ids.iter().map(|id| render_id(index, id)).collect::<Vec<_>>().join(",")),
             Some(other) => lua_value(other),
         })
         .collect();
     Some(format!("{{{}}}", rendered.join(",")))
+}
+
+/// A kill credit (`{ids, baseId, icon}`): `{{ids},baseId,nil,Questie.ICON_TYPE_<icon>}`, or
+/// `{{ids},baseId}` without an icon.
+fn render_kill_credit(credit: &Js) -> String {
+    let Js::Object(fields) = credit else {
+        panic!("a kill credit is an object, not {credit:?}")
+    };
+    let field = |name: &str| fields.iter().find(|(key, _)| key == name).map(|(_, value)| value);
+    let Some(Js::Array(ids)) = field("ids") else {
+        panic!("a kill credit has its ids: {credit:?}")
+    };
+    let ids = ids.iter().map(lua_value).collect::<Vec<_>>().join(",");
+    let base_id = lua_value(field("baseId").unwrap_or_else(|| panic!("a kill credit has its base id: {credit:?}")));
+    match field("icon") {
+        Some(Js::Str(icon)) => format!("{{{{{ids}}},{base_id},nil,Questie.ICON_TYPE_{}}}", icon.to_uppercase()),
+        _ => format!("{{{{{ids}}},{base_id}}}"),
+    }
 }
 
 /// The l10n table a lookup module fills.
@@ -527,6 +546,29 @@ mod tests {
             "end",
         ];
         assert_eq!(lua, expected.join("\n"));
+    }
+
+    #[test]
+    fn renders_kill_credit_objectives_at_position_5_with_their_icon() {
+        let kill_credit = |ids: [f64; 2], base_id: f64, icon: &str| {
+            Js::object([
+                ("ids".to_owned(), Js::nums(ids)),
+                ("baseId".to_owned(), Js::Num(base_id)),
+                ("icon".to_owned(), Js::str(icon)),
+            ])
+        };
+        let objectives = Js::object([
+            ("1".to_owned(), Js::nums([3.0])),
+            (
+                "5".to_owned(),
+                Js::Array(vec![kill_credit([759.0, 760.0], 759.0, "slay"), kill_credit([1.0, 2.0], 2.0, "interact")]),
+            ),
+        ]);
+        let lua = quest_lua(&[(93429, record(vec![("objectives", objectives)]))]);
+        assert!(
+            lua.contains("[questKeys.objectives] = {{{3}},nil,nil,nil,{{{759,760},759,nil,Questie.ICON_TYPE_SLAY},{{1,2},2,nil,Questie.ICON_TYPE_INTERACT}}},"),
+            "{lua}"
+        );
     }
 
     #[test]
