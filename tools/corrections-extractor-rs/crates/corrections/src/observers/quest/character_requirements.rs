@@ -23,16 +23,32 @@ const MIN_SIGHTINGS: usize = 20;
 const EXPECTED_MIN: f64 = 5.0;
 const LEVEL_BAND: f64 = 5.0;
 
-/// QuestieDB raceMaskById: bit (raceId - 1), and Skyborne's bits 32 and 33. Added, not OR-ed, as
-/// TS adds them (JavaScript's bitwise operators truncate to 32 bits).
-fn race_mask(race_id: f64) -> f64 {
-    if race_id == 95.0 {
-        4294967296.0
-    } else if race_id == 96.0 {
-        8589934592.0
-    } else {
-        2f64.powf(race_id - 1.0)
-    }
+/// QuestieDB raceMaskById (src/corrections/enum/expansions.lua): (raceId, bit). Added, not OR-ed,
+/// as TS adds them (JavaScript's bitwise operators truncate to 32 bits), and Skyborne uses bits 32
+/// and 33.
+const RACE_MASKS: [(f64, f64); 17] = [
+    (1.0, 1.0),
+    (2.0, 2.0),
+    (3.0, 4.0),
+    (4.0, 8.0),
+    (5.0, 16.0),
+    (6.0, 32.0),
+    (7.0, 64.0),
+    (8.0, 128.0),
+    (9.0, 256.0),
+    (10.0, 512.0),
+    (11.0, 1024.0),
+    (22.0, 2097152.0),
+    (24.0, 8388608.0),
+    (25.0, 16777216.0),
+    (26.0, 33554432.0),
+    (95.0, 4294967296.0),
+    (96.0, 8589934592.0),
+];
+
+/// The race's QuestieDB bit; None for a race QuestieDB has none for.
+fn race_mask(race_id: f64) -> Option<f64> {
+    RACE_MASKS.iter().find(|&&(id, _)| id == race_id).map(|&(_, mask)| mask)
 }
 
 fn class_mask(class_id: f64) -> f64 {
@@ -135,7 +151,7 @@ fn allowed_groups(
         .collect()
 }
 
-fn mask_of(allowed: &IndexSet<Num>, universe: &IndexSet<Num>, mask_for: fn(f64) -> f64) -> f64 {
+fn mask_of(allowed: &IndexSet<Num>, universe: &IndexSet<Num>, mask_for: impl Fn(f64) -> f64) -> f64 {
     if universe.iter().all(|id| allowed.contains(id)) {
         return 0.0;
     }
@@ -156,12 +172,17 @@ pub fn merge_character_requirements(sightings: &CharacterCounts, population: &Ch
 
     let around = population.around(quest_level);
     // A race or class seen with the quest belongs in the mask even if no level sample had it.
-    let race_universe: IndexSet<Num> = population.races.iter().copied().chain(sightings.keys().map(race_of)).collect();
+    let known_population_races = population.races.iter().copied().filter(|race| race_mask(race.0).is_some());
+    let race_universe: IndexSet<Num> = known_population_races.chain(sightings.keys().map(race_of)).collect();
     let class_universe: IndexSet<Num> = population.classes.iter().copied().chain(sightings.keys().map(class_of)).collect();
     let races = allowed_groups(sightings, total, &around, &race_universe, race_of, class_of);
     let classes = allowed_groups(sightings, total, &around, &class_universe, class_of, race_of);
+    // A race without a QuestieDB bit cannot be named in a mask: other characters of it are ignored,
+    // but when one saw the quest, no race mask is decided.
+    let known_races = race_universe.iter().all(|race| race_mask(race.0).is_some());
+    let bit_of = |race_id: f64| race_mask(race_id).expect("every race of a known universe has a bit");
     CharacterRequirements {
-        required_races: Some(mask_of(&races, &race_universe, race_mask)),
+        required_races: known_races.then(|| mask_of(&races, &race_universe, bit_of)),
         required_classes: Some(mask_of(&classes, &class_universe, class_mask)),
     }
 }
@@ -275,6 +296,21 @@ mod tests {
             merge_character_requirements(&seen, &few_undead_paladins, Some(10.0)),
             merged(Some(16.0), Some(2.0))
         );
+    }
+
+    #[test]
+    fn decides_no_race_mask_when_a_race_seen_with_the_quest_has_no_questiedb_race_bit() {
+        let seen = sightings(&[HUMAN, 70.0], &[MAGE], 15);
+        assert_eq!(merge_character_requirements(&seen, &even(), Some(10.0)).required_races, None);
+    }
+
+    #[test]
+    fn ignores_races_without_a_questiedb_race_bit_that_only_other_characters_had() {
+        let mut counts = level_counts(|_, _| 100);
+        counts.insert(key(70.0, MAGE), 1000);
+        let with_unknown_race = CharacterPopulation::new(IndexMap::from([(10, counts)]));
+        let all = sightings(&every_race(), &CLASSES, 1);
+        assert_eq!(merge_character_requirements(&all, &with_unknown_race, Some(10.0)).required_races, Some(0.0));
     }
 
     #[test]
