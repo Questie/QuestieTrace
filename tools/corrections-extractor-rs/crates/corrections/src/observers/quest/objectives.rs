@@ -1156,6 +1156,8 @@ struct Candidate {
     name: String,
     /// Its first match named it only partly after what the objective did.
     weak: bool,
+    /// Also matched by its name, not only by the objective's progress.
+    exact: bool,
     sessions: HashSet<SessionId>,
     contributors: HashSet<ContributorId>,
 }
@@ -1165,6 +1167,77 @@ type Candidates = Vec<(Num, Candidate)>;
 
 /// Objective index -> matched id -> its candidate, both in the order first seen.
 type CandidatesBySlot = IndexMap<usize, IndexMap<Num, Candidate>>;
+
+/// The candidate matched in the most sessions, the lowest id on ties.
+fn pick<'c>(candidates: impl IntoIterator<Item = &'c (Num, Candidate)>) -> Num {
+    // Ids are finite, so total_cmp orders them like `a - b`.
+    candidates
+        .into_iter()
+        .min_by(|a, b| b.1.sessions.len().cmp(&a.1.sessions.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0)))
+        .expect("a slot has a candidate")
+        .0
+}
+
+/// Most contributors first, the lowest id on ties.
+fn by_contributors(a: &(Num, Candidate), b: &(Num, Candidate)) -> Ordering {
+    b.1.contributors.len().cmp(&a.1.contributors.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0))
+}
+
+/// The creatures an objective progressed with that are what it is about, and those left out.
+struct ProgressCandidates {
+    /// Most contributors first: several make a kill credit.
+    kept: Candidates,
+    /// Weak ones explaining too few completions are not listed; ones sharing fewer of the
+    /// objective's words than others, and ones below a quarter of the most common one's
+    /// contributors, are, most contributors first.
+    dropped: Candidates,
+}
+
+/// TS `progressCandidates`: the creatures of `candidates`, matched by an objective's progress alone,
+/// that are what it is about, and those left out. None when those left explain too few completions.
+/// `completed` are the contributors who completed the objective, when known.
+fn progress_candidates(mut candidates: Candidates, text: &str, completed: Option<usize>) -> Option<ProgressCandidates> {
+    // An NPC named only partly after what the objective did must explain half its completions.
+    candidates.retain(|(_, candidate)| {
+        !candidate.weak || completed.is_some_and(|completed| candidate.contributors.len() as f64 >= completed as f64 * PARTLY_NAMED_MIN_EXPLAINED)
+    });
+    // NPCs standing among the ones the objective is about share fewer of its words (94888: Rog'mar
+    // Scouts among the Farholde Scouts to rescue).
+    let most_shared = candidates.iter().map(|(_, candidate)| shared_words(text, &candidate.name)).max()?;
+    let (mut ranked, less_shared): (Candidates, Candidates) = candidates
+        .into_iter()
+        .partition(|(_, candidate)| shared_words(text, &candidate.name) == most_shared);
+    // An NPC the objective names is trusted however few completions it explains; one it does not
+    // must explain enough of them on its own.
+    if let Some(completed) = completed {
+        if ranked.iter().any(|(_, candidate)| names_npc(text, &candidate.name)) {
+            ranked
+                .retain(|(_, candidate)| names_npc(text, &candidate.name) || candidate.contributors.len() as f64 >= completed as f64 * PROGRESS_MIN_EXPLAINED);
+        }
+    }
+    ranked.sort_by(by_contributors);
+    let most = ranked[0].1.contributors.len() as f64;
+    // Ranked by contributors, so the NPCs kept come first.
+    let kept_count = ranked
+        .iter()
+        .take_while(|(_, candidate)| candidate.contributors.len() as f64 >= most * KILL_CREDIT_MIN_SHARE)
+        .count();
+    let mut dropped = ranked.split_off(kept_count);
+    let kept = ranked;
+    // What is exported must explain the completions, not what was left out.
+    let contributors = kept.iter().flat_map(|(_, candidate)| &candidate.contributors).collect::<HashSet<_>>().len();
+    let named = kept.iter().any(|(_, candidate)| names_npc(text, &candidate.name));
+    let too_few = match completed {
+        None => contributors < PROGRESS_MIN_CONTRIBUTORS,
+        Some(completed) => !named && (contributors as f64) < completed as f64 * PROGRESS_MIN_EXPLAINED,
+    };
+    if too_few {
+        return None;
+    }
+    dropped.extend(less_shared);
+    dropped.sort_by(by_contributors);
+    Some(ProgressCandidates { kept, dropped })
+}
 
 /// Merges matched objectives across observations into Questie's positional buckets.
 ///
@@ -1186,14 +1259,9 @@ pub fn merge(
     let mut progress_slots: HashMap<usize, &str> = HashMap::new();
     // (faction, value) -> sessions that matched it, in the order first seen.
     let mut reputation_sessions: IndexMap<(Num, Num), IndexSet<SessionId>> = IndexMap::new();
-    // Matched creature id -> the icon it was last matched with.
-    let mut icons: HashMap<Num, CreatureIcon> = HashMap::new();
     for observation in observations {
         let contributor = contributor_of(observation.session);
         for objective in &observation.value {
-            if let Some(icon) = objective.progress.as_ref().and_then(|progress| progress_icon(&progress.text)) {
-                icons.insert(objective.id, icon);
-            }
             let slots = match objective.kind {
                 ObjectiveKind::Monster => &mut monsters,
                 ObjectiveKind::Object => &mut objects,
@@ -1210,22 +1278,20 @@ pub fn merge(
             let candidate = slots.entry(objective.index).or_default().entry(objective.id).or_insert_with(|| Candidate {
                 name: objective.name.clone(),
                 weak: objective.progress.as_ref().is_some_and(|progress| progress.weak),
+                exact: false,
                 sessions: HashSet::new(),
                 contributors: HashSet::new(),
             });
+            if objective.progress.is_none() {
+                candidate.exact = true;
+            }
             candidate.sessions.insert(observation.session);
             candidate.contributors.insert(contributor);
         }
     }
 
-    let pick = |candidates: &IndexMap<Num, Candidate>| -> Num {
-        let mut ranked: Vec<(&Num, &Candidate)> = candidates.iter().collect();
-        // Ids are finite, so total_cmp orders them like `a - b`.
-        ranked.sort_by(|a, b| b.1.sessions.len().cmp(&a.1.sessions.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0)));
-        *ranked[0].0
-    };
-    let by_index = |slots: CandidatesBySlot| -> Vec<(usize, IndexMap<Num, Candidate>)> {
-        let mut slots: Vec<_> = slots.into_iter().collect();
+    let by_index = |slots: CandidatesBySlot| -> Vec<(usize, Candidates)> {
+        let mut slots: Vec<(usize, Candidates)> = slots.into_iter().map(|(index, candidates)| (index, candidates.into_iter().collect())).collect();
         slots.sort_by_key(|(index, _)| *index);
         slots
     };
@@ -1236,75 +1302,40 @@ pub fn merge(
 
     let mut kill_credits = Vec::new();
     let mut kill_credit_review = Vec::new();
-    let mut creature_ids: IndexSet<Num> = IndexSet::new();
+    // Per creature slot, its creature and the icon its progress matches give it.
+    let mut creature_slots: Vec<(Num, Option<CreatureIcon>)> = Vec::new();
     for (index, candidates) in by_index(monsters) {
         let Some(&text) = progress_slots.get(&index) else {
-            creature_ids.insert(pick(&candidates));
+            creature_slots.push((pick(&candidates), None));
             continue;
         };
-        // An NPC named only partly after what the objective did must explain half its completions.
-        let completed = completions.get(text).copied();
-        let mut candidates = candidates;
-        candidates.retain(|_, candidate| {
-            !candidate.weak || completed.is_some_and(|completed| candidate.contributors.len() as f64 >= completed as f64 * PARTLY_NAMED_MIN_EXPLAINED)
-        });
-        if candidates.is_empty() {
+        // Creatures matched by their name are what the objective is about whatever its progress
+        // shows; only those matched by its progress alone must pass progress_candidates.
+        let (exact, progressed): (Candidates, Candidates) = candidates.into_iter().partition(|(_, candidate)| candidate.exact);
+        let progressed = progress_candidates(progressed, text, completions.get(text).copied());
+        let icon = progress_icon(text);
+        if !exact.is_empty() {
+            let kept = progressed.as_ref().map_or(&[][..], |progressed| &progressed.kept[..]);
+            let id = pick(exact.iter().chain(kept));
+            let by_name = exact.iter().any(|(exact_id, _)| *exact_id == id);
+            creature_slots.push((id, icon.filter(|_| !by_name)));
             continue;
         }
-        // NPCs standing among the ones the objective is about share fewer of its words (94888:
-        // Rog'mar Scouts among the Farholde Scouts to rescue).
-        let most_shared = candidates
-            .values()
-            .map(|candidate| shared_words(text, &candidate.name))
-            .max()
-            .expect("a candidate is left");
-        let (mut ranked, less_shared): (Candidates, Candidates) = candidates
-            .into_iter()
-            .partition(|(_, candidate)| shared_words(text, &candidate.name) == most_shared);
-        // An NPC the objective names is trusted however few completions it explains; one it does
-        // not must explain enough of them on its own.
-        if let Some(completed) = completed {
-            if ranked.iter().any(|(_, candidate)| names_npc(text, &candidate.name)) {
-                ranked.retain(|(_, candidate)| {
-                    names_npc(text, &candidate.name) || candidate.contributors.len() as f64 >= completed as f64 * PROGRESS_MIN_EXPLAINED
-                });
-            }
-        }
-        // The progress matches must explain enough of the objective's completions, unless the
-        // objective names one of their NPCs.
-        let contributors = ranked.iter().flat_map(|(_, candidate)| &candidate.contributors).collect::<HashSet<_>>().len();
-        let named = ranked.iter().any(|(_, candidate)| names_npc(text, &candidate.name));
-        let too_few = match completed {
-            None => contributors < PROGRESS_MIN_CONTRIBUTORS,
-            Some(completed) => !named && (contributors as f64) < completed as f64 * PROGRESS_MIN_EXPLAINED,
-        };
-        if too_few {
+        let Some(ProgressCandidates { kept, dropped }) = progressed else { continue };
+        if kept.len() == 1 {
+            creature_slots.push((kept[0].0, icon));
             continue;
         }
-        let by_contributors =
-            |a: &(Num, Candidate), b: &(Num, Candidate)| b.1.contributors.len().cmp(&a.1.contributors.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0));
-        ranked.sort_by(by_contributors);
-        let most = ranked[0].1.contributors.len() as f64;
-        // Ranked by contributors, so the NPCs kept come first.
-        let kept = ranked
-            .iter()
-            .take_while(|(_, candidate)| candidate.contributors.len() as f64 >= most * KILL_CREDIT_MIN_SHARE)
-            .count();
-        if kept == 1 {
-            creature_ids.insert(ranked[0].0);
-            continue;
-        }
-        let icon = if is_kill_objective(text) {
-            Some(ObjectiveIcon::Slay)
-        } else {
-            progress_icon(text).map(ObjectiveIcon::from)
-        };
-        let mut ids: Vec<f64> = ranked[..kept].iter().map(|(id, _)| id.0).collect();
+        let mut ids: Vec<f64> = kept.iter().map(|(id, _)| id.0).collect();
         ids.sort_by(f64::total_cmp);
         kill_credits.push(KillCredit {
             ids,
-            base_id: ranked[0].0 .0,
-            icon,
+            base_id: kept[0].0 .0,
+            icon: if is_kill_objective(text) {
+                Some(ObjectiveIcon::Slay)
+            } else {
+                icon.map(ObjectiveIcon::from)
+            },
         });
         let reviewed = |(id, candidate): &(Num, Candidate)| ReviewedNpc {
             id: id.0,
@@ -1314,12 +1345,8 @@ pub fn merge(
         kill_credit_review.push(KillCreditReview {
             index,
             text: text.to_owned(),
-            kept: ranked[..kept].iter().map(reviewed).collect(),
-            dropped: {
-                let mut dropped: Vec<&(Num, Candidate)> = ranked[kept..].iter().chain(&less_shared).collect();
-                dropped.sort_by(|a, b| by_contributors(a, b));
-                dropped.into_iter().map(reviewed).collect()
-            },
+            kept: kept.iter().map(reviewed).collect(),
+            dropped: dropped.iter().map(reviewed).collect(),
         });
     }
 
@@ -1332,15 +1359,21 @@ pub fn merge(
             .then_with(|| a.0 .1 .0.total_cmp(&b.0 .1 .0))
     });
 
-    let creatures: Vec<f64> = creature_ids.into_iter().map(|id| id.0).collect();
-    let creature_icons = creatures.iter().filter_map(|&id| Some((id, *icons.get(&Num(id))?))).collect();
+    let creatures: IndexSet<Num> = creature_slots.iter().map(|&(id, _)| id).collect();
+    // A creature's icon is the first its slots give it.
+    let mut icons: IndexMap<Num, CreatureIcon> = IndexMap::new();
+    for &(id, icon) in &creature_slots {
+        if let Some(icon) = icon {
+            icons.entry(id).or_insert(icon);
+        }
+    }
     QuestObjectivesValue {
-        creatures,
+        creatures: creatures.into_iter().map(|id| id.0).collect(),
         objects: ordered(objects),
         items: ordered(items),
         reputation: reputations.first().map(|((faction, value), _)| (faction.0, value.0)),
         kill_credits,
-        creature_icons,
+        creature_icons: icons.into_iter().map(|(id, icon)| (id.0, icon)).collect(),
         kill_credit_review,
     }
 }
@@ -2233,6 +2266,49 @@ mod tests {
         let review = merged(&scouts).kill_credit_review;
         let ids = |npcs: &[ReviewedNpc]| npcs.iter().map(|npc| npc.id).collect::<Vec<_>>();
         assert_eq!((ids(&review[0].kept), ids(&review[0].dropped)), (vec![256904.0, 256905.0], vec![257450.0]));
+    }
+
+    // describe("objective slots")
+
+    /// `contributors` sessions of different contributors, numbered from `first_session`, with
+    /// `found` as their one match.
+    fn matched_in(found: ObjectiveMatch, contributors: u32, first_session: u32) -> Vec<Observation<Vec<ObjectiveSlot>>> {
+        (0..contributors).map(|i| obs(vec![found.clone()], 1.0, first_session + i)).collect()
+    }
+
+    #[test]
+    fn does_not_give_a_creature_the_icon_of_a_progress_match_of_another_slot_that_was_dropped() {
+        let quest = [
+            matched_in(by_progress("Sully McCleary", "0/1 Speak with Sully", 7.0, 0), 1, 0),
+            matched_in(matched(ObjectiveKind::Monster, "Sully McCleary", "Sully McCleary slain: 0/1", 7.0, 1), 3, 100),
+        ]
+        .concat();
+        let value = merged(&quest);
+        assert_eq!((value.creatures, value.creature_icons), (vec![7.0], vec![]));
+    }
+
+    #[test]
+    fn keeps_a_creature_matched_by_name_in_a_slot_whose_progress_matches_are_too_few() {
+        let quest = [
+            matched_in(matched(ObjectiveKind::Monster, "Kobold Vermin", "Kobold Vermin slain: 0/10", 6.0, 0), 3, 0),
+            matched_in(by_progress("Kobold Vermin", "Kobold Vermin slain: 1/10", 6.0, 0), 1, 100),
+        ]
+        .concat();
+        assert_eq!(merged(&quest).creatures, [6.0]);
+    }
+
+    #[test]
+    fn drops_a_progress_match_whose_exported_npc_alone_explains_too_few_completions() {
+        // Together they reach a fifth of the 900 completions, but the Highlands Bear is left out of
+        // the export.
+        let text = "0/1 Find the secluded house in Shen'dar Highlands";
+        let quest = [
+            matched_in(by_progress("Highlands Ursera", text, 1.0, 0), 150, 0),
+            matched_in(by_progress("Highlands Bear", text, 2.0, 0), 30, 1000),
+        ]
+        .concat();
+        let completions = HashMap::from([(text[4..].to_owned(), 900)]);
+        assert_eq!(merge(&quest, |session| ContributorId(session.0), &completions).creatures, Vec::<f64>::new());
     }
 
     // describe("kill credits")
