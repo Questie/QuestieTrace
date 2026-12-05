@@ -8,6 +8,7 @@
 //! the quest's sightings times its share of the characters within LEVEL_BAND levels of the quest.
 //! Races are weighed among characters of the allowed classes, classes among those of the allowed
 //! races, so a rare combination (Undead Paladins) is not taken for a race or class restriction.
+//! A faction none of whose races was seen is judged as a whole, never race by race.
 //!
 //! Below MIN_SIGHTINGS nothing is decided and the base data stays. When everything stays allowed,
 //! 0 is exported, which overrides a wrong base mask.
@@ -109,46 +110,77 @@ pub struct CharacterRequirements {
     pub required_classes: Option<f64>,
 }
 
-/// The groups (races or classes) of `universe` that stay allowed: those seen, and those expected
-/// fewer than EXPECTED_MIN times among the characters of the seen groups of the other kind.
-fn allowed_groups(
-    sightings: &CharacterCounts,
+/// The races of each faction (QuestieDB ALL_ALLIANCE / ALL_HORDE for Forever).
+const FACTIONS: [[f64; 5]; 2] = [[1.0, 3.0, 4.0, 7.0, 95.0], [2.0, 5.0, 6.0, 8.0, 96.0]];
+
+/// TS `expectedSightings`: the sightings expected of races or classes, among the characters of
+/// the groups of the other kind that were seen.
+struct ExpectedSightings {
     total: usize,
-    around: &CharacterCounts,
-    universe: &IndexSet<Num>,
-    group_of: fn(&CharacterValue) -> Num,
-    other_of: fn(&CharacterValue) -> Num,
-) -> IndexSet<Num> {
-    let mut seen = IndexSet::new();
-    let mut other_seen = IndexSet::new();
-    for (key, &count) in sightings {
-        if count == 0 {
-            continue;
+    /// Group -> its characters among those of the other kind's seen groups.
+    characters: IndexMap<Num, usize>,
+    all_characters: usize,
+}
+
+impl ExpectedSightings {
+    fn new(
+        total: usize,
+        around: &CharacterCounts,
+        other_seen: &IndexSet<Num>,
+        group_of: fn(&CharacterValue) -> Num,
+        other_of: fn(&CharacterValue) -> Num,
+    ) -> ExpectedSightings {
+        let mut characters: IndexMap<Num, usize> = IndexMap::new();
+        let mut all_characters = 0;
+        for (key, &count) in around {
+            if !other_seen.contains(&other_of(key)) {
+                continue;
+            }
+            *characters.entry(group_of(key)).or_default() += count;
+            all_characters += count;
         }
-        seen.insert(group_of(key));
-        other_seen.insert(other_of(key));
-    }
-    let mut characters: IndexMap<Num, usize> = IndexMap::new();
-    let mut all_characters = 0;
-    for (key, &count) in around {
-        if !other_seen.contains(&other_of(key)) {
-            continue;
+        ExpectedSightings {
+            total,
+            characters,
+            all_characters,
         }
-        *characters.entry(group_of(key)).or_default() += count;
-        all_characters += count;
     }
-    universe
-        .iter()
-        .copied()
-        .filter(|group| {
-            let expected = if all_characters > 0 {
-                (total as f64 * characters.get(group).copied().unwrap_or(0) as f64) / all_characters as f64
-            } else {
-                0.0
-            };
-            seen.contains(group) || expected < EXPECTED_MIN
-        })
-        .collect()
+
+    /// The sightings expected of `groups` together.
+    fn of(&self, groups: &[Num]) -> f64 {
+        if self.all_characters == 0 {
+            return 0.0;
+        }
+        let characters: usize = groups.iter().map(|group| self.characters.get(group).copied().unwrap_or(0)).sum();
+        (self.total as f64 * characters as f64) / self.all_characters as f64
+    }
+}
+
+/// The groups of `universe` that stay allowed: those seen, and those expected fewer than
+/// EXPECTED_MIN times. With `blocks` (the races of each faction), a block none of whose groups was
+/// seen is judged as a whole: characters of one faction either go somewhere or not, and judging its
+/// races one by one would cut a few of them out of a quest the faction can take.
+fn allowed_groups(seen: &IndexSet<Num>, universe: &IndexSet<Num>, expected: &ExpectedSightings, blocks: &[[f64; 5]]) -> IndexSet<Num> {
+    let mut allowed = IndexSet::new();
+    let in_block: IndexSet<Num> = blocks.iter().flatten().map(|&group| Num(group)).collect();
+    for block in blocks {
+        let members: Vec<Num> = block.iter().map(|&group| Num(group)).filter(|group| universe.contains(group)).collect();
+        if members.iter().any(|group| seen.contains(group)) {
+            allowed.extend(
+                members
+                    .into_iter()
+                    .filter(|group| seen.contains(group) || expected.of(&[*group]) < EXPECTED_MIN),
+            );
+        } else if expected.of(&members) < EXPECTED_MIN {
+            allowed.extend(members);
+        }
+    }
+    for &group in universe {
+        if !in_block.contains(&group) && (seen.contains(&group) || expected.of(&[group]) < EXPECTED_MIN) {
+            allowed.insert(group);
+        }
+    }
+    allowed
 }
 
 fn mask_of(allowed: &IndexSet<Num>, universe: &IndexSet<Num>, mask_for: impl Fn(f64) -> f64) -> f64 {
@@ -175,8 +207,20 @@ pub fn merge_character_requirements(sightings: &CharacterCounts, population: &Ch
     let known_population_races = population.races.iter().copied().filter(|race| race_mask(race.0).is_some());
     let race_universe: IndexSet<Num> = known_population_races.chain(sightings.keys().map(race_of)).collect();
     let class_universe: IndexSet<Num> = population.classes.iter().copied().chain(sightings.keys().map(class_of)).collect();
-    let races = allowed_groups(sightings, total, &around, &race_universe, race_of, class_of);
-    let classes = allowed_groups(sightings, total, &around, &class_universe, class_of, race_of);
+    let mut seen_races = IndexSet::new();
+    let mut seen_classes = IndexSet::new();
+    for (key, &count) in sightings {
+        if count == 0 {
+            continue;
+        }
+        seen_races.insert(race_of(key));
+        seen_classes.insert(class_of(key));
+    }
+    // Races are weighed among characters of the classes seen, classes among those of the races seen.
+    let expected_races = ExpectedSightings::new(total, &around, &seen_classes, race_of, class_of);
+    let expected_classes = ExpectedSightings::new(total, &around, &seen_races, class_of, race_of);
+    let races = allowed_groups(&seen_races, &race_universe, &expected_races, &FACTIONS);
+    let classes = allowed_groups(&seen_classes, &class_universe, &expected_classes, &[]);
     // A race without a QuestieDB bit cannot be named in a mask: other characters of it are ignored,
     // but when one saw the quest, no race mask is decided.
     let known_races = race_universe.iter().all(|race| race_mask(race.0).is_some());
@@ -311,6 +355,20 @@ mod tests {
         let with_unknown_race = CharacterPopulation::new(IndexMap::from([(10, counts)]));
         let all = sightings(&every_race(), &CLASSES, 1);
         assert_eq!(merge_character_requirements(&all, &with_unknown_race, Some(10.0)).required_races, Some(0.0));
+    }
+
+    #[test]
+    fn excludes_a_faction_none_of_whose_races_was_seen_only_as_a_whole() {
+        // 30 Alliance sightings: the Horde was expected 15 times, each Horde race only 3 times.
+        let alliance = sightings(&ALLIANCE, &[MAGE, PRIEST, WARRIOR], 2);
+        assert_eq!(merge_character_requirements(&alliance, &even(), Some(10.0)).required_races, Some(ALL_ALLIANCE));
+    }
+
+    #[test]
+    fn keeps_a_faction_none_of_whose_races_was_seen_when_it_was_expected_too_rarely_as_a_whole() {
+        let few_horde = population(|race_id, _| if HORDE.contains(&race_id) { 5 } else { 100 });
+        let alliance = sightings(&ALLIANCE, &[MAGE, PRIEST, WARRIOR], 2);
+        assert_eq!(merge_character_requirements(&alliance, &few_horde, Some(10.0)).required_races, Some(0.0));
     }
 
     #[test]
