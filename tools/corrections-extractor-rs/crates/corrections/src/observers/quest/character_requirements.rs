@@ -4,11 +4,11 @@
 //! Whitelist: a quest is only offered to, accepted, carried or turned in by characters that may
 //! take it, so every race and class seen with it is allowed. A race or class never seen with it is
 //! not proof that it may not: few such characters may have come by, e.g. Horde in an Alliance
-//! starting area. So it stays allowed unless at least EXPECTED_MIN sightings of it were expected:
-//! the quest's sightings times its share of the characters within LEVEL_BAND levels of the quest.
-//! Races are weighed among characters of the allowed classes, classes among those of the allowed
-//! races, so a rare combination (Undead Paladins) is not taken for a race or class restriction.
-//! A faction none of whose races was seen is judged as a whole, never race by race. Characters are
+//! starting area. So it stays allowed unless at least EXPECTED_MIN sightings of it were expected
+//! from the characters within LEVEL_BAND levels of the quest: classes in the shares the races seen
+//! play them, races in the shares the classes seen are played by them, so a rare combination
+//! (Undead Paladins, Skyborne Shamans) is not taken for a race or class restriction. A faction none
+//! of whose races was seen is judged as a whole, never race by race. Characters are
 //! counted as distinct contributors, not sessions (see characters.rs).
 //!
 //! Below MIN_SIGHTINGS nothing is decided and the base data stays. When everything stays allowed,
@@ -117,46 +117,57 @@ pub struct CharacterRequirements {
 /// The races of each faction (QuestieDB ALL_ALLIANCE / ALL_HORDE for Forever).
 const FACTIONS: [[f64; 5]; 2] = [[1.0, 3.0, 4.0, 7.0, 95.0], [2.0, 5.0, 6.0, 8.0, 96.0]];
 
-/// TS `expectedSightings`: the sightings expected of races or classes, among the characters of
-/// the groups of the other kind that were seen.
-struct ExpectedSightings {
-    total: usize,
-    /// Group -> its characters among those of the other kind's seen groups.
-    characters: IndexMap<Num, usize>,
-    all_characters: usize,
+/// TS `expectedSightings`: the sightings expected of groups (races, or classes) by the sightings
+/// of the other kind. Each race seen with the quest is expected to bring every class in the share
+/// that race plays it, and each class seen every race in the share that class is played by it. So
+/// a class the races seen hardly play (Skyborne Shamans) is not expected, however common it is
+/// among other races.
+struct ExpectedSightings<'a> {
+    around: &'a CharacterCounts,
+    group_of: fn(&CharacterValue) -> Num,
+    other_of: fn(&CharacterValue) -> Num,
+    /// Group of the other kind -> its sightings.
+    seen_by_other: IndexMap<Num, usize>,
+    /// Group of the other kind -> its characters around the quest's level.
+    characters_by_other: IndexMap<Num, usize>,
 }
 
-impl ExpectedSightings {
+impl<'a> ExpectedSightings<'a> {
     fn new(
-        total: usize,
-        around: &CharacterCounts,
-        other_seen: &IndexSet<Num>,
+        sightings: &CharacterCounts,
+        around: &'a CharacterCounts,
         group_of: fn(&CharacterValue) -> Num,
         other_of: fn(&CharacterValue) -> Num,
-    ) -> ExpectedSightings {
-        let mut characters: IndexMap<Num, usize> = IndexMap::new();
-        let mut all_characters = 0;
+    ) -> ExpectedSightings<'a> {
+        let mut seen_by_other: IndexMap<Num, usize> = IndexMap::new();
+        for (key, &count) in sightings {
+            *seen_by_other.entry(other_of(key)).or_default() += count;
+        }
+        let mut characters_by_other: IndexMap<Num, usize> = IndexMap::new();
         for (key, &count) in around {
-            if !other_seen.contains(&other_of(key)) {
-                continue;
-            }
-            *characters.entry(group_of(key)).or_default() += count;
-            all_characters += count;
+            *characters_by_other.entry(other_of(key)).or_default() += count;
         }
         ExpectedSightings {
-            total,
-            characters,
-            all_characters,
+            around,
+            group_of,
+            other_of,
+            seen_by_other,
+            characters_by_other,
         }
     }
 
     /// The sightings expected of `groups` together.
     fn of(&self, groups: &[Num]) -> f64 {
-        if self.all_characters == 0 {
-            return 0.0;
+        let mut expected = 0.0;
+        for (key, &count) in self.around {
+            let other = (self.other_of)(key);
+            let Some(&seen) = self.seen_by_other.get(&other) else { continue };
+            if !groups.contains(&(self.group_of)(key)) {
+                continue;
+            }
+            expected += (seen as f64 * count as f64) / self.characters_by_other[&other] as f64;
         }
-        let characters: usize = groups.iter().map(|group| self.characters.get(group).copied().unwrap_or(0)).sum();
-        (self.total as f64 * characters as f64) / self.all_characters as f64
+        expected
     }
 }
 
@@ -220,9 +231,8 @@ pub fn merge_character_requirements(sightings: &CharacterCounts, population: &Ch
         seen_races.insert(race_of(key));
         seen_classes.insert(class_of(key));
     }
-    // Races are weighed among characters of the classes seen, classes among those of the races seen.
-    let expected_races = ExpectedSightings::new(total, &around, &seen_classes, race_of, class_of);
-    let expected_classes = ExpectedSightings::new(total, &around, &seen_races, class_of, race_of);
+    let expected_races = ExpectedSightings::new(sightings, &around, race_of, class_of);
+    let expected_classes = ExpectedSightings::new(sightings, &around, class_of, race_of);
     let races = allowed_groups(&seen_races, &race_universe, &expected_races, &FACTIONS);
     let classes = allowed_groups(&seen_classes, &class_universe, &expected_classes, &[]);
     // A race without a QuestieDB bit cannot be named in a mask: other characters of it are ignored,
@@ -380,6 +390,18 @@ mod tests {
         let few_horde = population(|race_id, _| if HORDE.contains(&race_id) { 5 } else { 100 });
         let alliance = sightings(&ALLIANCE, &[MAGE, PRIEST, WARRIOR], 2);
         assert_eq!(merge_character_requirements(&alliance, &few_horde, Some(10.0)).required_races, Some(0.0));
+    }
+
+    #[test]
+    fn weighs_each_class_by_the_races_seen_so_a_class_the_races_seen_hardly_play_is_not_expected() {
+        // A Skyborne Alliance quest with a few Human visitors: Skyborne play no Priests, Humans do.
+        let no_skyborne_priests = population(|race_id, class_id| if race_id == SKYBORNE_ALLIANCE && class_id == PRIEST { 0 } else { 100 });
+        let mut seen = sightings(&[SKYBORNE_ALLIANCE], &[MAGE, WARRIOR, PALADIN], 30);
+        seen.extend(sightings(&[HUMAN], &[MAGE], 2));
+        assert_eq!(
+            merge_character_requirements(&seen, &no_skyborne_priests, Some(10.0)).required_classes,
+            Some(0.0)
+        );
     }
 
     #[test]
