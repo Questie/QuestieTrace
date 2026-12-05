@@ -15,7 +15,8 @@ numbers behind them and when each becomes worth doing.
 
 ```sh
 cd tools/corrections-extractor-rs
-cargo run --release -- --trace-data ../../../trace-data
+cargo run --release -- --trace-data ../../../trace-packs   # a directory that holds packs/
+cargo run --release -- --trace-data ../../../trace-data    # or a trace-data JSON checkout
 ```
 
 | Option | Default | |
@@ -29,7 +30,14 @@ cargo run --release -- --trace-data ../../../trace-data
 
 The observations need about 50 KB of disk per submission (30 GB for 600k), plus room for one copy of the largest field while it is split into segments; each field's file is deleted once merged. Memory stays at a few GB whatever the size of the archive, except that one entity's observations are always merged together.
 
-Every run reads every submission: there is no incremental store. To work from the OVH bucket, sync it to a local directory first.
+Every run reads every submission: there is no incremental store. Every accepted submission is in `packs/` of the London archive bucket `intake-archive-bucket`. Mirror it with a personal read-only key, then pass the directory that holds `packs/`:
+
+```sh
+rclone sync ovhcloud-uk:intake-archive-bucket/packs ../../../trace-packs/packs \
+  --fast-list --size-only --transfers 8 --max-delete 50
+```
+
+The key, the rclone remote and why the sync compares sizes are in trace-intake's [docs/dataset.md](https://github.com/Questie/trace-intake/blob/ovh-migration/docs/dataset.md#packs). The first sync is about 425 GiB (2026-12-05); the compactor adds about one pack an hour.
 
 The output files are those of the TypeScript tool: `forever{Npc,Quest,Item,Object}Traces.lua`, `xpDB-traces.lua`, `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`, which is written last and marks a complete run.
 

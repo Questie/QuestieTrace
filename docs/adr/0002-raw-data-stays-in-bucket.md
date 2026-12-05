@@ -1,6 +1,8 @@
 # 0002: Raw submissions stay in the bucket
 
-Status: Accepted · 2026-11-09
+Status: Accepted · 2026-11-09 · superseded in part on 2026-12-04, see the note
+
+> **Since the switch to trace.questie.dev on 2026-12-03**, accepted submissions are packed into `packs/` of the London archive bucket `intake-archive-bucket`, which holds every accepted submission, Railway's included. `trace-intake-ovh` keeps only Railway's original JSON, and nothing is added to it, until it is retired. The Rust extractors read a local copy of `packs/` ([data flow](../data-flow.md)). The TypeScript extractor and the trace-analyzer still read `trace-intake-ovh` as described below, and need a pack source before it is retired.
 
 ## Context
 The local rclone mirror of the bucket reached 141 GB, and the disk ran low. Exports are cumulative, but deduplicating sessions would still leave about 60–95 GB. OVH charges nothing for downloads or API requests.
