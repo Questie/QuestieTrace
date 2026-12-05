@@ -870,14 +870,71 @@ pub struct ObjectiveSlot {
 }
 
 impl ObjectiveMatch {
-    pub fn slot(&self) -> ObjectiveSlot {
-        ObjectiveSlot {
+    /// The match's slot; None for a progress match whose NPC cannot be what the objective is about
+    /// (TS skips those in the merge, by their text and NPC name alone, so the fold drops them here).
+    pub fn slot(&self) -> Option<ObjectiveSlot> {
+        if self.progress && !plausible_progress_match(&self.text, &self.name) {
+            return None;
+        }
+        Some(ObjectiveSlot {
             kind: self.kind,
             index: self.index,
             id: Num(self.id),
             value: self.value.map(Num),
             icon: if self.progress { progress_icon(&self.text) } else { None },
-        }
+        })
+    }
+}
+
+/// Last words of an objective text that are the done action ("Kodos Tamed", "Lost One slain"):
+/// `/(ed|slain|awoken|...|struck)$/i`.
+const PARTICIPLE_ENDINGS: [&str; 19] = [
+    "ed", "slain", "awoken", "found", "met", "told", "fed", "taken", "given", "done", "seen", "beaten", "broken", "frozen", "stolen", "torn", "chosen",
+    "shown", "struck",
+];
+
+fn is_participle(word: &str) -> bool {
+    PARTICIPLE_ENDINGS
+        .iter()
+        .any(|ending| word.len() >= ending.len() && word.as_bytes()[word.len() - ending.len()..].eq_ignore_ascii_case(ending.as_bytes()))
+}
+
+/// The merge's words of a text: lower-case words of three or more letters, without stopwords, a
+/// possessive "'s" and a plural "s".
+fn merge_words(text: &str) -> Vec<String> {
+    WORD_SEPARATOR
+        .split(&text.to_lowercase())
+        .map(|word| word.strip_suffix("'s").unwrap_or(word))
+        .filter(|word| word.encode_utf16().count() >= 3 && !NAME_STOPWORDS.contains(word))
+        .map(|word| match word.strip_suffix('s') {
+            Some(singular) if word.encode_utf16().count() > 3 && !word.ends_with("ss") => singular.to_owned(),
+            _ => word.to_owned(),
+        })
+        .collect()
+}
+
+/// TS merge `plausibleProgressMatch`: whether the NPC a progress match names can be what the
+/// objective is about. The observer takes the NPC interacted with that shares most name words
+/// with the text, which can be one only standing near the real target ("Tarantula Egg destroyed"
+/// while a Greater Tarantula was targeted). So at least half of the NPC's name must be in the text,
+/// and in a text naming a thing and what was done to it ("<thing> <done>"), the thing's last word
+/// must be in the NPC's name.
+fn plausible_progress_match(text: &str, npc_name: &str) -> bool {
+    let name = js::trim(strip_objective_progress(text));
+    let text_words: HashSet<String> = merge_words(name).into_iter().collect();
+    let npc_words: HashSet<String> = merge_words(npc_name).into_iter().collect();
+    if npc_words.is_empty() {
+        return false;
+    }
+    let shared = npc_words.iter().filter(|word| text_words.contains(*word)).count();
+    if shared * 2 < npc_words.len() {
+        return false;
+    }
+    // `name.split(/\s+/)`: the name is trimmed, so no part is empty.
+    let parts: Vec<&str> = name.split(js::is_whitespace).filter(|part| !part.is_empty()).collect();
+    match parts.split_last() {
+        Some((done, thing)) if !thing.is_empty() && is_participle(done) => merge_words(&thing.join(" ")).last().is_some_and(|thing| npc_words.contains(thing)),
+        _ => true,
     }
 }
 
@@ -887,7 +944,7 @@ impl ObjectiveMatch {
 pub fn per_session(observations: Vec<Observation<Vec<ObjectiveMatch>>>) -> Vec<Observation<Vec<ObjectiveSlot>>> {
     let mut by_quest: IndexMap<i64, (Observation<()>, IndexSet<ObjectiveSlot>)> = IndexMap::new();
     for observation in observations {
-        let slots = observation.value.iter().map(ObjectiveMatch::slot);
+        let slots = observation.value.iter().filter_map(ObjectiveMatch::slot);
         let (_, seen) = by_quest
             .entry(observation.entity_id)
             .or_insert_with(|| (observation.clone().map(|_| ()), IndexSet::new()));
@@ -1619,7 +1676,7 @@ mod tests {
     fn obs(value: Vec<ObjectiveMatch>, t: f64, session: u32) -> Observation<Vec<ObjectiveSlot>> {
         Observation {
             entity_id: 33,
-            value: value.iter().map(ObjectiveMatch::slot).collect(),
+            value: value.iter().filter_map(ObjectiveMatch::slot).collect(),
             confidence: Confidence::Low,
             t,
             session: SessionId(session),
@@ -1643,18 +1700,61 @@ mod tests {
     #[test]
     fn gives_creatures_matched_by_progress_the_icon_of_their_objectives_text() {
         let cases = [
-            ("0/1 Report to Shari Stilwell in Brill", Some(CreatureIcon::Talk)),
-            ("0/1 Listen to Illaya", Some(CreatureIcon::Event)),
-            ("1/1 Veteran of the Third War met in Mount Hyjal", Some(CreatureIcon::Talk)),
-            ("0/1 Recieve Instructions from Randal Emerson", Some(CreatureIcon::Talk)),
-            ("0/1 Pinto Horse", Some(CreatureIcon::Interact)),
-            ("Poultice Delivered to Maruke: 0/1", Some(CreatureIcon::Interact)),
-            ("0/8 Scourge Invaders slain", None),
-            ("0/3 Destroy the Gnoll Tents", None),
+            ("0/1 Report to Shari Stilwell in Brill", "Shari Stilwell", Some(CreatureIcon::Talk)),
+            ("0/1 Listen to Illaya", "Illaya Amberwind", Some(CreatureIcon::Event)),
+            (
+                "1/1 Veteran of the Third War met in Mount Hyjal",
+                "Veteran of the Third War",
+                Some(CreatureIcon::Talk),
+            ),
+            ("0/1 Recieve Instructions from Randal Emerson", "Randal Emerson", Some(CreatureIcon::Talk)),
+            ("0/1 Pinto Horse", "Pinto", Some(CreatureIcon::Interact)),
+            ("Poultice Delivered to Maruke: 0/1", "Maruke", Some(CreatureIcon::Interact)),
+            ("0/8 Scourge Invaders slain", "Scourge Invader", None),
+            ("0/3 Destroy the Gnoll Tents", "Gnoll Tent", None),
         ];
-        for (text, icon) in cases {
-            let merged = merge(&[obs(vec![by_progress("Npc", text, 7.0, 0)], 1.0, 1)]);
+        for (text, npc, icon) in cases {
+            let merged = merge(&[obs(vec![by_progress(npc, text, 7.0, 0)], 1.0, 1)]);
             assert_eq!(merged.creature_icons, icon.map(|icon| (7.0, icon)).into_iter().collect::<Vec<_>>(), "{text}");
+        }
+    }
+
+    /// Whether a progress match of `text` to the NPC `npc` reaches the merged creatures.
+    fn progress_kept(text: &str, npc: &str) -> bool {
+        !merge(&[obs(vec![by_progress(npc, text, 7.0, 0)], 1.0, 1)]).creatures.is_empty()
+    }
+
+    #[test]
+    fn keeps_progress_matches_whose_npc_the_objective_is_about() {
+        let cases = [
+            ("0/1 Pinto Horse", "Pinto"),
+            ("0/5 Kodos Tamed", "Tamed Kodo"),
+            ("0/8 Deathguards motivated", "Deathguard Cyrus"),
+            ("0/10 Kobold Workers slain", "Kobold Worker"),
+            ("0/5 Rats captured", "Deeprun Rat"),
+            ("0/5 Peons Awoken", "Lazy Peon"),
+            ("0/1 Listen to Illaya", "Illaya Amberwind"),
+            ("0/1 Gauge Neeru Fireblade's reaction", "Neeru Fireblade"),
+            ("0/1 Report to Shari Stilwell in Brill", "Shari Stilwell"),
+            ("0/6 Lost One slain", "Lost One Muckdweller"),
+        ];
+        for (text, npc) in cases {
+            assert!(progress_kept(text, npc), "{text} matched to {npc}");
+        }
+    }
+
+    #[test]
+    fn drops_progress_matches_whose_npc_shares_too_little_of_the_objectives_name() {
+        let cases = [
+            ("0/8 Tarantula Egg destroyed", "Greater Tarantula"),
+            ("0/3 Twilight Ritual Circle destroyed", "Twilight Ritualist"),
+            ("0/1 Eastern pylon repaired", "Decrepit Pylon Protector"),
+            ("0/4 Portals Banished", "Demon Portal Guardian"),
+            ("0/7 Deviate Ravager slain", "Deviate Slayer"),
+            ("0/1 Twilight miner convinced", "Twilight Shadowmancer"),
+        ];
+        for (text, npc) in cases {
+            assert!(!progress_kept(text, npc), "{text} matched to {npc}");
         }
     }
 
@@ -1793,7 +1893,7 @@ mod tests {
         let quest_33: Vec<_> = observations
             .iter()
             .filter(|o| o.entity_id == 33)
-            .map(|o| o.clone().map(|m| m.iter().map(ObjectiveMatch::slot).collect()))
+            .map(|o| o.clone().map(|m| m.iter().filter_map(ObjectiveMatch::slot).collect()))
             .collect();
         assert_eq!(merge(&reduced[..1]), merge(&quest_33));
     }
