@@ -188,31 +188,43 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     let quest_factions = acc.quest_factions.finish()?.merge(merge_quest_factions)?;
     let required_races = required_races(&started_by, &non_npc_starter, &npc_reactions, &quest_factions);
 
-    let objective_count = acc.objective_count.aggregate();
-    // Objectives only count when every objective the API reports was matched to an id.
-    let quest_objectives: IndexMap<i64, objectives::QuestObjectivesValue> = acc
-        .objectives
-        .finish()?
-        .merge(objectives::merge)?
-        .into_iter()
-        .filter(|(id, value)| {
-            let matched = value.creatures.len() + value.objects.len() + value.items.len() + usize::from(value.reputation.is_some());
-            objective_count.get(id) == Some(&Num(matched as f64))
-        })
-        .collect();
-    // A triggerEnd taken from monster objectives credited without an NPC (medium confidence) is
-    // dropped for a quest whose every objective was matched to an id: no objective is left that
-    // could be such a credit, so the sessions behind it just never targeted the NPC they killed.
-    let trigger_end: IndexMap<i64, trigger_end::QuestTriggerEndValue> = acc
+    // Forever reveals a quest's objectives in stages: the highest count two sessions saw.
+    let objective_count = acc.objective_count.aggregate_highest();
+    let merged_objectives: IndexMap<i64, objectives::QuestObjectivesValue> = acc.objectives.finish()?.merge(objectives::merge)?;
+    // Each triggerEnd with the highest confidence of its observations; a merge that exports
+    // nothing leaves the quest out.
+    let merged_trigger_ends: IndexMap<i64, (trigger_end::QuestTriggerEndValue, Confidence)> = acc
         .trigger_end
         .finish()?
         .merge(|obs| {
             let confidence = obs.iter().map(|o| o.confidence).max().unwrap_or(Confidence::Low);
-            (trigger_end::merge(obs, zone_or_sort.get(&obs[0].entity_id).map(|zone| zone.0)), confidence)
+            trigger_end::merge(obs, zone_or_sort.get(&obs[0].entity_id).map(|zone| zone.0)).map(|value| (value, confidence))
         })?
         .into_iter()
-        .filter(|(id, (_, confidence))| *confidence != Confidence::Medium || !quest_objectives.contains_key(id))
-        .map(|(id, (value, _))| (id, value))
+        .filter_map(|(id, merged)| Some((id, merged?)))
+        .collect();
+    // A quest's objectives and triggerEnd are kept only when together they cover every objective
+    // the API reports. Event objectives are not counted by the API, so their triggerEnds (high and
+    // low confidence) are always kept. A triggerEnd of a credited monster objective (medium
+    // confidence) stands for exactly one objective: when the matched ids already cover every
+    // objective, its sessions just never targeted the NPC they killed; when more than one objective
+    // is left, the quest cannot be told completely, so neither is exported.
+    let is_credit = |id: &i64| merged_trigger_ends.get(id).is_some_and(|(_, confidence)| *confidence == Confidence::Medium);
+    let covers = |id: &i64, credit: bool| {
+        let matched = merged_objectives.get(id).map_or(0, |value| {
+            value.creatures.len() + value.objects.len() + value.items.len() + usize::from(value.reputation.is_some())
+        });
+        objective_count.get(id) == Some(&Num((matched + usize::from(credit)) as f64))
+    };
+    let quest_objectives: IndexMap<i64, objectives::QuestObjectivesValue> = merged_objectives
+        .iter()
+        .filter(|(id, _)| covers(id, false) || (is_credit(id) && covers(id, true)))
+        .map(|(&id, value)| (id, value.clone()))
+        .collect();
+    let trigger_end: IndexMap<i64, trigger_end::QuestTriggerEndValue> = merged_trigger_ends
+        .iter()
+        .filter(|(id, _)| !is_credit(id) || covers(id, true))
+        .map(|(&id, (value, _))| (id, value.clone()))
         .collect();
     // requiredLevel never exceeds questLevel.
     let required_level: IndexMap<i64, f64> = acc
@@ -631,9 +643,13 @@ mod tests {
         let matched = quest(vec![credit_session(1.0, vec![]), credit_session(1.0, vec![monster_slot(0, 299.0)])]);
         assert!(matched.contains("[questKeys.objectives] = {{{299}}},"), "{matched}");
         assert!(!matched.contains("questKeys.triggerEnd"), "{matched}");
-        // Another objective stays unmatched: the credit stays.
-        let partly = quest(vec![credit_session(2.0, vec![monster_slot(1, 299.0)])]);
-        assert!(partly.contains("[questKeys.triggerEnd] = {\"Defias Thug\""), "{partly}");
+        // Another objective is matched: with the credit they cover both, and both are exported.
+        let covered = quest(vec![credit_session(2.0, vec![monster_slot(1, 299.0)])]);
+        assert!(covered.contains("[questKeys.objectives] = {{{299}}},"), "{covered}");
+        assert!(covered.contains("[questKeys.triggerEnd] = {\"Defias Thug\""), "{covered}");
+        // Another objective stays unmatched: the quest cannot be told completely, so no credit.
+        let uncovered = quest(vec![credit_session(2.0, vec![])]);
+        assert!(!uncovered.contains("questKeys.triggerEnd"), "{uncovered}");
     }
 
     #[test]

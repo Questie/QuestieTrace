@@ -23,12 +23,17 @@ use crate::observers::quest::objectives::{monster_objective_names_npc, observed_
 use crate::probes::{locale_at, player_pos_at, player_zone_at, to_questie_map_position};
 use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use trace_data::stream::emulated_list;
 use trace_data::stream::{entry_t, entry_v, get_stream, param_keys};
 use trace_data::{KeyRef, Session, Value};
 
 const OBJECTIVES: &str = "C_QuestLog.GetQuestObjectives";
+
+/// A credited text counts as another objective when seen in at least 1 / MIN_OBJECTIVE_SHARE of
+/// the winner's samples.
+const MIN_OBJECTIVE_SHARE: usize = 5;
 
 /// TS `QuestTriggerEndValue`, JS shape `[text, {[zoneID]: [[x, y], ...]}]`.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,31 +81,43 @@ fn better_zone(zone: &ZoneTally, best: &ZoneTally, preferred_zone: Option<f64>) 
 /// 0. Only samples of the highest confidence count: event objectives seen completing beat
 ///    credited monster objectives, and both beat event objectives first seen already completed
 ///    (usually the login position).
-/// 1. Only samples with the text of the most recent sample count.
+/// 1. The text seen most often wins, ties going to the most recent sample. Credited monster
+///    objectives (medium confidence) are only exported when one objective was credited: with
+///    several, the single triggerEnd would leave the others out, so nothing is exported (None).
+///    Texts seen in fewer than a fifth of the winner's samples are typo variants, not other
+///    objectives. Only samples with the winning text count.
 /// 2. The zone is `preferred_zone` (the quest's zoneOrSort) when any sample observed it;
 ///    otherwise the zone with the most observations, then the most recent, then the lowest id.
 /// 3. Within that zone the most observed coordinate pair wins; ties go to the most recent.
-pub fn merge(observations: &[Observation<QuestTriggerEndValue>], preferred_zone: Option<f64>) -> QuestTriggerEndValue {
+pub fn merge(observations: &[Observation<QuestTriggerEndValue>], preferred_zone: Option<f64>) -> Option<QuestTriggerEndValue> {
     let confidence = observations.iter().map(|o| o.confidence).max().unwrap_or(Confidence::Low);
     let observations: Vec<&Observation<QuestTriggerEndValue>> = observations.iter().filter(|o| o.confidence == confidence).collect();
-    // The first of the latest observations, as `[...observations].sort((a, b) => b.t - a.t)`
-    // then `find` read it. A scan instead of the sort, so a NaN time cannot make it panic; JS
-    // leaves the order of NaN times to the engine.
-    let mut latest: Option<&Observation<QuestTriggerEndValue>> = None;
-    for &observation in observations.iter().filter(|o| !js::trim(&o.value.text).is_empty()) {
-        if latest.is_none_or(|l| observation.t > l.t) {
-            latest = Some(observation);
-        }
+    // Text -> (samples, latest t), in the order texts are first seen.
+    let mut texts: IndexMap<&str, (usize, f64)> = IndexMap::new();
+    for observation in observations.iter().filter(|o| !js::trim(&o.value.text).is_empty()) {
+        let tally = texts.entry(observation.value.text.as_str()).or_insert((0, 0.0));
+        tally.0 += 1;
+        tally.1 = js::max(&[tally.1, observation.t]);
     }
-    let Some(latest_text) = latest.map(|o| &o.value.text) else {
-        return QuestTriggerEndValue {
+    let mut ranked: Vec<(&str, (usize, f64))> = texts.into_iter().collect();
+    // `b.count - a.count || b.latestT - a.latestT`, stable; a NaN difference reads as equal.
+    ranked.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| (b.1 .1 - a.1 .1).partial_cmp(&0.0).unwrap_or(Ordering::Equal)));
+    let Some(&(winning_text, (winner_count, _))) = ranked.first() else {
+        return Some(QuestTriggerEndValue {
             text: String::new(),
             locations: Vec::new(),
-        };
+        });
     };
-    let without_location = || QuestTriggerEndValue {
-        text: latest_text.clone(),
-        locations: Vec::new(),
+    let other_objectives = ranked[1..].iter().any(|(_, (count, _))| count * MIN_OBJECTIVE_SHARE >= winner_count);
+    if confidence == Confidence::Medium && other_objectives {
+        return None;
+    }
+    let latest_text = &winning_text.to_owned();
+    let without_location = || {
+        Some(QuestTriggerEndValue {
+            text: latest_text.clone(),
+            locations: Vec::new(),
+        })
     };
 
     let mut zones: IndexMap<Num, ZoneTally> = IndexMap::new();
@@ -146,10 +163,10 @@ pub fn merge(observations: &[Observation<QuestTriggerEndValue>], preferred_zone:
     }
     let Some(best_coord) = best_coord else { return without_location() };
 
-    QuestTriggerEndValue {
+    Some(QuestTriggerEndValue {
         text: latest_text.clone(),
         locations: vec![(best_zone.id, vec![best_coord.position])],
-    }
+    })
 }
 
 pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
@@ -407,9 +424,45 @@ mod tests {
         }
     }
 
+    /// The merge of samples that export a triggerEnd.
+    fn merge_one(observations: &[Observation<QuestTriggerEndValue>], preferred_zone: Option<f64>) -> QuestTriggerEndValue {
+        merge(observations, preferred_zone).expect("a triggerEnd")
+    }
+
+    /// A credited monster objective's sample (medium confidence).
+    fn credit(text: &str, t: f64) -> Observation<QuestTriggerEndValue> {
+        Observation {
+            confidence: Confidence::Medium,
+            ..obs(value(text, &[(616.0, &[(62.96, 82.83)])]), t)
+        }
+    }
+
+    #[test]
+    fn merge_exports_nothing_when_several_objectives_of_the_quest_were_credited() {
+        let observations: Vec<_> = (0..5)
+            .flat_map(|t| {
+                [
+                    credit("Ruined Catapult reclaimed", t as f64),
+                    credit("Ruined Ballista reclaimed", t as f64 + 0.5),
+                ]
+            })
+            .collect();
+        assert_eq!(merge(&observations, None), None);
+    }
+
+    #[test]
+    fn merge_ignores_rare_variants_of_the_credited_text() {
+        let mut observations: Vec<_> = (0..10).map(|t| credit("Receive Instructions from Randal Emerson", t as f64)).collect();
+        observations.push(credit("Recieve Instructions from Randal Emerson", 20.0));
+        assert_eq!(
+            merge(&observations, None),
+            Some(value("Receive Instructions from Randal Emerson", &[(616.0, &[(62.96, 82.83)])]))
+        );
+    }
+
     #[test]
     fn merge_exports_exactly_one_zone_with_one_coordinate_pair() {
-        let merged = merge(
+        let merged = merge_one(
             &[
                 obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64), (57.0, 62.0)])]), 10.0),
                 // `{40: ..., 12: ...}` iterates zone 12 first in JS.
@@ -423,7 +476,7 @@ mod tests {
     #[test]
     fn merge_prefers_the_quests_zone_or_sort_zone_when_any_sample_observed_it() {
         // The preferred zone beats a zone with more and newer samples.
-        let merged = merge(
+        let merged = merge_one(
             &[
                 obs(value("Light the campfire", &[(12.0, &[(47.46, 62.18)])]), 10.0),
                 obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), 20.0),
@@ -437,7 +490,7 @@ mod tests {
 
     #[test]
     fn merge_falls_back_to_the_most_observed_zone_when_the_preferred_one_was_never_observed() {
-        let merged = merge(
+        let merged = merge_one(
             &[
                 obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), 10.0),
                 obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), 20.0),
@@ -454,17 +507,17 @@ mod tests {
         let later = obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), 20.0);
         // Equal counts: the more recent sample (zone 40) wins.
         assert_eq!(
-            merge(&[earlier.clone(), later], None),
+            merge_one(&[earlier.clone(), later], None),
             value("Light the campfire", &[(40.0, &[(56.11, 61.64)])])
         );
         // Equal counts and recency: the lowest zone id wins, whichever zone is met first.
         let same_time = obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), 10.0);
-        assert_eq!(merge(&[same_time, earlier], None), value("Light the campfire", &[(12.0, &[(30.0, 40.0)])]));
+        assert_eq!(merge_one(&[same_time, earlier], None), value("Light the campfire", &[(12.0, &[(30.0, 40.0)])]));
     }
 
     #[test]
     fn merge_picks_the_most_observed_coordinate_pair_within_the_winning_zone() {
-        let merged = merge(
+        let merged = merge_one(
             &[
                 obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), 10.0),
                 obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), 20.0),
@@ -485,12 +538,12 @@ mod tests {
             with(Confidence::Low, obs(value("Light the campfire", &[(12.0, &[(30.0, 40.0)])]), 30.0)),
             with(Confidence::Low, obs(value("Light the campfire", &[(12.0, &[(30.0, 40.0)])]), 40.0)),
         ];
-        assert_eq!(merge(&observations, None), value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]));
+        assert_eq!(merge_one(&observations, None), value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]));
     }
 
     #[test]
     fn merge_of_no_samples_has_no_location() {
-        assert_eq!(merge(&[], None), value("", &[]));
+        assert_eq!(merge_one(&[], None), value("", &[]));
     }
 
     /// A single-credit monster objective, as GetQuestObjectives returns it.

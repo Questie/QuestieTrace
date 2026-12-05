@@ -364,6 +364,35 @@ impl<T: Eq + Hash + crate::memory::HeapSize> ScalarSummary<T> {
 /// Sessions a value needs before it can win by being the newest.
 const NEWEST_MIN_SESSIONS: usize = 2;
 
+/// Sessions a value needs before it can win by being the highest.
+const HIGHEST_MIN_SESSIONS: usize = 2;
+
+impl ScalarSummary<Num> {
+    /// aggregate.ts `aggregateHighestScalarSummary`, for numbers that grow while an entity is
+    /// observed (a quest revealing its objectives in stages): the highest value seen in at least
+    /// [`HIGHEST_MIN_SESSIONS`] sessions with a server time wins, so a single odd sample cannot.
+    /// Without such a value, the default policy decides.
+    pub fn aggregate_highest(&self) -> IndexMap<i64, Num> {
+        self.entities
+            .iter()
+            .map(|(&id, groups)| {
+                let mut highest: Vec<&ScalarGroup<Num>> = groups.values().filter(|group| group.timed_session_count >= HIGHEST_MIN_SESSIONS).collect();
+                // `(a, b) => b.value - a.value`, stable.
+                highest.sort_by(|a, b| {
+                    let difference = b.value.0 - a.value.0;
+                    difference.partial_cmp(&0.0).unwrap_or(Ordering::Equal)
+                });
+                let winner = highest.first().copied().unwrap_or_else(|| {
+                    let mut all: Vec<&ScalarGroup<Num>> = groups.values().collect();
+                    all.sort_by(|a, b| default_order(a, b));
+                    all[0]
+                });
+                (id, winner.value)
+            })
+            .collect()
+    }
+}
+
 /// Sessions a name needs to count as a variant, and its share of the sessions of the best supported name.
 const VARIANT_MIN_SESSIONS: usize = 5;
 const VARIANT_MIN_SHARE: f64 = 0.25;
@@ -469,6 +498,31 @@ mod tests {
         let newer = sessions.add(Some(400.0));
         summary.add([obs(1, "New Name", Confidence::High, 1.0, newer)], &sessions);
         assert_eq!(summary.aggregate_newest()[&1], "New Name");
+    }
+
+    /// A quest revealing its objectives in stages: one, then two. The higher count wins once two
+    /// timed sessions saw it; seen in one, the default policy decides.
+    #[test]
+    fn the_highest_count_wins_only_with_two_timed_sessions() {
+        let mut sessions = Sessions::default();
+        let mut summary = ScalarSummary::default();
+        let count = |value: f64, session| Observation {
+            entity_id: 1,
+            value: Num(value),
+            confidence: Confidence::Low,
+            t: 1.0,
+            session,
+        };
+        for _ in 0..3 {
+            let session = sessions.add(Some(100.0));
+            summary.add([count(1.0, session), count(1.0, session)], &sessions);
+        }
+        let first = sessions.add(Some(200.0));
+        summary.add([count(2.0, first)], &sessions);
+        assert_eq!(summary.aggregate_highest()[&1], Num(1.0), "seen in one session only");
+        let second = sessions.add(Some(300.0));
+        summary.add([count(2.0, second)], &sessions);
+        assert_eq!(summary.aggregate_highest()[&1], Num(2.0));
     }
 
     /// Entity 1's values after one observation of each: (value, server time, t within its session).
