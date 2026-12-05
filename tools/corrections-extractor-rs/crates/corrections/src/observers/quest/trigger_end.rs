@@ -13,12 +13,13 @@
 //! (Blizzard uses invisible credit NPCs, e.g. "0/1 Pouch of Tomb Dust thrown into the sea behind
 //! Stromgarde"). Their name matches no NPC the player ever saw, so they are exported here too, at
 //! medium confidence. Only a single-credit objective (numRequired 1) that is seen turning
-//! finished counts: a first completed sample says nothing about where the player was.
+//! finished counts: a first completed sample says nothing about where the player was. Talk
+//! objectives ("Speak with X", "Elder X met") are matched to their NPC in objectives.rs instead.
 
 use crate::aggregate::Num;
 use crate::js;
 use crate::observation::{Confidence, Observation};
-use crate::observers::quest::objectives::{monster_objective_names_npc, observed_npc_names, strip_objective_progress};
+use crate::observers::quest::objectives::{monster_objective_names_npc, observed_npc_names, strip_objective_progress, talk_objective_icon, REDACTED_NAME};
 use crate::probes::{locale_at, player_pos_at, player_zone_at, to_questie_map_position};
 use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
@@ -201,7 +202,7 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
                         continue;
                     }
                     let name = js::trim(strip_objective_progress(text));
-                    if name.is_empty() || ends_with_whitespace_slain(name) {
+                    if !is_trigger_text(name) || ends_with_whitespace_slain(name) || talk_objective_icon(name).is_some() {
                         continue;
                     }
 
@@ -226,7 +227,7 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
                     continue;
                 }
                 let Some(finished) = objective.get("finished") else { continue };
-                let Some(text) = objective.get("text").and_then(Value::as_str).map(js::trim).filter(|text| !text.is_empty()) else {
+                let Some(text) = objective.get("text").and_then(Value::as_str).map(js::trim).filter(|text| is_trigger_text(text)) else {
                     continue;
                 };
 
@@ -247,6 +248,14 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
         }
     }
     observations
+}
+
+/// Texts with a redacted player name are not the objective's real text, and optional objectives
+/// (`/\(optional\)$/i`) are no trigger.
+fn is_trigger_text(text: &str) -> bool {
+    const OPTIONAL: &[u8] = b"(optional)";
+    let optional = text.len() >= OPTIONAL.len() && text.as_bytes()[text.len() - OPTIONAL.len()..].eq_ignore_ascii_case(OPTIONAL);
+    !text.is_empty() && !text.contains(REDACTED_NAME) && !optional
 }
 
 /// `/\sslain$/i.test(name)`: a kill objective, whose NPC is credited by killing it.
@@ -555,6 +564,42 @@ mod tests {
         functions["C_Map.GetBestMapForUnit"] = json!({ "player": stream([(0.0, json!(1436)), (8.0, Json::Null), (10.0, json!(1436))]) });
         let emitted: Vec<f64> = observed(functions).into_iter().map(|o| o.3).collect();
         assert_eq!(emitted, [10.0]);
+    }
+
+    #[test]
+    fn ignores_a_monster_objective_whose_name_matches_an_npc_the_mouse_was_over() {
+        let moused_over = json!({
+            "UnitGUID": { "mouseover": stream([(8.0, json!("Creature-0-5208-0-7-299-000123"))]) },
+            "UnitName": { "mouseover": stream([(8.0, packed(&[json!("Pouch thrown into the sea")]))]) },
+        });
+        assert_eq!(observed(pouch_session(None, moused_over)), []);
+    }
+
+    #[test]
+    fn ignores_talk_objectives() {
+        let objectives = stream([
+            (5.0, pouch_objective("0/1 Speak with the worker", false, 1)),
+            (10.0, pouch_objective("1/1 Speak with the worker", true, 1)),
+        ]);
+        assert_eq!(observed(pouch_session(Some(objectives), json!({}))), []);
+    }
+
+    #[test]
+    fn ignores_objectives_with_a_redacted_player_name_or_that_are_optional() {
+        for text in ["Listen to Rathiril <name>", "Learn more about Aeonas from Katherine (Optional)"] {
+            let sample = |progress: u8, finished: bool| {
+                json!([
+                    { "type": "event", "text": text, "finished": finished },
+                    { "type": "monster", "text": format!("{progress}/1 {text}"), "finished": finished, "numRequired": 1 },
+                ])
+            };
+            let functions = json!({
+                "C_QuestLog.GetQuestObjectives": { "33": stream([(5.0, sample(0, false)), (10.0, sample(1, true))]) },
+                "C_Map.GetBestMapForUnit": { "player": stream([(0.0, json!(1436))]) },
+                "C_Map.GetPlayerMapPosition": { "player": stream([(0.0, json!({ "x": 0.5, "y": 0.5 }))]) },
+            });
+            assert_eq!(observed(functions), [], "{text}");
+        }
     }
 
     #[test]
