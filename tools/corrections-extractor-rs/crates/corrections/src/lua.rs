@@ -228,18 +228,21 @@ pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record
     lines.join("\n")
 }
 
-/// Quest objectives: a positional `{creatureObj, objectObj, itemObj}` table with each id in
-/// its own table; missing positions are nil and trailing ones are dropped.
+/// Quest objectives: a positional `{creatureObj, objectObj, itemObj, reputationObj}` table with
+/// each id in its own table; missing positions are nil and trailing ones are dropped. Position 4
+/// (reputation) is a single `{faction, value}` pair, not a list of ids.
 fn render_objectives(entries: &[(String, Js)]) -> String {
     let position = |index: &str| -> Option<&Js> { entries.iter().find(|(k, _)| k == index).map(|(_, v)| v).filter(|v| !matches!(v, Js::Null)) };
-    let mut positions: Vec<Option<&Js>> = vec![position("1"), position("2"), position("3")];
+    let mut positions: Vec<Option<&Js>> = vec![position("1"), position("2"), position("3"), position("4")];
     while positions.len() > 1 && positions.last().is_some_and(Option::is_none) {
         positions.pop();
     }
     let rendered: Vec<String> = positions
         .into_iter()
-        .map(|p| match p {
+        .enumerate()
+        .map(|(index, p)| match p {
             None => "nil".into(),
+            Some(Js::Array(pair)) if index == 3 => format!("{{{}}}", pair.iter().map(lua_value).collect::<Vec<_>>().join(",")),
             Some(Js::Array(ids)) => format!("{{{}}}", ids.iter().map(|id| format!("{{{}}}", lua_value(id))).collect::<Vec<_>>().join(",")),
             Some(other) => lua_value(other),
         })
@@ -497,6 +500,10 @@ mod tests {
         assert!(quest_lua(&[(207, objectives(vec![("1", &[2005.0, 2006.0])]))]).contains("[questKeys.objectives] = {{{2005},{2006}}},"));
         assert!(quest_lua(&[(38, objectives(vec![("2", &[729.0])]))]).contains("[questKeys.objectives] = {nil,{{729}}},"));
         assert!(quest_lua(&[(12, objectives(vec![("2", &[589.0]), ("1", &[504.0, 95.0])]))]).contains("[questKeys.objectives] = {{{504},{95}},{{589}}},"));
+        // A reputation objective is a single {faction, value} pair, also behind leading nils.
+        assert!(quest_lua(&[(92743, objectives(vec![("3", &[254392.0]), ("4", &[93.0, 3000.0])]))])
+            .contains("[questKeys.objectives] = {nil,nil,{{254392}},{93,3000}},"));
+        assert!(quest_lua(&[(1, objectives(vec![("4", &[93.0, 3000.0])]))]).contains("[questKeys.objectives] = {nil,nil,nil,{93,3000}},"));
     }
 
     #[test]
