@@ -162,8 +162,10 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
         if !quest_id.is_finite() {
             continue;
         }
-        // Objective text -> finished state of its previous positioned sample. Repeated completed
-        // samples are stale re-reads, not completions, so only the transition emits.
+        // Objective text -> finished state of its previous sample. Repeated completed samples are
+        // stale re-reads, not completions, so only the transition emits. A sample without a
+        // position only records an unfinished state: a completion in it is left for the next
+        // positioned sample to emit.
         let mut previous_finished: FxHashMap<String, bool> = FxHashMap::default();
         let mut previous_monster_finished: FxHashMap<String, bool> = FxHashMap::default();
         let mut npc_names: Option<HashSet<String>> = None;
@@ -173,8 +175,18 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
             if locale_at(session, t).is_some_and(|locale| locale != "enUS") {
                 continue;
             }
-            let (Some(zone_id), Some(position)) = (player_zone_at(session, t), player_pos_at(session, t)) else {
-                continue;
+            let located = match (player_zone_at(session, t), player_pos_at(session, t)) {
+                (Some(zone_id), Some(position)) => Some((zone_id, position)),
+                _ => None,
+            };
+            let observation = |text: &str, confidence: Confidence| {
+                let (zone_id, position) = located.expect("only positioned samples emit");
+                let questie = to_questie_map_position(position);
+                let value = QuestTriggerEndValue {
+                    text: text.to_owned(),
+                    locations: vec![(zone_id + 0.0, vec![(questie.x, questie.y)])],
+                };
+                Observation::new(quest_id as i64, value, confidence, t)
             };
 
             let objectives = emulated_list(entry_v(entry)).unwrap_or_default();
@@ -192,6 +204,9 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
                     }
 
                     let finished = finished.as_bool() == Some(true);
+                    if finished && located.is_none() {
+                        continue;
+                    }
                     let was_finished = previous_monster_finished.insert(name.to_owned(), finished);
                     if !finished || was_finished != Some(false) {
                         continue;
@@ -202,12 +217,7 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
                         continue;
                     }
 
-                    let questie = to_questie_map_position(position);
-                    let value = QuestTriggerEndValue {
-                        text: name.to_owned(),
-                        locations: vec![(zone_id + 0.0, vec![(questie.x, questie.y)])],
-                    };
-                    observations.push(Observation::new(quest_id as i64, value, Confidence::Medium, t));
+                    observations.push(observation(name, Confidence::Medium));
                     continue;
                 }
                 if objective.get("type").and_then(Value::as_str) != Some("event") {
@@ -219,6 +229,9 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
                 };
 
                 let finished = finished.as_bool() == Some(true);
+                if finished && located.is_none() {
+                    continue;
+                }
                 let was_finished = previous_finished.insert(text.to_owned(), finished);
                 // Emit on the incomplete->complete transition, or on the first completed sample
                 // when the objective was never seen incomplete (e.g. the trace starts after it).
@@ -226,13 +239,8 @@ pub fn observe(session: &Session) -> Vec<Observation<QuestTriggerEndValue>> {
                     continue;
                 }
 
-                let questie = to_questie_map_position(position);
-                let value = QuestTriggerEndValue {
-                    text: text.to_owned(),
-                    locations: vec![(zone_id + 0.0, vec![(questie.x, questie.y)])],
-                };
                 let confidence = if was_finished == Some(false) { Confidence::High } else { Confidence::Low };
-                observations.push(Observation::new(quest_id as i64, value, confidence, t));
+                observations.push(observation(text, confidence));
             }
         }
     }
@@ -351,11 +359,11 @@ mod tests {
     }
 
     #[test]
-    fn tracks_each_objective_independently_and_skips_samples_without_a_position() {
+    fn tracks_each_objective_independently_and_remembers_the_state_of_samples_without_a_position() {
         let functions = json!({
             "C_QuestLog.GetQuestObjectives": { "33": stream([
-                // No position at t=5: the incomplete state is not remembered, so the completed
-                // sample at t=10 is a first sighting and emits.
+                // No position at t=5: nothing is emitted there, but the incomplete state is
+                // remembered, so the sample at t=10 is a transition.
                 (5.0, event_objective("Unpositioned", false)),
                 (10.0, event_objective("Unpositioned", true)),
                 // Another objective reaching completion in the same stream.
@@ -372,7 +380,7 @@ mod tests {
         assert_eq!(
             observed(functions),
             [
-                (33, value("Unpositioned", &[(40.0, &[(30.0, 40.0)])]), Confidence::Low, 10.0),
+                (33, value("Unpositioned", &[(40.0, &[(30.0, 40.0)])]), Confidence::High, 10.0),
                 (33, value("Light the beacon", &[(40.0, &[(60.0, 70.0)])]), Confidence::High, 20.0),
             ]
         );
@@ -524,6 +532,27 @@ mod tests {
         ]);
         let texts: Vec<String> = observed(pouch_session(Some(objectives), json!({}))).into_iter().map(|o| o.1.text).collect();
         assert_eq!(texts, ["Pouch thrown into the sea"]);
+    }
+
+    #[test]
+    fn remembers_the_unfinished_state_of_a_monster_sample_without_a_position() {
+        let mut functions = pouch_session(None, json!({}));
+        functions["C_Map.GetPlayerMapPosition"] = json!({ "player": stream([(10.0, json!({ "x": 0.1548, "y": 0.7044 }))]) });
+        let emitted: Vec<(f64, Confidence)> = observed(functions).into_iter().map(|o| (o.3, o.2)).collect();
+        assert_eq!(emitted, [(10.0, Confidence::Medium)]);
+    }
+
+    #[test]
+    fn emits_a_completion_first_sampled_without_a_position_at_the_next_positioned_sample() {
+        let objectives = stream([
+            (5.0, pouch_objective("0/1 Pouch thrown into the sea", false, 1)),
+            (8.0, pouch_objective("1/1 Pouch thrown into the sea", true, 1)),
+            (10.0, pouch_objective("1/1 Pouch thrown into the sea", true, 1)),
+        ]);
+        let mut functions = pouch_session(Some(objectives), json!({}));
+        functions["C_Map.GetBestMapForUnit"] = json!({ "player": stream([(0.0, json!(1436)), (8.0, Json::Null), (10.0, json!(1436))]) });
+        let emitted: Vec<f64> = observed(functions).into_iter().map(|o| o.3).collect();
+        assert_eq!(emitted, [10.0]);
     }
 
     #[test]
