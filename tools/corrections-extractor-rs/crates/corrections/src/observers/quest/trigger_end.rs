@@ -19,12 +19,13 @@
 use crate::aggregate::Num;
 use crate::js;
 use crate::observation::{Confidence, Observation};
+use crate::observers::npc::zone_sizes::zone_size_yards;
 use crate::observers::quest::objectives::{monster_objective_names_npc, observed_npc_names, strip_objective_progress, talk_objective_icon, REDACTED_NAME};
 use crate::probes::{locale_at, player_pos_at, player_zone_at, to_questie_map_position};
 use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use trace_data::stream::emulated_list;
 use trace_data::stream::{entry_t, entry_v, get_stream, param_keys};
 use trace_data::{KeyRef, Session, Value};
@@ -56,6 +57,52 @@ struct ZoneTally {
     latest_t: f64,
     /// Keyed like TS's `${x},${y}`: String(n) tells numbers apart exactly as Num does.
     coords: IndexMap<(Num, Num), CoordTally>,
+}
+
+/// Completions closer than this many yards to a position count towards its density. Positions are
+/// recorded where the player stood when the objective completed, which scatters them around the
+/// spot.
+const CLUSTER_RADIUS_YARDS: f64 = 30.0;
+/// Zones without a known size use this many yards per map unit (as for NPC spawns).
+const FALLBACK_YARDS_PER_UNIT: f64 = 40.0;
+
+/// TS `densestPosition`: the position with the most completions within CLUSTER_RADIUS_YARDS,
+/// itself included: the centre of where most players completed the objective. The most repeated
+/// exact position is no such centre: with many completions, nearly every position is unique. Ties
+/// break to the most recent sample.
+fn densest_position(coords: &IndexMap<(Num, Num), CoordTally>, zone_id: f64) -> Option<&CoordTally> {
+    let (yards_per_x, yards_per_y) = zone_size_yards(zone_id).map_or((FALLBACK_YARDS_PER_UNIT, FALLBACK_YARDS_PER_UNIT), |[x, y]| (x / 100.0, y / 100.0));
+    let points: Vec<(&CoordTally, f64, f64)> = coords
+        .values()
+        .map(|coord| (coord, coord.position.0 * yards_per_x, coord.position.1 * yards_per_y))
+        .collect();
+    // A grid of radius-sized cells: a position's neighbours are in its own and the 8 adjacent
+    // cells. Cells are keyed by their floored coordinates as numbers, as TS keys them by their
+    // strings (NaN and Infinity included).
+    let cell_of = |value: f64| (value / CLUSTER_RADIUS_YARDS).floor();
+    let mut grid: HashMap<(Num, Num), Vec<usize>> = HashMap::new();
+    for (index, &(_, x, y)) in points.iter().enumerate() {
+        grid.entry((Num(cell_of(x)), Num(cell_of(y)))).or_default().push(index);
+    }
+
+    let mut best: Option<(&CoordTally, usize)> = None;
+    for &(coord, x, y) in &points {
+        let mut density = 0;
+        for dx in [-1.0, 0.0, 1.0] {
+            for dy in [-1.0, 0.0, 1.0] {
+                for &other in grid.get(&(Num(cell_of(x) + dx), Num(cell_of(y) + dy))).into_iter().flatten() {
+                    let (other_coord, other_x, other_y) = points[other];
+                    if js::hypot(other_x - x, other_y - y) <= CLUSTER_RADIUS_YARDS {
+                        density += other_coord.count;
+                    }
+                }
+            }
+        }
+        if best.is_none_or(|(best, best_density)| density > best_density || (density == best_density && coord.latest_t > best.latest_t)) {
+            best = Some((coord, density));
+        }
+    }
+    best.map(|(coord, _)| coord)
 }
 
 /// Zone selection: the preferred zone wins; then more observations, more recent, lower id.
@@ -155,13 +202,9 @@ pub fn merge(observations: &[Observation<QuestTriggerEndValue>], preferred_zone:
     }
     let Some(best_zone) = best_zone else { return without_location() };
 
-    let mut best_coord: Option<&CoordTally> = None;
-    for coord in best_zone.coords.values() {
-        if best_coord.is_none_or(|best| coord.count > best.count || (coord.count == best.count && coord.latest_t > best.latest_t)) {
-            best_coord = Some(coord);
-        }
-    }
-    let Some(best_coord) = best_coord else { return without_location() };
+    let Some(best_coord) = densest_position(&best_zone.coords, best_zone.id) else {
+        return without_location();
+    };
 
     Some(QuestTriggerEndValue {
         text: latest_text.clone(),
@@ -516,17 +559,36 @@ mod tests {
     }
 
     #[test]
-    fn merge_picks_the_most_observed_coordinate_pair_within_the_winning_zone() {
-        let merged = merge_one(
-            &[
-                obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), 10.0),
-                obs(value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]), 20.0),
-                // The most recent pair loses to the most observed one.
-                obs(value("Light the campfire", &[(40.0, &[(57.0, 62.0)])]), 30.0),
-            ],
-            None,
+    fn merge_picks_the_position_most_other_completions_are_close_to_not_the_most_repeated_pair() {
+        // Westfall (zone 40) is 35 yards per map unit: 56.5,61.6 is within 30 yards of both other
+        // spread points, which are 35 yards apart; the repeated pair is far away.
+        let at = |x: f64, y: f64, t: f64| obs(value("Light the campfire", &[(40.0, &[(x, y)])]), t);
+        let observations = [
+            at(56.0, 61.6, 1.0),
+            at(56.5, 61.6, 2.0),
+            at(57.0, 61.6, 3.0),
+            at(70.0, 20.0, 4.0),
+            at(70.0, 20.0, 5.0),
+        ];
+        assert_eq!(merge_one(&observations, None), value("Light the campfire", &[(40.0, &[(56.5, 61.6)])]));
+    }
+
+    #[test]
+    fn merge_measures_the_distance_between_completions_in_the_zones_yards() {
+        // 0.8 map units are 28 yards in Westfall (35 per unit), close enough to count, though 32
+        // at the 40 yards per unit of a zone without a known size.
+        let at = |x: f64, y: f64, t: f64| obs(value("Light the campfire", &[(40.0, &[(x, y)])]), t);
+        let observations = [at(56.0, 61.6, 1.0), at(56.8, 61.6, 2.0), at(70.0, 20.0, 3.0)];
+        assert_eq!(merge_one(&observations, None), value("Light the campfire", &[(40.0, &[(56.8, 61.6)])]));
+    }
+
+    #[test]
+    fn merge_breaks_ties_between_equally_dense_positions_by_the_most_recent_sample() {
+        let at = |x: f64, y: f64, t: f64| obs(value("Light the campfire", &[(40.0, &[(x, y)])]), t);
+        assert_eq!(
+            merge_one(&[at(10.0, 10.0, 1.0), at(80.0, 80.0, 2.0)], None),
+            value("Light the campfire", &[(40.0, &[(80.0, 80.0)])])
         );
-        assert_eq!(merged, value("Light the campfire", &[(40.0, &[(56.11, 61.64)])]));
     }
 
     #[test]
