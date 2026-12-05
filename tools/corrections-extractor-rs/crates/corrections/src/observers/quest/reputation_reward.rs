@@ -22,9 +22,11 @@
 //!   and spills over from the same decided reward in at least MIN_AMOUNT_SHARE of its turn-ins;
 //!   its amount is that reward / 4, unrounded.
 //! - A faction is kept when it shows up in at least half of the quest's turn-ins with
-//!   reputation, in at least MIN_SESSIONS sessions, and exactly one amount is seen in at least
-//!   MIN_SESSIONS sessions and covers at least MIN_AMOUNT_SHARE of those sessions; with two such
-//!   amounts it is ambiguous and skipped.
+//!   reputation and one amount, seen in at least MIN_SESSIONS sessions, covers at least
+//!   MIN_AMOUNT_SHARE of the sessions not counted as bonuses. Amounts of the same sign and up to
+//!   MAX_BONUS_FACTOR times its size are rested/event bonuses, so a gain or loss of that size is
+//!   never counted against it. Lower amounts (e.g. cut off at a reputation cap) still count
+//!   against it.
 //! - Turn-ins without any change are ignored: every faction was capped.
 //! - A quest is dropped when both Alliance and Horde turned it in and their results differ,
 //!   including when one side has too little data to decide.
@@ -138,6 +140,15 @@ const MIN_AMOUNT_SHARE: f64 = 0.8;
 const MIN_PRESENCE_SHARE: f64 = 0.5;
 const SPILLOVER_RATIO: f64 = 4.0;
 const SPILLOVER_TOLERANCE: f64 = 1.0;
+const MAX_BONUS_FACTOR: f64 = 1.1;
+
+/// Whether an amount is the base amount raised by a bonus, which never lowers a gain or a loss.
+fn is_bonus(amount: f64, base: f64) -> bool {
+    if js::sign(amount) != js::sign(base) {
+        return false;
+    }
+    amount.abs() > base.abs() && amount.abs() <= base.abs() * MAX_BONUS_FACTOR
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum FactionApi {
@@ -433,17 +444,36 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
         if (turn_ins_by_faction[faction_id] as f64) < presence_needed {
             continue;
         }
-        let all_sessions: HashSet<SessionId> = amounts.values().flatten().copied().collect();
-        if all_sessions.len() < MIN_SESSIONS {
-            continue;
-        }
-        let mut qualifying = amounts
+        let supported: IndexMap<Num, &IndexSet<SessionId>> = amounts
             .iter()
-            .filter(|(_, sessions)| sessions.len() >= MIN_SESSIONS && sessions.len() as f64 >= all_sessions.len() as f64 * MIN_AMOUNT_SHARE);
-        let (Some((amount, _)), None) = (qualifying.next(), qualifying.next()) else {
+            .filter(|(_, sessions)| sessions.len() >= MIN_SESSIONS)
+            .map(|(amount, sessions)| (*amount, sessions))
+            .collect();
+        let Some((&most_common, _)) = first_largest(&supported, |sessions| sessions.len()) else {
             continue;
         };
-        rewards.push((faction_id.0, amount.0));
+        // When bonuses were more common than the base, the most common amount is a bonus of a
+        // smaller one: the first of the smallest, as a stable sort by size puts first.
+        let mut base: Option<f64> = None;
+        for amount in supported
+            .keys()
+            .map(|amount| amount.0)
+            .filter(|&amount| amount == most_common.0 || is_bonus(most_common.0, amount))
+        {
+            if base.is_none_or(|base| amount.abs() < base.abs()) {
+                base = Some(amount);
+            }
+        }
+        let base = base.expect("the most common amount is its own candidate");
+        let counted_sessions: usize = amounts
+            .iter()
+            .filter(|(amount, _)| !is_bonus(amount.0, base))
+            .map(|(_, sessions)| sessions.len())
+            .sum();
+        if (amounts.get(&Num(base)).map_or(0, IndexSet::len) as f64) < counted_sessions as f64 * MIN_AMOUNT_SHARE {
+            continue;
+        }
+        rewards.push((faction_id.0, base));
     }
 
     let decided: HashMap<Num, f64> = rewards.iter().map(|&(faction_id, amount)| (Num(faction_id), amount)).collect();
@@ -904,9 +934,78 @@ mod tests {
     #[test]
     fn merge_drops_a_faction_when_two_amounts_both_reach_the_session_thresholds() {
         let observations: Vec<_> = (1..=3)
-            .flat_map(|session| [vote(session, H, [(68.0, 100.0)], []), vote(session, H, [(68.0, 110.0)], [])])
+            .flat_map(|session| [vote(session, H, [(68.0, 100.0)], []), vote(session, H, [(68.0, 150.0)], [])])
             .collect();
         assert_eq!(merge(&observations), None);
+    }
+
+    #[test]
+    fn merge_drops_a_faction_when_two_amounts_are_seen_equally_often() {
+        let observations = [
+            vote(1, H, [(68.0, 100.0)], []),
+            vote(2, H, [(68.0, 100.0)], []),
+            vote(3, H, [(68.0, 50.0)], []),
+            vote(4, H, [(68.0, 50.0)], []),
+        ];
+        assert_eq!(merge(&observations), None);
+    }
+
+    #[test]
+    fn merge_ignores_bonus_amounts_up_to_10_percent_above_the_most_common_amount_however_many_there_are() {
+        let mut observations: Vec<_> = (1..=3).map(|session| vote(session, A, [(2779.0, 50.0)], [])).collect();
+        for (session, amount) in [(4, 55.0), (5, 55.0), (6, 51.0), (7, 54.0)] {
+            observations.push(vote(session, A, [(2779.0, amount)], []));
+        }
+        assert_eq!(merge(&observations), Some(vec![(2779.0, 50.0)]));
+    }
+
+    #[test]
+    fn merge_returns_the_base_amount_when_its_bonus_amount_is_seen_more_often() {
+        let mut observations: Vec<_> = (1..=5).map(|session| vote(session, H, [(68.0, 110.0)], [])).collect();
+        observations.extend([vote(6, H, [(68.0, 100.0)], []), vote(7, H, [(68.0, 100.0)], [])]);
+        assert_eq!(merge(&observations), Some(vec![(68.0, 100.0)]));
+    }
+
+    #[test]
+    fn merge_counts_lower_amounts_against_the_base_amount_next_to_bonus_amounts() {
+        let mut observations: Vec<_> = (1..=3).map(|session| vote(session, H, [(68.0, 50.0)], [])).collect();
+        observations.extend((4..=7).map(|session| vote(session, H, [(68.0, 55.0)], [])));
+        observations.push(vote(8, H, [(68.0, 40.0)], []));
+        assert_eq!(merge(&observations), None);
+    }
+
+    #[test]
+    fn merge_ignores_bonus_amounts_of_a_reputation_loss() {
+        let mut observations: Vec<_> = (1..=3).map(|session| vote(session, H, [(87.0, -100.0)], [])).collect();
+        observations.extend([vote(4, H, [(87.0, -110.0)], []), vote(5, H, [(87.0, -105.0)], [])]);
+        assert_eq!(merge(&observations), Some(vec![(87.0, -100.0)]));
+    }
+
+    #[test]
+    fn merge_counts_amounts_more_than_10_percent_above_the_most_common_one_against_it() {
+        let losses = [
+            vote(1, H, [(87.0, -100.0)], []),
+            vote(2, H, [(87.0, -100.0)], []),
+            vote(3, H, [(87.0, -111.0)], []),
+        ];
+        assert_eq!(merge(&losses), None);
+        let gains = [
+            vote(1, H, [(68.0, 100.0)], []),
+            vote(2, H, [(68.0, 100.0)], []),
+            vote(3, H, [(68.0, 111.0)], []),
+        ];
+        assert_eq!(merge(&gains), None);
+    }
+
+    #[test]
+    fn merge_keeps_a_reputation_gain_and_loss_of_the_same_quest_together() {
+        let observations = [
+            vote(1, H, [(92.0, -5000.0), (93.0, 1000.0)], []),
+            vote(2, H, [(92.0, -5000.0), (93.0, 1000.0)], []),
+            vote(3, A, [(92.0, -5000.0), (93.0, 1000.0)], []),
+            vote(4, A, [(92.0, -5000.0), (93.0, 1000.0)], []),
+        ];
+        assert_eq!(merge(&observations), Some(vec![(92.0, -5000.0), (93.0, 1000.0)]));
     }
 
     #[test]
