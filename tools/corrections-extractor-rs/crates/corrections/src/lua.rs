@@ -202,6 +202,10 @@ pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record
     lines.extend(header.lines());
     lines.push(format!("function {module}:Load()"));
     lines.push(format!("    local {keys_local} = QuestieDB.{keys_local}"));
+    if keys_local == "questKeys" {
+        lines.push("    local raceIDs = QuestieDB.raceKeys".into());
+        lines.push("    local classIDs = QuestieDB.classKeys".into());
+    }
     lines.push(String::new());
     lines.push("    return {".into());
     lines.extend(render_records(records, keys_local, questie_field_name, &HashMap::new()));
@@ -287,6 +291,8 @@ fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&s
                     Some(rendered) => rendered,
                     None => continue,
                 },
+                ("requiredRaces", Js::Num(mask)) => render_mask(*mask, "raceIDs", &RACE_NAMES, &RACE_GROUPS),
+                ("requiredClasses", Js::Num(mask)) => render_mask(*mask, "classIDs", &CLASS_NAMES, &[(0.0, "NONE")]),
                 _ => lua_value(value),
             };
             lines.push(format!("            [{keys_local}.{}] = {rendered},", field_name(field)));
@@ -294,6 +300,64 @@ fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&s
         lines.push("        },".into());
     }
     lines
+}
+
+/// QuestieDB.raceKeys of Forever (src/corrections/enum/expansions.lua), by mask bit.
+const RACE_NAMES: [(f64, &str); 11] = [
+    (1.0, "HUMAN"),
+    (2.0, "ORC"),
+    (4.0, "DWARF"),
+    (8.0, "NIGHT_ELF"),
+    (16.0, "UNDEAD"),
+    (32.0, "TAUREN"),
+    (64.0, "GNOME"),
+    (128.0, "TROLL"),
+    (256.0, "GOBLIN"),
+    (4294967296.0, "SKYBORNE_ALLIANCE"),
+    (8589934592.0, "SKYBORNE_HORDE"),
+];
+/// Race masks QuestieDB names as a whole.
+const RACE_GROUPS: [(f64, &str); 3] = [
+    (0.0, "NONE"),
+    (1.0 + 4.0 + 8.0 + 64.0 + 4294967296.0, "ALL_ALLIANCE"),
+    (2.0 + 16.0 + 32.0 + 128.0 + 8589934592.0, "ALL_HORDE"),
+];
+/// QuestieDB.classKeys of Forever, by mask bit.
+const CLASS_NAMES: [(f64, &str); 11] = [
+    (1.0, "WARRIOR"),
+    (2.0, "PALADIN"),
+    (4.0, "HUNTER"),
+    (8.0, "ROGUE"),
+    (16.0, "PRIEST"),
+    (32.0, "DEATH_KNIGHT"),
+    (64.0, "SHAMAN"),
+    (128.0, "MAGE"),
+    (256.0, "WARLOCK"),
+    (512.0, "MONK"),
+    (1024.0, "DRUID"),
+];
+
+/// corrections-writer.ts `renderMask`: a race or class mask as a sum of QuestieDB's names
+/// ("raceIDs.SKYBORNE_ALLIANCE + raceIDs.SKYBORNE_HORDE"), as manual corrections write them; bits
+/// without a name stay a number in the sum.
+fn render_mask(mask: f64, table: &str, names: &[(f64, &str)], groups: &[(f64, &str)]) -> String {
+    if let Some((_, group)) = groups.iter().find(|&&(group_mask, _)| group_mask == mask) {
+        return format!("{table}.{group}");
+    }
+    let mut parts = Vec::new();
+    let mut rest = mask;
+    for &(bit, name) in names {
+        // `Math.floor(rest / bit) % 2 !== 1`
+        if (rest / bit).floor() % 2.0 != 1.0 {
+            continue;
+        }
+        parts.push(format!("{table}.{name}"));
+        rest -= bit;
+    }
+    if rest > 0.0 {
+        parts.push(format_number(rest));
+    }
+    parts.join(" + ")
 }
 
 /// Quest objectives: a positional `{creatureObj, objectObj, itemObj, reputationObj,
@@ -610,6 +674,51 @@ mod tests {
             &names,
         );
         assert_eq!(lua.matches("[94212] = { -- Craftsman's Writ - Copper Bars not a line\n").count(), 2, "{lua}");
+    }
+
+    // describe("required races and classes")
+
+    fn requirements_lua(required_races: f64, required_classes: f64) -> String {
+        quest_lua(&[(
+            1,
+            record(vec![("requiredRaces", Js::Num(required_races)), ("requiredClasses", Js::Num(required_classes))]),
+        )])
+    }
+
+    #[test]
+    fn declares_race_ids_and_class_ids_in_quest_modules_only() {
+        assert!(requirements_lua(0.0, 0.0)
+            .contains("    local questKeys = QuestieDB.questKeys\n    local raceIDs = QuestieDB.raceKeys\n    local classIDs = QuestieDB.classKeys\n"));
+        assert!(!npc_lua(&[(1, record(vec![("name", Js::str("X"))]))]).contains("raceIDs"));
+    }
+
+    #[test]
+    fn renders_race_masks_with_questiedbs_names() {
+        let cases = [
+            (0.0, "raceIDs.NONE"),
+            (1.0 + 4.0 + 8.0 + 64.0 + 4294967296.0, "raceIDs.ALL_ALLIANCE"),
+            (2.0 + 16.0 + 32.0 + 128.0 + 8589934592.0, "raceIDs.ALL_HORDE"),
+            (4294967296.0 + 8589934592.0, "raceIDs.SKYBORNE_ALLIANCE + raceIDs.SKYBORNE_HORDE"),
+            (16.0 + 1024.0, "raceIDs.UNDEAD + 1024"),
+        ];
+        for (mask, expected) in cases {
+            let lua = requirements_lua(mask, 0.0);
+            assert!(lua.contains(&format!("[questKeys.requiredRaces] = {expected},")), "{lua}");
+        }
+    }
+
+    #[test]
+    fn renders_class_masks_with_questiedbs_names() {
+        let cases = [
+            (0.0, "classIDs.NONE"),
+            (2.0, "classIDs.PALADIN"),
+            (1.0 + 128.0 + 1024.0, "classIDs.WARRIOR + classIDs.MAGE + classIDs.DRUID"),
+            (128.0 + 4096.0, "classIDs.MAGE + 4096"),
+        ];
+        for (mask, expected) in cases {
+            let lua = requirements_lua(0.0, mask);
+            assert!(lua.contains(&format!("[questKeys.requiredClasses] = {expected},")), "{lua}");
+        }
     }
 
     #[test]

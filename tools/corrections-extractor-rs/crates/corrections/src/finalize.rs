@@ -1292,15 +1292,15 @@ mod tests {
     #[test]
     fn exports_the_classes_seen_and_every_race_when_both_factions_saw_the_quest() {
         let quests = seen_by(4, &[HUMAN, ORC, DWARF, UNDEAD], &[MAGE], QUEST);
-        assert!(quests.contains("[questKeys.requiredClasses] = 128,"), "{quests}");
-        assert!(quests.contains("[questKeys.requiredRaces] = 0,"), "{quests}");
+        assert!(quests.contains("[questKeys.requiredClasses] = classIDs.MAGE,"), "{quests}");
+        assert!(quests.contains("[questKeys.requiredRaces] = raceIDs.NONE,"), "{quests}");
     }
 
     #[test]
     fn exports_the_horde_and_paladins_for_a_quest_a_single_undead_paladin_saw() {
         let quests = seen_by(1, &[UNDEAD], &[PALADIN], QUEST);
         assert!(
-            quests.contains("[questKeys.requiredRaces] = 8589934770,\n            [questKeys.requiredClasses] = 2,"),
+            quests.contains("[questKeys.requiredRaces] = raceIDs.ALL_HORDE,\n            [questKeys.requiredClasses] = classIDs.PALADIN,"),
             "{quests}"
         );
     }
