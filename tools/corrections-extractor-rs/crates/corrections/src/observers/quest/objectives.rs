@@ -1030,6 +1030,48 @@ fn merge_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The words of an objective text without progress, as `name.split(/\s+/)` gives them (the text
+/// is trimmed, so no part is empty).
+fn text_parts(text: &str) -> Vec<&str> {
+    js::trim(strip_objective_progress(text))
+        .split(js::is_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// The position of the done action among `parts`: the first done word after the first word, not
+/// after an article, and last or followed by a preposition.
+fn done_index(parts: &[&str]) -> Option<usize> {
+    (1..parts.len()).find(|&at| {
+        !ARTICLES.contains(&parts[at - 1].to_lowercase().as_str())
+            && is_participle(parts[at])
+            && (at == parts.len() - 1 || PREPOSITIONS.contains(&parts[at + 1].to_lowercase().as_str()))
+    })
+}
+
+/// TS `namesNpc`: whether the objective names the NPC as what it is done to, not only a place or
+/// something near it: "Recruit the Windshapers" names Windshaper Shamans, "Confront Lorthuna" High
+/// Priestess Lorthuna, "Find Shaw's Agent in Theramore" no Theramore Guard. The words before the
+/// first preposition are what the objective is about, or, in a text naming a thing and what was
+/// done to it, the thing.
+fn names_npc(text: &str, npc_name: &str) -> bool {
+    let parts = text_parts(text);
+    let preposition = || (1..parts.len()).find(|&at| PREPOSITIONS.contains(&parts[at].to_lowercase().as_str()));
+    let end = done_index(&parts).or_else(preposition).unwrap_or(parts.len());
+    let npc_words: HashSet<String> = merge_words(npc_name).into_iter().collect();
+    merge_words(&parts[..end].join(" ")).iter().any(|word| npc_words.contains(word))
+}
+
+/// TS `sharedWords`: the distinct words of an NPC's name that are in the objective text.
+fn shared_words(text: &str, npc_name: &str) -> usize {
+    let text_words: HashSet<String> = merge_words(strip_objective_progress(text)).into_iter().collect();
+    merge_words(npc_name)
+        .into_iter()
+        .filter(|word| text_words.contains(word))
+        .collect::<HashSet<_>>()
+        .len()
+}
+
 /// How well the NPC a progress match names can be what the objective is about (TS
 /// `"strong" | "weak" | false`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1062,13 +1104,7 @@ fn progress_match_strength(text: &str, npc_name: &str) -> Option<MatchStrength> 
     }
     // `name.split(/\s+/)`: the name is trimmed, so no part is empty.
     let parts: Vec<&str> = name.split(js::is_whitespace).filter(|part| !part.is_empty()).collect();
-    let is_done = |at: usize| {
-        at > 0
-            && !ARTICLES.contains(&parts[at - 1].to_lowercase().as_str())
-            && is_participle(parts[at])
-            && (at == parts.len() - 1 || PREPOSITIONS.contains(&parts[at + 1].to_lowercase().as_str()))
-    };
-    let Some(done) = (0..parts.len()).find(|&at| is_done(at)) else {
+    let Some(done) = done_index(&parts) else {
         return Some(MatchStrength::Strong);
     };
     if merge_words(&parts[..done].join(" ")).last().is_some_and(|thing| npc_words.contains(thing)) {
@@ -1123,6 +1159,9 @@ struct Candidate {
     sessions: HashSet<SessionId>,
     contributors: HashSet<ContributorId>,
 }
+
+/// Matched ids with their candidates.
+type Candidates = Vec<(Num, Candidate)>;
 
 /// Objective index -> matched id -> its candidate, both in the order first seen.
 type CandidatesBySlot = IndexMap<usize, IndexMap<Num, Candidate>>;
@@ -1212,14 +1251,30 @@ pub fn merge(
         if candidates.is_empty() {
             continue;
         }
-        // The progress matches must explain enough of the objective's completions.
+        // The progress matches must explain enough of the objective's completions, unless the
+        // objective names one of their NPCs.
         let contributors = candidates.values().flat_map(|candidate| &candidate.contributors).collect::<HashSet<_>>().len();
-        let needed = completed.map_or(PROGRESS_MIN_CONTRIBUTORS as f64, |completed| completed as f64 * PROGRESS_MIN_EXPLAINED);
-        if (contributors as f64) < needed {
+        let named = candidates.values().any(|candidate| names_npc(text, &candidate.name));
+        let too_few = match completed {
+            None => contributors < PROGRESS_MIN_CONTRIBUTORS,
+            Some(completed) => !named && (contributors as f64) < completed as f64 * PROGRESS_MIN_EXPLAINED,
+        };
+        if too_few {
             continue;
         }
-        let mut ranked: Vec<(Num, Candidate)> = candidates.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.contributors.len().cmp(&a.1.contributors.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0)));
+        // NPCs standing among the ones the objective is about share fewer of its words (94888:
+        // Rog'mar Scouts among the Farholde Scouts to rescue).
+        let most_shared = candidates
+            .values()
+            .map(|candidate| shared_words(text, &candidate.name))
+            .max()
+            .expect("a candidate is left");
+        let (mut ranked, less_shared): (Candidates, Candidates) = candidates
+            .into_iter()
+            .partition(|(_, candidate)| shared_words(text, &candidate.name) == most_shared);
+        let by_contributors =
+            |a: &(Num, Candidate), b: &(Num, Candidate)| b.1.contributors.len().cmp(&a.1.contributors.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0));
+        ranked.sort_by(by_contributors);
         let most = ranked[0].1.contributors.len() as f64;
         // Ranked by contributors, so the NPCs kept come first.
         let kept = ranked
@@ -1251,7 +1306,11 @@ pub fn merge(
             index,
             text: text.to_owned(),
             kept: ranked[..kept].iter().map(reviewed).collect(),
-            dropped: ranked[kept..].iter().map(reviewed).collect(),
+            dropped: {
+                let mut dropped: Vec<&(Num, Candidate)> = ranked[kept..].iter().chain(&less_shared).collect();
+                dropped.sort_by(|a, b| by_contributors(a, b));
+                dropped.into_iter().map(reviewed).collect()
+            },
         });
     }
 
@@ -2090,6 +2149,68 @@ mod tests {
     fn drops_an_npc_named_only_partly_after_the_objective_when_its_completions_are_unknown() {
         let enho = progressed(265862.0, "Enho Runehoof", "0/3 Poultice Delivered to Enho", 119, 0, 0);
         assert_eq!(merged(&enho).creatures, Vec::<f64>::new());
+    }
+
+    // describe("npcs an objective names")
+
+    #[test]
+    fn keeps_npcs_the_objective_names_however_few_of_its_completions_were_made_with_them() {
+        for (text, npc) in [
+            ("0/1 Recruit the Windshapers", "Windshaper Shaman"),
+            ("0/1 Confront Lorthuna", "High Priestess Lorthuna"),
+        ] {
+            let completions = HashMap::from([(text[4..].to_owned(), 936)]);
+            let matched = progressed(259058.0, npc, text, 29, 0, 0);
+            assert_eq!(
+                merge(&matched, |session| ContributorId(session.0), &completions).creatures,
+                [259058.0],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn still_drops_npcs_that_only_share_a_place_with_the_objective_when_too_few_completions_were_made_with_them() {
+        let cases = [
+            ("0/1 Find Shaw's Agent in Theramore", "Theramore Guard"),
+            ("0/1 Travel to Theramore and find the mysterious merchant.", "Theramore Guard"),
+            ("0/1 Find the secluded house in Shen'dar Highlands", "Highlands Ursera"),
+        ];
+        for (text, npc) in cases {
+            let completions = HashMap::from([(text[4..].to_owned(), 460)]);
+            let matched = progressed(4979.0, npc, text, 7, 0, 0);
+            assert_eq!(
+                merge(&matched, |session| ContributorId(session.0), &completions).creatures,
+                Vec::<f64>::new(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_only_the_npcs_sharing_the_most_words_with_the_objective() {
+        // 94888: Rog'mar Scouts stand among the Farholde Scouts to rescue.
+        let scouts = [
+            progressed(256904.0, "Farholde Scout", "0/5 Farholde Scouts rescued", 417, 0, 0),
+            progressed(257450.0, "Rog'mar Scout", "0/5 Farholde Scouts rescued", 159, 0, 1000),
+        ]
+        .concat();
+        let value = merged(&scouts);
+        assert_eq!((value.creatures, value.kill_credits), (vec![256904.0], vec![]));
+    }
+
+    #[test]
+    fn reviews_the_npcs_sharing_fewer_words_among_those_left_out() {
+        let text = "0/5 Farholde Scouts rescued";
+        let scouts = [
+            progressed(256904.0, "Farholde Scout", text, 417, 0, 0),
+            progressed(256905.0, "Farholde Scout", text, 300, 0, 1000),
+            progressed(257450.0, "Rog'mar Scout", text, 159, 0, 2000),
+        ]
+        .concat();
+        let review = merged(&scouts).kill_credit_review;
+        let ids = |npcs: &[ReviewedNpc]| npcs.iter().map(|npc| npc.id).collect::<Vec<_>>();
+        assert_eq!((ids(&review[0].kept), ids(&review[0].dropped)), (vec![256904.0, 256905.0], vec![257450.0]));
     }
 
     // describe("kill credits")
