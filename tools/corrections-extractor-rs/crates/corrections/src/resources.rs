@@ -5,7 +5,7 @@
 
 use crate::js;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 macro_rules! resource {
     ($file:literal) => {
@@ -15,6 +15,19 @@ macro_rules! resource {
 
 const AREA_TABLE: &str = resource!("resources/AreaTable.1.60.1.70009.csv");
 const FACTION: &str = resource!("resources/Faction.1.60.1.71139.csv");
+/// item-names.ts: one ItemSparse export per locale, which only the merge reads.
+const ITEM_SPARSE: [(&str, &str); 10] = [
+    ("deDE", resource!("merge/resources/ItemSparse.1.60.1.71139.deDE.csv")),
+    ("enUS", resource!("merge/resources/ItemSparse.1.60.1.71139.enUS.csv")),
+    ("esES", resource!("merge/resources/ItemSparse.1.60.1.71139.esES.csv")),
+    ("esMX", resource!("merge/resources/ItemSparse.1.60.1.71139.esMX.csv")),
+    ("frFR", resource!("merge/resources/ItemSparse.1.60.1.71139.frFR.csv")),
+    ("koKR", resource!("merge/resources/ItemSparse.1.60.1.71139.koKR.csv")),
+    ("ptBR", resource!("merge/resources/ItemSparse.1.60.1.71139.ptBR.csv")),
+    ("ruRU", resource!("merge/resources/ItemSparse.1.60.1.71139.ruRU.csv")),
+    ("zhCN", resource!("merge/resources/ItemSparse.1.60.1.71139.zhCN.csv")),
+    ("zhTW", resource!("merge/resources/ItemSparse.1.60.1.71139.zhTW.csv")),
+];
 const QUEST_SORT: &str = resource!("resources/QuestSort.1.60.1.70009.csv");
 const QUEST_XP: &str = resource!("merge/resources/QuestXP.1.60.1.70862.csv");
 const UI_MAP: &str = resource!("resources/UiMap.1.60.1.70009.csv");
@@ -94,6 +107,38 @@ fn ids_by_name(csv: &str, columns: &[&str], keep_lowest: bool) -> HashMap<String
         }
     }
     by_name
+}
+
+/// Per locale of [`ITEM_SPARSE`], item id -> name, read when the locale is first asked for.
+static ITEM_NAMES: [OnceLock<HashMap<i64, String>>; ITEM_SPARSE.len()] = [const { OnceLock::new() }; ITEM_SPARSE.len()];
+
+/// item-names.ts `loadNames`: id -> Display_lang (trimmed) of every row with an integer id and a
+/// name; a later row of an id replaces an earlier one.
+fn item_names(csv: &str) -> HashMap<i64, String> {
+    let rows = parse_csv(csv);
+    let mut names = HashMap::new();
+    let Some(header) = rows.first() else { return names };
+    let (Some(id_index), Some(name_index)) = (column(header, "ID"), column(header, "Display_lang")) else {
+        return names;
+    };
+    for row in &rows[1..] {
+        // A short row has no id: Number(undefined) is NaN, not an integer.
+        let id = row.get(id_index).map_or(f64::NAN, |id| js::number(id));
+        let Some(name) = row.get(name_index).map(|name| js::trim(name)).filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        if js::is_integer(id) {
+            names.insert(id as i64, name.to_owned());
+        }
+    }
+    names
+}
+
+/// item-names.ts `itemNameFor`: the item's name in `locale`, or None when the locale's
+/// ItemSparse CSV does not have it (or there is no CSV for the locale).
+pub fn item_name_for(locale: &str, id: i64) -> Option<&'static str> {
+    let index = ITEM_SPARSE.iter().position(|&(csv_locale, _)| csv_locale == locale)?;
+    ITEM_NAMES[index].get_or_init(|| item_names(ITEM_SPARSE[index].1)).get(&id).map(String::as_str)
 }
 
 /// faction.ts: Faction display name (trimmed, lowercased) -> Faction id, the first row of a name
@@ -245,6 +290,28 @@ pub fn quest_xp_difficulty(level: f64, shown_xp: f64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_item_names_per_locale_from_the_item_sparse_csvs() {
+        let names = [
+            ("enUS", 2589, "Linen Cloth"),
+            ("deDE", 2589, "Leinenstoff"),
+            ("esES", 118, "Poción de curación menor"),
+            ("esMX", 118, "Poción de sanación menor"),
+            ("frFR", 6948, "Pierre de foyer"),
+            ("koKR", 6948, "귀환석"),
+            ("ptBR", 6948, "Pedra de Regresso"),
+            ("ruRU", 6948, "Камень возвращения"),
+            ("zhCN", 6948, "炉石"),
+            ("zhTW", 6948, "爐石"),
+        ];
+        for (locale, id, name) in names {
+            assert_eq!(item_name_for(locale, id), Some(name), "{locale} {id}");
+        }
+        // Quotes inside quoted names are kept.
+        assert_eq!(item_name_for("enUS", 247886), Some("Sack of \"Picture\" Books"));
+        assert_eq!((item_name_for("enUS", 999999), item_name_for("xxXX", 2589)), (None, None));
+    }
 
     #[test]
     fn resolves_a_faction_name_case_insensitively() {

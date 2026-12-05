@@ -18,15 +18,22 @@ use crate::observers::quest::required_races::{merge_quest_factions, merge_requir
 use crate::observers::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
 use crate::observers::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
 use crate::probes::Faction;
+use crate::resources::item_name_for;
 use indexmap::{IndexMap, IndexSet};
 use spill::Result;
 use std::collections::HashSet;
 use std::hash::Hash;
 
-/// Rendered output: file name -> module, and lookup directory -> (locale, module) pairs.
+/// Lookup directory -> (locale, module) pairs.
+pub type LookupModules = Vec<(&'static str, Vec<(String, String)>)>;
+
+/// Rendered output: file name -> module, and the lookups.
 pub struct Bundle {
     pub modules: Vec<(&'static str, String)>,
-    pub lookups: Vec<(&'static str, Vec<(String, String)>)>,
+    pub lookups: LookupModules,
+    /// Exported items, in the corrections or a lookup, without a name in the ItemSparse CSV of
+    /// their locale, so their trace name is used: the CSVs may need an update. Ascending.
+    pub items_missing_from_csv: Vec<i64>,
 }
 
 /// Records under construction: id -> fields in the order they were added.
@@ -324,7 +331,15 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     npcs.field("rank", &only_defined(acc.npc_rank.finish()?.merge(rank::merge)?), |rank| Js::Num(*rank as f64));
 
     let mut items = Records::default();
-    items.field("name", &acc.item_name.aggregate_newest(), |name| Js::str(name));
+    // Names from the ItemSparse CSV have no random suffix ("of the Bear"); trace names only for
+    // items it lacks.
+    let item_names: IndexMap<i64, String> = acc
+        .item_name
+        .aggregate_newest()
+        .into_iter()
+        .map(|(id, name)| (id, item_name_for("enUS", id).map_or(name, str::to_owned)))
+        .collect();
+    items.field("name", &item_names, |name| Js::str(name));
     let npc_drops = drops_merge::without_world_drops(acc.npc_drops.finish()?.merge(drops_merge::merge_npc_drops)?);
     let object_drops = drops_merge::without_world_drops(acc.object_drops.finish()?.merge(drops_merge::merge_object_drops)?);
     items.field("npcDrops", &npc_drops, |drops| ids(drops));
@@ -372,6 +387,16 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     }
     let (npc_relations, object_relations) = invert_quest_relations(&exported_relations);
 
+    let exported_items: Vec<(i64, Record)> = items.below_max_dropped(max.item).into_iter().collect();
+    let (lookups, lookup_items_missing) = finalize_lookups(&acc.lookups);
+    let mut items_missing_from_csv: Vec<i64> = exported_items
+        .iter()
+        .map(|&(id, _)| id)
+        .filter(|&id| item_name_for("enUS", id).is_none())
+        .chain(lookup_items_missing)
+        .collect();
+    items_missing_from_csv.sort_unstable();
+    items_missing_from_csv.dedup();
     Ok(Bundle {
         modules: vec![
             (
@@ -384,12 +409,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             ),
             (
                 "foreverItemTraces.lua",
-                write_corrections(
-                    "ForeverItemTraces",
-                    "itemKeys",
-                    &items.below_max_dropped(max.item).into_iter().collect::<Vec<_>>(),
-                    &header,
-                ),
+                write_corrections("ForeverItemTraces", "itemKeys", &exported_items, &header),
             ),
             (
                 "foreverObjectTraces.lua",
@@ -402,7 +422,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             ),
             ("xpDB-traces.lua", write_quest_xp(&quest_xp_rows, &header)),
         ],
-        lookups: finalize_lookups(&acc.lookups),
+        lookups,
+        items_missing_from_csv,
     })
 }
 
@@ -496,7 +517,10 @@ fn sorted_locales<T: Eq + Hash>(by_locale: &IndexMap<String, ScalarSummary<T>>) 
 /// they need agreement between sessions. Object names never change, but a looted object can be
 /// named after a neighbour whose tooltip was last shown, so they need it too, unless no other name
 /// was observed (a rare object is seen in one session). Objective texts use the default policy.
-fn finalize_lookups(acc: &LookupAccumulator) -> Vec<(&'static str, Vec<(String, String)>)> {
+///
+/// Also returns the items without a name in the ItemSparse CSV of a locale they are written for,
+/// in no particular order.
+fn finalize_lookups(acc: &LookupAccumulator) -> (LookupModules, Vec<i64>) {
     let mut npcs = Vec::new();
     for locale in sorted_locales(&acc.npc_name) {
         let sub_names = values_for(&acc.npc_sub_name, &locale, ScalarSummary::aggregate_agreed);
@@ -545,15 +569,35 @@ fn finalize_lookups(acc: &LookupAccumulator) -> Vec<(&'static str, Vec<(String, 
             })
             .collect()
     };
-    vec![
+    let mut items = Vec::new();
+    let mut items_missing_from_csv = Vec::new();
+    for locale in sorted_locales(&acc.item_name) {
+        // Names from the locale's ItemSparse CSV have no random suffix ("des Bären"); trace names
+        // only for items it lacks.
+        let entries: Vec<(i64, Js)> = values_for(&acc.item_name, &locale, ScalarSummary::aggregate_newest)
+            .into_iter()
+            .map(|(id, name)| {
+                let csv_name = item_name_for(&locale, id);
+                if csv_name.is_none() {
+                    items_missing_from_csv.push(id);
+                }
+                (id, Js::Str(csv_name.map_or(name, str::to_owned)))
+            })
+            .collect();
+        if !entries.is_empty() {
+            items.push((locale.clone(), write_lookup(LookupTable::Item, &locale, &entries)));
+        }
+    }
+    let lookups = vec![
         ("lookupNpcs", npcs),
         ("lookupQuests", quests),
-        ("lookupItems", names(&acc.item_name, LookupTable::Item, ScalarSummary::aggregate_newest)),
+        ("lookupItems", items),
         (
             "lookupObjects",
             names(&acc.object_name, LookupTable::Object, ScalarSummary::aggregate_agreed_or_uncontested),
         ),
-    ]
+    ];
+    (lookups, items_missing_from_csv)
 }
 
 #[cfg(test)]
@@ -655,14 +699,14 @@ mod tests {
     #[test]
     fn leaves_out_the_drops_of_world_drop_items_but_keeps_their_names() {
         let bundle = finalized(vec![StagedSession {
-            item_name: SessionScalars::new(vec![obs(248682, "Waylaid Supplies".to_owned())]),
+            item_name: SessionScalars::new(vec![obs(248682, "Waylaid Crate: Apprentice Herbs".to_owned())]),
             npc_drops: vec![obs(248682, NpcDrop { npc_id: 20000 }), obs(30000, NpcDrop { npc_id: 20000 })],
             object_drops: vec![obs(248682, ObjectDrop { object_id: 300200 }), obs(30000, ObjectDrop { object_id: 300200 })],
             ..StagedSession::default()
         }]);
         let items = module(&bundle, "foreverItemTraces.lua");
         let world_drop = record(items, 248682).expect("the world-drop item keeps its name");
-        assert!(world_drop.contains("[itemKeys.name] = \"Waylaid Supplies\""), "{world_drop}");
+        assert!(world_drop.contains("[itemKeys.name] = \"Waylaid Crate: Apprentice Herbs\""), "{world_drop}");
         assert!(!world_drop.contains("Drops"), "{world_drop}");
         let other = record(items, 30000).expect("an item with drops");
         assert!(other.contains("[itemKeys.npcDrops_add] = {20000}"), "{other}");
@@ -974,5 +1018,52 @@ mod tests {
         }));
         let lookups = bundle.lookups.iter().find(|(name, _)| *name == "lookupItems").expect("item lookups");
         assert!(lookups.1[0].1.contains("[30000] = \"New Name\""), "{:?}", lookups.1[0].1);
+        // Item 30000 is in no ItemSparse CSV, so it keeps its trace name and is reported.
+        assert_eq!(bundle.items_missing_from_csv, [30000]);
+    }
+
+    /// The bundle after one session looted each (item, name) with the client in `locale`: for
+    /// enUS in the corrections, for other locales in the lookups.
+    fn looted(locale: &str, items: &[(i64, &str)]) -> Bundle {
+        let mut staged = StagedSession::default();
+        if locale == "enUS" {
+            staged.item_name = SessionScalars::new(items.iter().map(|&(id, name)| obs(id, name.to_owned())).collect());
+        }
+        let localized = |name: &str| Localized {
+            locale: locale.to_owned(),
+            value: name.to_owned(),
+        };
+        staged.lookups.item_name = SessionScalars::new(items.iter().map(|&(id, name)| obs(id, localized(name))).collect());
+        finalized(vec![staged])
+    }
+
+    fn item_lookup(bundle: &Bundle, locale: &str) -> String {
+        let lookups = bundle.lookups.iter().find(|(name, _)| *name == "lookupItems").expect("item lookups");
+        lookups.1.iter().find(|(l, _)| l == locale).expect("the locale's lookup").1.clone()
+    }
+
+    #[test]
+    fn takes_item_names_from_the_item_sparse_csv_over_the_trace() {
+        // Item links carry random suffixes such as "of the Bear".
+        let bundle = looted("enUS", &[(247886, "Sack of \"Picture\" Books of the Bear")]);
+        let item = record(module(&bundle, "foreverItemTraces.lua"), 247886).expect("the item's record");
+        assert!(item.contains("[itemKeys.name] = \"Sack of \\\"Picture\\\" Books\","), "{item}");
+        assert_eq!(bundle.items_missing_from_csv, Vec::<i64>::new());
+
+        let bundle = looted("deDE", &[(2589, "Leinenstoff des Bären")]);
+        assert!(item_lookup(&bundle, "deDE").contains("[2589] = \"Leinenstoff\","));
+        // Classic ids are in the lookups too: 25 in deDE's CSV.
+        let bundle = looted("deDE", &[(25, "Kurzschwert")]);
+        assert!(item_lookup(&bundle, "deDE").contains("[25] = \"Abgenutztes Kurzschwert\","));
+    }
+
+    #[test]
+    fn falls_back_to_the_trace_name_and_reports_items_the_csv_does_not_have() {
+        let bundle = looted("enUS", &[(999999, "Brand New Item"), (247886, "Sack of \"Picture\" Books")]);
+        let item = record(module(&bundle, "foreverItemTraces.lua"), 999999).expect("the item's record");
+        assert!(item.contains("[itemKeys.name] = \"Brand New Item\","), "{item}");
+        // Once, though both the corrections and the enUS lookup miss it.
+        assert_eq!(bundle.items_missing_from_csv, [999999]);
+        assert!(item_lookup(&bundle, "enUS").contains("[999999] = \"Brand New Item\","));
     }
 }

@@ -52,6 +52,9 @@ pub struct Meta {
     pub partial_files: Vec<PartialFile>,
     /// Session copies skipped because a newer copy was already folded in.
     pub duplicate_sessions_skipped: usize,
+    /// Exported items without a name in an ItemSparse CSV (merge/resources): the CSVs may need an
+    /// update. Ascending.
+    pub items_missing_from_csv: Vec<i64>,
     pub generated_at: String,
 }
 
@@ -270,6 +273,7 @@ fn extract(options: &Options, files: &[StoredSubmission], spill_dir: &Path, log:
         skipped_files: tally.skipped_files,
         partial_files: tally.partial_files,
         duplicate_sessions_skipped: tally.duplicates,
+        items_missing_from_csv: bundle.items_missing_from_csv.clone(),
         generated_at,
     };
     Ok((bundle, meta))
@@ -570,6 +574,11 @@ mod tests {
         let mut on_disk = serde_json::to_string_pretty(&meta).unwrap();
         on_disk.truncate(on_disk.trim_end().len());
         assert_eq!(read(&output.0.join("meta.json")), on_disk);
+        // The TS tool's key and place: no items were looted, so none miss a CSV name.
+        assert!(
+            on_disk.contains("\"duplicateSessionsSkipped\": 2,\n  \"itemsMissingFromCsv\": [],\n  \"generatedAt\""),
+            "{on_disk}"
+        );
     }
 
     #[test]
