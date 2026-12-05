@@ -1581,19 +1581,24 @@ mod tests {
         assert_eq!(missing_from, [missing(25, &["deDE"]), missing(30000, &["deDE", "frFR"])]);
     }
 
-    /// The bundle after one session looted each (item, name) with the client in `locale`: for
-    /// enUS in the corrections, for other locales in the lookups.
-    fn looted(locale: &str, items: &[(i64, &str)]) -> Bundle {
+    /// A session that looted each (item, name) with the client in `locale`: for enUS in the
+    /// corrections, for other locales in the lookups (observe drops enUS lookups).
+    fn looting(locale: &str, items: &[(i64, &str)]) -> StagedSession {
         let mut staged = StagedSession::default();
         if locale == "enUS" {
             staged.item_name = SessionScalars::new(items.iter().map(|&(id, name)| obs(id, name.to_owned())).collect());
+        } else {
+            let localized = |name: &str| Localized {
+                locale: locale.to_owned(),
+                value: name.to_owned(),
+            };
+            staged.lookups.item_name = SessionScalars::new(items.iter().map(|&(id, name)| obs(id, localized(name))).collect());
         }
-        let localized = |name: &str| Localized {
-            locale: locale.to_owned(),
-            value: name.to_owned(),
-        };
-        staged.lookups.item_name = SessionScalars::new(items.iter().map(|&(id, name)| obs(id, localized(name))).collect());
-        finalized(vec![staged])
+        staged
+    }
+
+    fn looted(locale: &str, items: &[(i64, &str)]) -> Bundle {
+        finalized(vec![looting(locale, items)])
     }
 
     fn item_lookup(bundle: &Bundle, locale: &str) -> String {
@@ -1618,12 +1623,15 @@ mod tests {
 
     #[test]
     fn falls_back_to_the_trace_name_and_reports_items_the_csv_does_not_have() {
-        let bundle = looted("enUS", &[(999999, "Brand New Item"), (247886, "Sack of \"Picture\" Books")]);
+        let bundle = finalized(vec![
+            looting("enUS", &[(999999, "Brand New Item"), (247886, "Sack of \"Picture\" Books")]),
+            looting("deDE", &[(999999, "Brandneuer Gegenstand")]),
+        ]);
         let item = record(module(&bundle, "foreverItemTraces.lua"), 999999).expect("the item's record");
         assert!(item.contains("[itemKeys.name] = \"Brand New Item\","), "{item}");
-        // Once, though both the corrections and the enUS lookup miss it.
-        assert_eq!(bundle.items_missing_from_csv, [missing(999999, &["enUS"])]);
-        assert!(item_lookup(&bundle, "enUS").contains("[999999] = \"Brand New Item\","));
+        assert!(item_lookup(&bundle, "deDE").contains("[999999] = \"Brandneuer Gegenstand\","));
+        // Once, with the locale of the corrections and of the lookup that miss it.
+        assert_eq!(bundle.items_missing_from_csv, [missing(999999, &["deDE", "enUS"])]);
     }
 
     /// The Craftsman's Writ of the faction-dependent tests: Alliance and Horde turn it in at

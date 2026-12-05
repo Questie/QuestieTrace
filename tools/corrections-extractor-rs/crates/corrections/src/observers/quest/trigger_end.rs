@@ -757,6 +757,17 @@ mod tests {
     }
 
     #[test]
+    fn ignores_credited_monster_objectives_with_a_redacted_player_name_or_that_are_optional() {
+        for text in ["Pouch of <name> thrown into the sea", "Pouch thrown into the sea (Optional)"] {
+            let objectives = stream([
+                (5.0, pouch_objective(&format!("0/1 {text}"), false, 1)),
+                (10.0, pouch_objective(&format!("1/1 {text}"), true, 1)),
+            ]);
+            assert_eq!(observed(pouch_session(Some(objectives), json!({}))), [], "{text}");
+        }
+    }
+
+    #[test]
     fn ignores_monster_objectives_that_need_more_than_one_credit() {
         let objectives = stream([
             (5.0, pouch_objective("0/3 Pouch thrown into the sea", false, 3)),

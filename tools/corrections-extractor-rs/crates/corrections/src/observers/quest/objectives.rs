@@ -1577,15 +1577,23 @@ mod tests {
 
     #[test]
     fn keeps_the_window_from_the_previous_enus_sample_across_samples_in_another_locale() {
+        // Forever's own quests are untranslated, so the deDE sample has the same text. Pinto, seen
+        // at 8, is in the window from the enUS sample at 5, not in one from the deDE sample at 12.
         let text = "Pinto Horse";
-        let mut functions = progress_session(text, &[(19.6, 267678, "Pinto", "target")], None);
+        let mut functions = progress_session(text, &[(8.0, 267678, "Pinto", "target")], None);
         functions["GetLocale"] = json!({ "player": stream([(0.0, json!("enUS")), (10.0, json!("deDE")), (15.0, json!("enUS"))]) });
         functions["C_QuestLog.GetQuestObjectives"]["33"] = stream([
             (5.0, json!([step(text, 0, 1)])),
-            (12.0, json!([step("Schecke", 0, 1)])),
+            (12.0, json!([step(text, 0, 1)])),
             (20.0, json!([step(text, 1, 1)])),
         ]);
         assert_eq!(first_match(functions).map(|found| found.id), Some(267678.0));
+    }
+
+    #[test]
+    fn ignores_objectives_with_a_redacted_player_name() {
+        let functions = progress_session("Pinto Horse of <name>", &[(19.6, 267678, "Pinto", "target")], None);
+        assert_eq!(progress_matches_of(functions), Vec::<Vec<ObjectiveMatch>>::new());
     }
 
     #[test]
@@ -2150,6 +2158,7 @@ mod tests {
             ("0/1 Poultice Delivered to Maruke", "Maruke"),
             ("0/1 Farholde Scouts rescued", "Farholde Scout"),
             ("0/1 Inspect the Striped Frostsaber", "Riding Striped Frostsaber"),
+            ("0/1 Inspect Striped Frostsaber", "Riding Striped Frostsaber"),
             ("0/1 Offer aid to the Frightened Paladin", "Frightened Paladin"),
             ("0/1 Bring the Seed to Tharnariun", "Tharnariun Treetender"),
             ("0/1 Take the Helmet to Gorn", "Gorn Steelhelm"),

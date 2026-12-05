@@ -594,8 +594,9 @@ mod tests {
     #[test]
     fn uses_40_yards_per_map_unit_for_zones_of_unknown_size() {
         let apart = |dx: f64| [obs(99999.0, 50.0, 50.0, 1.0, Target), obs(99999.0, 50.0 + dx, 50.0, 2.0, Target)];
-        assert_eq!(zone(&merge_spawns(&apart(0.5), false), 99999.0).len(), 1);
-        assert_eq!(zone(&merge_spawns(&apart(1.3), false), 99999.0).len(), 2);
+        // A 20-yard radius can join points up to 40 yards apart: 1 map unit at 40 yards per unit.
+        assert_eq!(zone(&merge_spawns(&apart(0.8), false), 99999.0).len(), 1);
+        assert_eq!(zone(&merge_spawns(&apart(1.05), false), 99999.0).len(), 2);
     }
 
     #[test]
