@@ -8,7 +8,7 @@ are identical.
 
 ## Parity point
 
-Master `25c48ea` (2026-11-24). The next catch-up starts after this commit.
+Master `bb3a238` (2026-12-02). The next catch-up starts after this commit.
 
 ## 1. Scope the catch-up
 
@@ -65,28 +65,36 @@ git worktree remove <scratch>/rebase-try
 
 ## 3. Freeze the reference
 
-The reference is master's TypeScript output on the 5% sample. Build it from `origin/master`, not
-from `HEAD`. Start it first: it runs about 15 min and peaks at about 19 GB (10,000 submissions,
-Nov 2026), so run it in the background, on its own, and port in the meantime.
+The reference is master's TypeScript output on a sample. Build it from `origin/master`, not from
+`HEAD`. Start it first: on the 1% sample (6,697 submissions, Dec 2026) it runs about 10 min and
+peaks at about 18 GB, so run it in the background, on its own, and port in the meantime.
+
+The archive is kept in packs (`/mnt/wsl/data/trace-packs`), which the TypeScript extractor cannot
+read. Unpack the sample into files first: a pack gives each submission back byte for byte, `tp`
+rounded as the pack rounded it, so both extractors read the same submissions. Then run both on
+all of the unpacked sample (`EXTRACT_SAMPLE=100`, `--sample 100`).
 
 ```sh
+sample=/mnt/wsl/data/trace-samples/sample-1
+target/release/trace-pack unpack --trace-data /mnt/wsl/data/trace-packs --out "$sample" --sample 1
 ref=<scratch>/ts-master
 mkdir -p "$ref"
 git archive origin/master tools/corrections-extractor | tar -x -C "$ref"
 ln -s "$PWD/tools/corrections-extractor/node_modules" "$ref/tools/corrections-extractor/node_modules"
 git rev-parse origin/master >"$ref/COMMIT"
 (cd "$ref/tools/corrections-extractor" &&
-  TRACE_DATA_DIR=~/projects/trace-data EXTRACT_SAMPLE=5 TRACE_STORE_DIR=<scratch>/ts-store npm run -s extract)
-# The output lands in $ref/tools/corrections-extractor/output/sample-5/
+  TRACE_DATA_DIR="$sample" EXTRACT_SAMPLE=100 TRACE_STORE_DIR=<scratch>/ts-store \
+    NODE_OPTIONS=--max-old-space-size=18432 EXTRACT_WORKERS=12 npm run -s extract)
+# The output lands in $ref/tools/corrections-extractor/output/sample-100/
 ```
 
 - **Always set `TRACE_STORE_DIR` to a scratch folder.** Its default, `../trace-session-store`
   next to the checkout, is the real store.
+- **Node's default heap (4 GB) runs out** on the 1% sample: `NODE_OPTIONS` raises it, and 12
+  workers keep the run within the machine's memory.
 - If master changed `package-lock.json`, run `npm ci` in `tools/corrections-extractor` first.
-- **Trace-data keeps growing.** `~/projects/trace-data` is synced from the bucket, and every sync
-  grows the 5% sample. Note `stat -c %y ~/projects/trace-data/submissions/*/` when the reference
-  starts, and check it before trusting a comparison.
-- Hardlinked copies of trace-data cannot go into the scratchpad: `/tmp` is another device.
+- **The unpacked sample is fixed** once written (`unpack` never replaces a file), while the packs
+  keep growing. Unpack into a new folder to refresh it, and rebuild the reference with it.
 
 ## 4. Port
 
@@ -131,9 +139,9 @@ TypeScript idioms keep coming back:
 
 - **After each commit:** `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo
   test -p corrections`. Run the whole workspace before finishing.
-- **Output:** `TRACE_DATA_DIR=~/projects/trace-data scripts/parity.sh 5
-  <ref>/tools/corrections-extractor/output/sample-5`. It runs the Rust extractor (about 1 min,
-  6 GB) and diffs every file. The job is done when it prints "Identical".
+- **Output:** `TRACE_DATA_DIR="$sample" scripts/parity.sh 100
+  <ref>/tools/corrections-extractor/output/sample-100`. It runs the Rust extractor (about 45 s,
+  6 GB on the 1% sample) and diffs every file. The job is done when it prints "Identical".
 - **While commits remain unported:** tie each remaining difference to one of them. To see which
   fields differ, run the diff through
   `grep '^[<>]' | sed -E 's/[0-9.]+/N/g' | sort | uniq -c | sort -rn`.
@@ -164,5 +172,6 @@ TypeScript idioms keep coming back:
   - the ported commits;
   - the skipped commits, and why;
   - the gate result;
-  - Rust and TypeScript times on the sample (this run: 56 s against 14 min 52 s).
+  - Rust and TypeScript times on the sample (this run, the 1% sample: 42 s and 5.6 GB against
+    9 min 53 s and 17.8 GB).
 - Do not push.

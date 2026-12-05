@@ -65,9 +65,9 @@ for one last comparison.
 
 ## Where we start
 
-- **Rust extractor:** byte-identical to master's TypeScript extractor as of `25c48ea`
-  (2026-11-24), on the 5% sample and on the 10,000 newest submissions (schemas up to 21),
-  64 s and 75 s against 17 min 30 s and 20 min;
+- **Rust extractor:** byte-identical to master's TypeScript extractor as of `bb3a238`
+  (2026-12-02), on a 1% sample unpacked from the packs (6,697 submissions, 38,286 sessions),
+  42 s and 5.6 GB against 9 min 53 s and 17.8 GB;
   `tools/corrections-extractor-rs/PARITY.md` holds the parity point and how to catch up again.
   The full archive was last compared as of #129: 7 min 22 s against 101 min.
 - **Rust relations:** natural Rust, same values as Exporters' TypeScript pipeline on a 5% sample.
