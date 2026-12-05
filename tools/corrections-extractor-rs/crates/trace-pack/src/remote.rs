@@ -16,8 +16,11 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
-use ureq::http::Response;
+use std::time::{Duration, Instant};
+use ureq::config::Config;
+use ureq::http::{Response, Uri};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use ureq::Body;
 
 /// Where the packs are in the archive bucket: `packs/YYYY/MM/DD/HH-<md5>.pack`.
@@ -66,6 +69,77 @@ const LONGEST_SILENCE: Duration = Duration::from_secs(60);
 
 /// How long the provider may take to start answering a request.
 const LONGEST_ANSWER: Duration = Duration::from_secs(5 * 60);
+
+/// How long the provider's address is used before it is looked up again.
+const ADDRESS_KEPT: Duration = Duration::from_secs(5 * 60);
+
+/// Looks a host's address up once in a while, not for every request.
+///
+/// ureq resolves the host before each request, also when the request then goes over a
+/// connection it kept. A run makes thousands of requests, and a resolver that drops some of
+/// that many lookups fails requests that needed none: on 2026-12-05, under WSL, 28 threads
+/// reading pack indexes got 12 requests a second through, the rest of the time paused after
+/// lookups that failed. An address is only needed to open a connection.
+#[derive(Debug)]
+struct KeptAddress<R> {
+    lookup: R,
+    kept_for: Duration,
+    /// The host last looked up, when, and its addresses. Held while a lookup is made, so
+    /// that threads that start together make one.
+    kept: Mutex<Option<(String, Instant, ResolvedSocketAddrs)>>,
+}
+
+impl<R> KeptAddress<R> {
+    fn new(lookup: R, kept_for: Duration) -> Self {
+        KeptAddress {
+            lookup,
+            kept_for,
+            kept: Mutex::new(None),
+        }
+    }
+}
+
+impl<R: Resolver> Resolver for KeptAddress<R> {
+    fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let host = format!(
+            "{}://{}",
+            uri.scheme_str().unwrap_or_default(),
+            uri.authority().map_or("", |authority| authority.as_str())
+        );
+        let mut kept = self.kept.lock().expect("no holder panics");
+        let of_host = kept.as_ref().filter(|(kept_host, ..)| *kept_host == host);
+        if let Some((_, _, addresses)) = of_host.filter(|(_, at, _)| at.elapsed() < self.kept_for) {
+            return Ok(addresses.clone());
+        }
+        match self.lookup.resolve(uri, config, timeout) {
+            Ok(addresses) => {
+                *kept = Some((host, Instant::now(), addresses.clone()));
+                Ok(addresses)
+            }
+            // The address it had is better than none.
+            Err(error) => of_host.map(|(_, _, addresses)| addresses.clone()).ok_or(error),
+        }
+    }
+}
+
+/// The agent every request of a reader goes through.
+fn agent(resolver: impl Resolver) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        // Statuses are read here: 404 is an answer, not a failure.
+        .http_status_as_error(false)
+        // A signed URL is for one address: what a redirect leads to is not the bucket.
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(LONGEST_ANSWER))
+        .timeout_per_read(Some(LONGEST_SILENCE))
+        .timeout_global(Some(LONGEST_REQUEST))
+        .max_idle_connections(CONNECTIONS_KEPT)
+        .max_idle_connections_per_host(CONNECTIONS_KEPT)
+        .build();
+    // The parts are ureq's own, the resolver apart. `unversioned` may change between ureq's
+    // minor versions: Cargo.lock pins the one this was written against.
+    ureq::Agent::with_parts(config, DefaultConnector::new(), resolver)
+}
 
 /// An S3-compatible bucket, reached with a key that only needs to read.
 pub struct S3Reader {
@@ -120,23 +194,10 @@ impl S3Reader {
     pub fn new(endpoint: &str, region: &str, name: &str, access_key: &str, secret_key: &str) -> Result<Self> {
         let endpoint = endpoint.parse().with_context(|| format!("{endpoint} is not a URL"))?;
         let bucket = rusty_s3::Bucket::new(endpoint, UrlStyle::Path, name.to_owned(), region.to_owned()).context("the bucket's address")?;
-        let agent = ureq::Agent::config_builder()
-            // Statuses are read here: 404 is an answer, not a failure.
-            .http_status_as_error(false)
-            // A signed URL is for one address: what a redirect leads to is not the bucket.
-            .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(LONGEST_ANSWER))
-            .timeout_per_read(Some(LONGEST_SILENCE))
-            .timeout_global(Some(LONGEST_REQUEST))
-            .max_idle_connections(CONNECTIONS_KEPT)
-            .max_idle_connections_per_host(CONNECTIONS_KEPT)
-            .build()
-            .new_agent();
         Ok(S3Reader {
             bucket,
             credentials: Credentials::new(access_key, secret_key),
-            agent,
+            agent: agent(KeptAddress::new(DefaultResolver::default(), ADDRESS_KEPT)),
             pause: Duration::from_secs(2),
         })
     }
@@ -524,6 +585,79 @@ pub(crate) mod tests {
         let mut reader = S3Reader::new(address, "uk", "bucket", "key", "secret").unwrap();
         reader.pause = Duration::ZERO;
         reader
+    }
+
+    /// A resolver that gives every host `address`, counts its lookups, and can be made to fail.
+    #[derive(Debug)]
+    struct Lookups {
+        address: std::net::SocketAddr,
+        made: std::sync::atomic::AtomicUsize,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    impl Lookups {
+        fn to(address: &str) -> Self {
+            Lookups {
+                address: address.trim_start_matches("http://").parse().unwrap(),
+                made: Default::default(),
+                failing: Default::default(),
+            }
+        }
+
+        fn made(&self) -> usize {
+            self.made.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Resolver for &'static Lookups {
+        fn resolve(&self, _: &Uri, _: &Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ureq::Error::HostNotFound);
+            }
+            let mut addresses = self.empty();
+            addresses.push(self.address);
+            Ok(addresses)
+        }
+    }
+
+    #[test]
+    fn the_providers_address_is_looked_up_once_for_a_run_of_requests() {
+        let answer = || ("206 Partial Content", "", b"cdef".to_vec());
+        let (address, _) = serve(vec![answer(), answer(), answer()]);
+        // A host only this resolver knows: the requests arrive only if the agent asks it.
+        let lookups: &'static Lookups = Box::leak(Box::new(Lookups::to(&address)));
+        let port = lookups.address.port();
+        let mut reader = S3Reader::new(&format!("http://archive.invalid:{port}"), "uk", "bucket", "key", "secret").unwrap();
+        reader.agent = agent(KeptAddress::new(lookups, ADDRESS_KEPT));
+
+        for _ in 0..3 {
+            assert_eq!(reader.get_range("packs/a.pack", "abc123", 2..6).unwrap(), b"cdef");
+        }
+
+        assert_eq!(lookups.made(), 1);
+    }
+
+    #[test]
+    fn a_kept_address_is_looked_up_again_once_old_and_serves_when_that_lookup_fails() {
+        let lookups: &'static Lookups = Box::leak(Box::new(Lookups::to("192.0.2.1:443")));
+        let resolve = |kept: &KeptAddress<&'static Lookups>, uri: &str| {
+            kept.resolve(&uri.parse().unwrap(), &Config::default(), NextTimeout::default())
+                .map(|addresses| addresses.to_vec())
+        };
+        let found = vec![lookups.address];
+
+        // Kept for no time at all: every request looks it up.
+        let kept = KeptAddress::new(lookups, Duration::ZERO);
+        assert_eq!(resolve(&kept, "https://s3.example/a").unwrap(), found);
+        assert_eq!(resolve(&kept, "https://s3.example/b").unwrap(), found);
+        assert_eq!(lookups.made(), 2);
+
+        lookups.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        // The old address still opens a connection; a host never looked up has none.
+        assert_eq!(resolve(&kept, "https://s3.example/c").unwrap(), found);
+        assert!(resolve(&kept, "https://other.example/a").is_err());
+        assert_eq!(lookups.made(), 4);
     }
 
     #[test]

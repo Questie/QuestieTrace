@@ -134,6 +134,11 @@ pub fn list(directory: &Path) -> io::Result<Vec<StoredSubmission>> {
     Ok(files.into_iter().map(|file| StoredSubmission::file(file.key, file.path)).collect())
 }
 
+/// Threads that read the pack indexes of a bucket at once. Each waits for the provider nearly
+/// all of its time, so they are more than a machine has cores: on 2026-12-05, 28 threads
+/// got 104 requests a second answered where 8 got 40.
+const INDEX_READERS: usize = 32;
+
 /// Every submission in the packs of `bucket` (`packs/`, at any depth), newest first, as [`list`]
 /// gives those of a directory of the same packs. Only each pack's index is downloaded.
 pub fn list_remote(bucket: Arc<dyn ReadBucket>) -> io::Result<Vec<StoredSubmission>> {
@@ -148,7 +153,8 @@ pub fn list_remote(bucket: Arc<dyn ReadBucket>) -> io::Result<Vec<StoredSubmissi
         };
         (object.size, pack)
     });
-    submissions_of(packs.collect())
+    let readers = rayon::ThreadPoolBuilder::new().num_threads(INDEX_READERS).build().map_err(io::Error::other)?;
+    readers.install(|| submissions_of(packs.collect()))
 }
 
 /// Every submission of `packs`, each given with its length. A pack whose index cannot be read
