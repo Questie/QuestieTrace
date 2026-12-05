@@ -117,6 +117,25 @@ impl Record {
         Ok(record)
     }
 
+    /// The submission as a file: the file itself when it was kept whole, otherwise the text
+    /// around its export string with each export written back into it ([`export_string`]).
+    /// The extractors read it as they read the submission from the pack: the same ids and
+    /// traces, with `tp` rounded where the pack rounded it. Not the original bytes: the exports
+    /// are deflated again, and the marker version and anything between exports are not kept.
+    pub fn to_file(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Record::File { bytes, .. } => Ok(bytes.clone()),
+            Record::Exports { head, tail, exports, .. } => {
+                let mut file = head.clone();
+                for export in exports {
+                    file.extend_from_slice(export_string(&export.cbor()?).as_bytes());
+                }
+                file.extend_from_slice(tail);
+                Ok(file)
+            }
+        }
+    }
+
     /// The submission for the extractors, as `Submission::read` gives it for the file.
     pub fn submission(&self, inflater: &mut Inflater) -> Result<Submission, String> {
         let fallback_id = submission_id_from_path(Path::new(self.name()));
@@ -128,6 +147,28 @@ impl Record {
             }
         }
     }
+}
+
+/// One export as the addon writes it (Modules/Export/Encoding.lua): `!QuestieTrace:1!`, the
+/// CBOR raw-deflated and print-encoded (LibDeflate:EncodeForPrint), `!End:QuestieTrace:1!`.
+/// The extractors read no meaning into the marker's number.
+pub fn export_string(cbor: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789()";
+    let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+    let mut deflated = vec![0; compressor.deflate_compress_bound(cbor.len())];
+    let size = compressor
+        .deflate_compress(cbor, &mut deflated)
+        .expect("the buffer holds the compression bound");
+    let mut out = String::with_capacity(32 + size.div_ceil(3) * 4);
+    out.push_str("!QuestieTrace:1!");
+    // Three bytes make four characters, least significant six bits first.
+    for chunk in deflated[..size].chunks(3) {
+        let bits = chunk.iter().enumerate().fold(0u32, |bits, (index, &byte)| bits | (byte as u32) << (8 * index));
+        let characters = if chunk.len() == 3 { 4 } else { chunk.len() + 1 };
+        (0..characters).for_each(|index| out.push(ALPHABET[(bits >> (6 * index)) as usize & 63] as char));
+    }
+    out.push_str("!End:QuestieTrace:1!");
+    out
 }
 
 fn write_export(out: &mut Vec<u8>, export: &Export) {

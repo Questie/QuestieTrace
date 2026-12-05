@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use trace_data::source::{list_submissions, SubmissionFile};
+use trace_data::source::{in_sample, list_submissions, SubmissionFile};
 use trace_pack::pack::{build_frame, check_against_file, FrameReport, PackOptions, PackReader, PackWriter, Scratch};
 use trace_pack::record::Encoding;
 use trace_pack::values::{EncodeStats, TpPolicy};
@@ -21,6 +21,7 @@ usage:
                     [--exact] [--exact-tp | --tp-schema N,N,...]
   trace-pack verify --trace-data DIR --packs DIR [--only PREFIX] [--exact-tp | --tp-schema N,N,...]
   trace-pack list   PACK
+  trace-pack unpack --trace-data DIR --out DIR [--sample PERCENT]
 
 build   writes DIR/packs/YYYY/MM/DD/HH-1.pack, one per hour received. It never
         replaces a pack that exists.
@@ -34,7 +35,12 @@ build   writes DIR/packs/YYYY/MM/DD/HH-1.pack, one per hour received. It never
 verify  compares every submission in the packs under DIR with its file, and requires every
         submission of the checkout (or of --only) to be in exactly one pack.
         --exact-tp, --tp-schema ...  what the packs were built with; tp rounded elsewhere fails
-list    prints a pack's index.";
+list    prints a pack's index.
+unpack  writes the submissions of DIR (packs/ or a checkout, as the extractors' TRACE_DATA_DIR)
+        to OUT/submissions/<key>, a checkout the TypeScript extractor can read. Each file reads
+        as the submission does from its pack: tp rounded where the pack rounded it. It never
+        replaces a file.
+        --sample PERCENT only the submissions in the extractors' EXTRACT_SAMPLE of that size";
 
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -42,6 +48,7 @@ fn main() -> Result<()> {
         Some("build") => build(&Arguments::parse(&arguments[1..])?),
         Some("verify") => verify(&Arguments::parse(&arguments[1..])?),
         Some("list") => list(arguments.get(1).context(USAGE)?.as_ref()),
+        Some("unpack") => unpack(&Arguments::parse(&arguments[1..])?),
         _ => bail!(USAGE),
     }
 }
@@ -53,6 +60,7 @@ struct Arguments {
     packs: Option<PathBuf>,
     only: Option<String>,
     limit: Option<usize>,
+    sample: Option<f64>,
     options: PackOptions,
 }
 
@@ -68,6 +76,13 @@ impl Arguments {
                 "--packs" => parsed.packs = Some(value()?.into()),
                 "--only" => parsed.only = Some(value()?.clone()),
                 "--limit" => parsed.limit = Some(value()?.parse().context("--limit")?),
+                "--sample" => {
+                    let percent: f64 = value()?.parse().context("--sample")?;
+                    if !(percent > 0.0 && percent <= 100.0) {
+                        bail!("--sample must be a percentage above 0 and at most 100");
+                    }
+                    parsed.sample = Some(percent);
+                }
                 "--level" => parsed.options.level = value()?.parse().context("--level")?,
                 "--exact" => parsed.options.value_encoding = false,
                 "--exact-tp" => parsed.options.tp = TpPolicy::Off,
@@ -339,5 +354,36 @@ fn list(path: &Path) -> Result<()> {
             encodings.join(",")
         );
     }
+    Ok(())
+}
+
+// ---- unpack ----
+
+fn unpack(arguments: &Arguments) -> Result<()> {
+    let from = arguments.trace_data.as_deref().context(USAGE)?;
+    let out = arguments.out.as_deref().context(USAGE)?.join("submissions");
+    let started = Instant::now();
+    let mut stored = trace_pack::source::list(from).with_context(|| format!("listing {}", from.display()))?;
+    if let Some(percent) = arguments.sample {
+        stored.retain(|submission| in_sample(&submission.key, percent));
+    }
+    let bytes: Vec<u64> = stored
+        .par_iter()
+        .map(|submission| -> Result<u64> {
+            let file = submission.file_bytes().map_err(anyhow::Error::msg)?;
+            let path = out.join(&submission.key);
+            std::fs::create_dir_all(path.parent().context("a key names a file")?)?;
+            let mut written = File::create_new(&path).with_context(|| format!("writing {}", path.display()))?;
+            written.write_all(&file).with_context(|| format!("writing {}", path.display()))?;
+            Ok(file.len() as u64)
+        })
+        .collect::<Result<_>>()?;
+    println!(
+        "unpacked {} submissions ({:.1} GB) to {} in {:.0}s",
+        bytes.len(),
+        bytes.iter().sum::<u64>() as f64 / 1e9,
+        out.display(),
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }

@@ -6,6 +6,8 @@
 //! such as which sessions it leaves out, applies to both alike.
 
 use crate::pack::{self, record_of};
+#[cfg(doc)]
+use crate::record::Record;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::File;
@@ -128,6 +130,18 @@ impl StoredSubmission {
         submission_id_from_path(Path::new(&self.key))
     }
 
+    /// The submission's file: read, or for one in a pack written back ([`Record::to_file`]).
+    pub fn file_bytes(&self) -> Result<Vec<u8>, String> {
+        match &self.location {
+            Location::File(path) => std::fs::read(path).map_err(|error| format!("{}: {error}", path.display())),
+            Location::Frame { pack, offset, length } => {
+                let mut file = File::open(pack.as_path()).map_err(|error| format!("{}: {error}", pack.display()))?;
+                let frame = read_range(&mut file, *offset..*offset + *length).map_err(|error| format!("{}: {error}", pack.display()))?;
+                record_of(&frame, &self.key)?.to_file()
+            }
+        }
+    }
+
     /// Reads and inflates the submission. Never fails: what went wrong is kept in the
     /// submission, as [`Submission::read`] keeps it for a file, and a tool reports it as it
     /// reports a file it could not read.
@@ -228,6 +242,28 @@ mod tests {
         // Of which one decodes to a trace and one fails as its file does.
         assert_eq!(read(&from_packs[2].read(&mut inflater)).5.len(), 1);
         assert!(read(&from_packs[0].read(&mut inflater)).3.is_some() || !read(&from_packs[0].read(&mut inflater)).4.is_empty());
+    }
+
+    /// What `trace-pack unpack` writes: files the extractors read as they read the packs, so the
+    /// TypeScript extractor, which reads files only, can be compared with the Rust one.
+    #[test]
+    fn a_submission_written_back_from_its_pack_reads_as_its_file_and_one_kept_whole_is_its_file() {
+        let scratch = Scratchpad::new("written-back");
+        let (checkout, packed) = both(&scratch);
+        let (from_files, from_packs) = (list(&checkout).unwrap(), list(&packed).unwrap());
+
+        let mut inflater = Inflater::new();
+        for (packed, filed) in from_packs.iter().zip(&from_files) {
+            let written = packed.file_bytes().unwrap();
+            let rewritten = Submission::from_json(&written, packed.id_in_name(), &mut inflater);
+            assert_eq!(read(&rewritten), read(&filed.read(&mut inflater)), "{}", packed.key);
+        }
+        // The submission whose export does not inflate is kept whole, and comes back as it was.
+        let broken = &submissions()[2];
+        assert_eq!(from_packs[0].key, broken.0);
+        assert_eq!(from_packs[0].file_bytes().unwrap(), broken.1);
+        // A file is its own bytes.
+        assert_eq!(from_files[1].file_bytes().unwrap(), submissions()[1].1);
     }
 
     #[test]

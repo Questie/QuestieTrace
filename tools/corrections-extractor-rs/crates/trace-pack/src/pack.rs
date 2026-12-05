@@ -687,22 +687,7 @@ pub(crate) mod tests {
     use crate::test_support::*;
     use crate::values::Field;
 
-    /// An export string as the addon builds it: print-encoded raw deflate of the CBOR.
-    pub(crate) fn export_string(cbor: &[u8]) -> String {
-        const ALPHABET: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789()";
-        let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
-        let mut deflated = vec![0; compressor.deflate_compress_bound(cbor.len())];
-        let size = compressor.deflate_compress(cbor, &mut deflated).unwrap();
-        let mut out = String::from("!QuestieTrace:1!");
-        // Three bytes make four characters, least significant six bits first.
-        for chunk in deflated[..size].chunks(3) {
-            let bits = chunk.iter().enumerate().fold(0u32, |bits, (index, &byte)| bits | (byte as u32) << (8 * index));
-            let characters = if chunk.len() == 3 { 4 } else { chunk.len() + 1 };
-            (0..characters).for_each(|index| out.push(ALPHABET[(bits >> (6 * index)) as usize & 63] as char));
-        }
-        out.push_str("!End:QuestieTrace:1!");
-        out
-    }
+    pub(crate) use crate::record::export_string;
 
     const STARTED_AT: f64 = 8551.460000000001;
 
