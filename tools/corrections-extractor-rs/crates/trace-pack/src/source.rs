@@ -1,17 +1,24 @@
-//! Where a tool reads submissions from: a trace-data checkout or a directory of packs.
+//! Where a tool reads submissions from: a trace-data checkout, a directory of packs, or the
+//! packs of the archive bucket.
 //!
-//! Both give the same thing: every submission under its key, `<yyyy-mm>/<file>.json`, and
+//! All three give the same thing: every submission under its key, `<yyyy-mm>/<file>.json`, and
 //! for each the [`Submission`] its file holds. A tool that lists and reads through this
-//! module does not know which of the two it was given, so every rule it applies afterwards,
-//! such as which sessions it leaves out, applies to both alike.
+//! module does not know which it was given, so every rule it applies afterwards, such as
+//! which sessions it leaves out, applies to all alike.
+//!
+//! A tool reads a listing in batches ([`batches`], [`fetch`]): neighbouring frames of a pack
+//! come in one read, which for a bucket is one request in place of one per submission. Nothing
+//! read from a bucket is written to disk.
 
 use crate::pack::{self, record_of};
 #[cfg(doc)]
 use crate::record::Record;
+use crate::remote::{ReadBucket, PACKS};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use trace_data::source::list_submissions;
@@ -29,12 +36,77 @@ pub struct StoredSubmission {
 #[derive(Clone, Debug)]
 enum Location {
     File(PathBuf),
-    /// One frame of a pack file.
+    /// One frame of a pack.
     Frame {
-        pack: Arc<PathBuf>,
+        pack: Arc<Pack>,
         offset: u64,
         length: u64,
     },
+}
+
+/// One pack, on disk or in a bucket.
+enum Pack {
+    Local(PathBuf),
+    /// The object as it was listed: its ETag pins every read to it.
+    Remote {
+        bucket: Arc<dyn ReadBucket>,
+        key: String,
+        etag: String,
+    },
+}
+
+impl Pack {
+    /// What to call the pack in a message.
+    fn name(&self) -> String {
+        match self {
+            Pack::Local(path) => path.display().to_string(),
+            Pack::Remote { bucket, key, .. } => format!("{}/{key}", bucket.name()),
+        }
+    }
+
+    fn read(&self, range: Range<u64>) -> Result<Vec<u8>, String> {
+        match self {
+            Pack::Local(path) => {
+                let mut file = File::open(path).map_err(|error| error.to_string())?;
+                read_range(&mut file, range).map_err(|error| error.to_string())
+            }
+            Pack::Remote { bucket, key, etag } => bucket.get_range(key, etag, range).map_err(|error| format!("{error:#}")),
+        }
+    }
+}
+
+impl std::fmt::Debug for Pack {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.name())
+    }
+}
+
+/// Where a tool's submissions are.
+#[derive(Clone)]
+pub enum Archive {
+    /// A trace-data checkout or a directory of packs: see [`list`].
+    Directory(PathBuf),
+    /// The archive bucket: see [`list_remote`].
+    Bucket(Arc<dyn ReadBucket>),
+}
+
+impl Archive {
+    /// Every submission, newest first.
+    pub fn list(&self) -> io::Result<Vec<StoredSubmission>> {
+        match self {
+            Archive::Directory(directory) => list(directory),
+            Archive::Bucket(bucket) => list_remote(bucket.clone()),
+        }
+    }
+}
+
+impl std::fmt::Display for Archive {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Archive::Directory(directory) => write!(formatter, "{}", directory.display()),
+            Archive::Bucket(bucket) => write!(formatter, "bucket {}", bucket.name()),
+        }
+    }
 }
 
 /// Every submission under `directory`, newest first: keys start with the time received.
@@ -52,27 +124,41 @@ pub fn list(directory: &Path) -> io::Result<Vec<StoredSubmission>> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     }
     if packs {
-        return list_packs(&directory.join("packs"));
+        let mut paths = Vec::new();
+        pack_files(&directory.join("packs"), &mut paths)?;
+        paths.sort();
+        let packs = paths.into_iter().map(|path| Ok((std::fs::metadata(&path)?.len(), Pack::Local(path))));
+        return submissions_of(packs.collect::<io::Result<Vec<_>>>()?);
     }
     let files = list_submissions(directory)?;
     Ok(files.into_iter().map(|file| StoredSubmission::file(file.key, file.path)).collect())
 }
 
-/// Every submission of every pack under `packs`. A pack whose index cannot be read is an
-/// error: a listing is all of the submissions or none.
-fn list_packs(packs: &Path) -> io::Result<Vec<StoredSubmission>> {
-    let mut paths = Vec::new();
-    pack_files(packs, &mut paths)?;
-    paths.sort();
-    let listed = paths
-        .par_iter()
-        .map(|path| {
-            let unreadable = |message: String| io::Error::other(format!("{}: {message}", path.display()));
-            let mut file = File::open(path)?;
-            let length = file.metadata()?.len();
-            let fetch = |range: std::ops::Range<u64>| read_range(&mut file, range).map_err(|error| error.to_string());
-            let entries = pack::read_index(length, fetch).map_err(unreadable)?;
-            let pack = Arc::new(path.clone());
+/// Every submission in the packs of `bucket` (`packs/`, at any depth), newest first, as [`list`]
+/// gives those of a directory of the same packs. Only each pack's index is downloaded.
+pub fn list_remote(bucket: Arc<dyn ReadBucket>) -> io::Result<Vec<StoredSubmission>> {
+    let mut listed = bucket.list(PACKS).map_err(|error| io::Error::other(format!("{error:#}")))?;
+    listed.sort_by(|a, b| a.key.cmp(&b.key));
+    // Anything else under packs/ is not a pack, such as the folder markers some tools create.
+    let packs = listed.into_iter().filter(|object| object.key.ends_with(".pack")).map(|object| {
+        let pack = Pack::Remote {
+            bucket: bucket.clone(),
+            key: object.key,
+            etag: object.etag,
+        };
+        (object.size, pack)
+    });
+    submissions_of(packs.collect())
+}
+
+/// Every submission of `packs`, each given with its length. A pack whose index cannot be read
+/// is an error: a listing is all of the submissions or none.
+fn submissions_of(packs: Vec<(u64, Pack)>) -> io::Result<Vec<StoredSubmission>> {
+    let listed = packs
+        .into_par_iter()
+        .map(|(length, pack)| {
+            let entries = pack::read_index(length, |range| pack.read(range)).map_err(|message| io::Error::other(format!("{}: {message}", pack.name())))?;
+            let pack = Arc::new(pack);
             Ok(entries
                 .into_iter()
                 .map(|entry| StoredSubmission {
@@ -87,7 +173,7 @@ fn list_packs(packs: &Path) -> io::Result<Vec<StoredSubmission>> {
         })
         .collect::<io::Result<Vec<_>>>()?;
 
-    // The first copy of each, in the order of the pack files' paths.
+    // The first copy of each, in the order the packs were given in.
     let mut seen = HashSet::new();
     let mut submissions: Vec<StoredSubmission> = listed.into_iter().flatten().filter(|stored| seen.insert(stored.key.clone())).collect();
     submissions.sort_by(|a, b| b.key.cmp(&a.key));
@@ -109,11 +195,139 @@ fn pack_files(directory: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-fn read_range(file: &mut File, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
+fn read_range(file: &mut File, range: Range<u64>) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; (range.end - range.start) as usize];
     file.seek(SeekFrom::Start(range.start))?;
     file.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+/// The most frames one batch reads at once, in bytes. Large enough that a bucket is asked a few
+/// times per pack, small enough that the threads of a run hold little at a time and a request
+/// that fails repeats little.
+const BATCH_BYTES: u64 = 16 << 20;
+
+/// Splits a listing into batches, as ranges of it, each read at once by [`fetch`]: submissions
+/// that follow each other in the listing and whose frames lie back to back in one pack. A
+/// submission that is a file, or a frame with no such neighbour, is a batch of its own.
+pub fn batches(listing: &[StoredSubmission]) -> Vec<Range<usize>> {
+    batches_of(listing, BATCH_BYTES)
+}
+
+fn batches_of(listing: &[StoredSubmission], most_bytes: u64) -> Vec<Range<usize>> {
+    let mut batches = Vec::new();
+    // The batch being built: where it starts in the listing, and the bytes of its pack it spans.
+    let mut open: Option<(usize, &Arc<Pack>, Range<u64>)> = None;
+    for (index, stored) in listing.iter().enumerate() {
+        let frame = match &stored.location {
+            Location::Frame { pack, offset, length } => Some((pack, *offset..*offset + *length)),
+            Location::File(_) => None,
+        };
+        if let (Some((_, pack, span)), Some((frame_pack, frame))) = (&mut open, &frame) {
+            let joins = Arc::ptr_eq(pack, frame_pack) && (frame.end == span.start || frame.start == span.end);
+            if joins && span.end - span.start + (frame.end - frame.start) <= most_bytes {
+                *span = span.start.min(frame.start)..span.end.max(frame.end);
+                continue;
+            }
+        }
+        if let Some((start, ..)) = open.take() {
+            batches.push(start..index);
+        }
+        match frame {
+            Some((pack, span)) => open = Some((index, pack, span)),
+            None => batches.push(index..index + 1),
+        }
+    }
+    if let Some((start, ..)) = open {
+        batches.push(start..listing.len());
+    }
+    batches
+}
+
+/// Reads a batch: one of [`batches`], or any single submission.
+///
+/// Fails only for a bucket, when the download does: what the batch holds would otherwise be
+/// missing from a run that looks complete. A file or a local pack that cannot be read gives
+/// unreadable submissions, which a tool reports as it reports any file it could not read.
+pub fn fetch(batch: &[StoredSubmission]) -> io::Result<Fetched<'_>> {
+    let frames = batch.iter().map(|stored| match &stored.location {
+        Location::Frame { pack, offset, length } => Some((pack, *offset..*offset + *length)),
+        Location::File(_) => None,
+    });
+    let frames: Vec<(&Arc<Pack>, Range<u64>)> = frames.flatten().collect();
+    let Some((pack, first)) = frames.first() else {
+        return match batch {
+            [_] => Ok(Fetched { batch, frames: None }),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "not a batch: files are read one at a time")),
+        };
+    };
+    let span = frames
+        .iter()
+        .fold(first.clone(), |span, (_, frame)| span.start.min(frame.start)..span.end.max(frame.end));
+    let covered: u64 = frames.iter().map(|(_, frame)| frame.end - frame.start).sum();
+    if frames.len() != batch.len() || frames.iter().any(|(other, _)| !Arc::ptr_eq(pack, other)) || covered != span.end - span.start {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a batch: its frames are not back to back in one pack",
+        ));
+    }
+    let bytes = match (pack.read(span.clone()), pack.as_ref()) {
+        (Err(message), Pack::Remote { .. }) => return Err(io::Error::other(message)),
+        (bytes, _) => bytes,
+    };
+    Ok(Fetched {
+        batch,
+        frames: Some((span.start, bytes)),
+    })
+}
+
+/// A batch as [`fetch`] read it.
+pub struct Fetched<'b> {
+    batch: &'b [StoredSubmission],
+    /// For frames: where the bytes read start in the pack, and those bytes or why the local
+    /// pack could not be read. None for a file, which is read when it is asked for.
+    frames: Option<(u64, Result<Vec<u8>, String>)>,
+}
+
+impl Fetched<'_> {
+    /// The frame of the batch's submission `index`, with its pack's name for messages.
+    fn frame(&self, index: usize) -> Option<(String, Result<&[u8], String>)> {
+        let Location::Frame { pack, offset, length } = &self.batch[index].location else {
+            return None;
+        };
+        let (start, bytes) = self.frames.as_ref().expect("a batch of frames was read");
+        let frame = bytes.as_ref().map_err(Clone::clone).map(|bytes| {
+            let from = (offset - start) as usize;
+            &bytes[from..from + *length as usize]
+        });
+        Some((pack.name(), frame))
+    }
+
+    /// The batch's submission `index`, read and inflated. Never fails: what went wrong is kept
+    /// in the submission, as [`Submission::read`] keeps it for a file, and a tool reports it as
+    /// it reports a file it could not read.
+    pub fn submission(&self, index: usize, inflater: &mut Inflater) -> Submission {
+        let stored = &self.batch[index];
+        match (&stored.location, self.frame(index)) {
+            (Location::File(path), _) => Submission::read(path, inflater),
+            (_, Some((pack, frame))) => {
+                let read = frame.and_then(|frame| record_of(frame, &stored.key)?.submission(inflater));
+                read.unwrap_or_else(|message| Submission::unreadable(stored.id_in_name(), format!("unreadable in {pack}: {message}")))
+            }
+            (Location::Frame { .. }, None) => unreachable!("a frame has a frame"),
+        }
+    }
+
+    /// The file of the batch's submission `index`: read, or for one in a pack written back
+    /// ([`Record::to_file`]).
+    pub fn file_bytes(&self, index: usize) -> Result<Vec<u8>, String> {
+        let stored = &self.batch[index];
+        match (&stored.location, self.frame(index)) {
+            (Location::File(path), _) => std::fs::read(path).map_err(|error| format!("{}: {error}", path.display())),
+            (_, Some((pack, frame))) => record_of(frame.map_err(|message| format!("{pack}: {message}"))?, &stored.key)?.to_file(),
+            (Location::Frame { .. }, None) => unreachable!("a frame has a frame"),
+        }
+    }
 }
 
 impl StoredSubmission {
@@ -132,30 +346,19 @@ impl StoredSubmission {
 
     /// The submission's file: read, or for one in a pack written back ([`Record::to_file`]).
     pub fn file_bytes(&self) -> Result<Vec<u8>, String> {
-        match &self.location {
-            Location::File(path) => std::fs::read(path).map_err(|error| format!("{}: {error}", path.display())),
-            Location::Frame { pack, offset, length } => {
-                let mut file = File::open(pack.as_path()).map_err(|error| format!("{}: {error}", pack.display()))?;
-                let frame = read_range(&mut file, *offset..*offset + *length).map_err(|error| format!("{}: {error}", pack.display()))?;
-                record_of(&frame, &self.key)?.to_file()
-            }
-        }
+        let fetched = fetch(std::slice::from_ref(self)).map_err(|error| error.to_string())?;
+        fetched.file_bytes(0)
     }
 
-    /// Reads and inflates the submission. Never fails: what went wrong is kept in the
-    /// submission, as [`Submission::read`] keeps it for a file, and a tool reports it as it
-    /// reports a file it could not read.
+    /// Reads and inflates this one submission. Never fails: what went wrong is kept in the
+    /// submission, as [`Submission::read`] keeps it for a file.
+    ///
+    /// That includes a download that failed. A tool that reads a bucket reads in batches
+    /// ([`fetch`]), where a failed download is an error and not one more unreadable submission.
     pub fn read(&self, inflater: &mut Inflater) -> Submission {
-        match &self.location {
-            Location::File(path) => Submission::read(path, inflater),
-            Location::Frame { pack, offset, length } => {
-                let mut read = || -> Result<Submission, String> {
-                    let mut file = File::open(pack.as_path()).map_err(|error| error.to_string())?;
-                    let frame = read_range(&mut file, *offset..*offset + *length).map_err(|error| error.to_string())?;
-                    record_of(&frame, &self.key)?.submission(inflater)
-                };
-                read().unwrap_or_else(|message| Submission::unreadable(self.id_in_name(), format!("unreadable in {}: {message}", pack.display())))
-            }
+        match fetch(std::slice::from_ref(self)) {
+            Ok(fetched) => fetched.submission(0, inflater),
+            Err(error) => Submission::unreadable(self.id_in_name(), error.to_string()),
         }
     }
 }
@@ -165,6 +368,8 @@ mod tests {
     use super::*;
     use crate::pack::tests::{export_string, file, options, pack_of, read, trace};
     use crate::pack::PackReader;
+    use crate::remote::tests::provider;
+    use crate::remote::MemoryBucket;
 
     /// A directory under the system's temporary one, removed when the test ends.
     struct Scratchpad(PathBuf);
@@ -321,6 +526,176 @@ mod tests {
         assert_eq!((id.as_str(), traces.len()), ("aaa", 0));
         assert!(error.as_ref().is_some_and(|error| error.contains("a.pack")), "{error:?}");
         assert_eq!(read(&other).5.len(), 1);
+    }
+
+    /// Every submission of [`submissions`] in one pack in a bucket, with the pack and the
+    /// bucket's listing of it. Frames are in the order received, so the listing, newest first,
+    /// runs through the pack backwards.
+    fn in_one_remote_pack() -> (Arc<MemoryBucket>, Vec<u8>, Vec<StoredSubmission>) {
+        let (pack, _) = pack_of(&submissions(), &options());
+        let bucket = Arc::new(MemoryBucket::new());
+        bucket.put("packs/2026/12/01/00-x.pack", pack.clone());
+        let listed = list_remote(bucket.clone()).unwrap();
+        (bucket, pack, listed)
+    }
+
+    #[test]
+    fn the_packs_of_a_bucket_list_and_read_as_the_same_packs_on_disk() {
+        let scratch = Scratchpad::new("bucket");
+        let (_, packed) = both(&scratch);
+        let bucket = Arc::new(MemoryBucket::new());
+        for pack in ["packs/2026/12/01/00-x.pack", "packs/2026/11/10/19-y.pack"] {
+            bucket.put(pack, std::fs::read(packed.join(pack)).unwrap());
+        }
+        // A folder marker, which some tools create, and whatever else lies there are no packs.
+        bucket.put("packs/2026/", Vec::new());
+        bucket.put("packs/readme.txt", b"not a pack".to_vec());
+        bucket.put("loose/2026-12/2026-12-02_000000Z_ddd.json", b"{}".to_vec());
+
+        let (on_disk, in_bucket) = (list(&packed).unwrap(), list_remote(bucket).unwrap());
+
+        let keys = |listed: &[StoredSubmission]| listed.iter().map(|stored| stored.key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&in_bucket), keys(&on_disk));
+        assert_eq!(in_bucket.len(), 3);
+        let mut inflater = Inflater::new();
+        for (remote, local) in in_bucket.iter().zip(&on_disk) {
+            let fetched = fetch(std::slice::from_ref(remote)).unwrap();
+            assert_eq!(read(&fetched.submission(0, &mut inflater)), read(&local.read(&mut inflater)), "{}", remote.key);
+            assert_eq!(fetched.file_bytes(0), local.file_bytes(), "{}", remote.key);
+        }
+    }
+
+    #[test]
+    fn neighbouring_frames_of_a_pack_are_one_batch_and_one_download() {
+        let (bucket, pack, listed) = in_one_remote_pack();
+        let entries = PackReader::open(&pack).unwrap().entries().to_vec();
+        let for_the_listing = bucket.downloads().len();
+
+        assert_eq!(batches(&listed), vec![0..3]);
+        let fetched = fetch(&listed).unwrap();
+
+        // One request, from the start of the pack's first frame to the end of its last.
+        let whole = entries[0].offset..entries[2].offset + entries[2].length;
+        assert_eq!(bucket.downloads()[for_the_listing..], [("packs/2026/12/01/00-x.pack".to_owned(), whole)]);
+        // Each submission is its own frame of what came: the newest is the pack's last.
+        let mut inflater = Inflater::new();
+        for (index, (name, bytes)) in submissions().iter().rev().enumerate() {
+            assert_eq!(listed[index].key, *name);
+            let from_file = Submission::from_json(bytes, listed[index].id_in_name(), &mut inflater);
+            assert_eq!(read(&fetched.submission(index, &mut inflater)), read(&from_file), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_batch_ends_where_the_listing_leaves_the_pack_or_skips_a_frame_and_at_its_size() {
+        let (_, pack, listed) = in_one_remote_pack();
+        let entries = PackReader::open(&pack).unwrap().entries().to_vec();
+
+        // A sample without the middle submission: its neighbours are not back to back.
+        let sample = [listed[0].clone(), listed[2].clone()];
+        assert_eq!(batches(&sample), [0..1, 1..2]);
+        // Room for the two newest frames only.
+        assert_eq!(batches_of(&listed, entries[1].length + entries[2].length), [0..2, 2..3]);
+        // A frame over the size is read alone, not left out.
+        assert_eq!(batches_of(&listed, 1), [0..1, 1..2, 2..3]);
+
+        // Two packs: the newest and the oldest submission share one, back to back, but the
+        // listing visits the other pack between them.
+        let scratch = Scratchpad::new("batches");
+        let (checkout, packed) = both(&scratch);
+        assert_eq!(batches(&list(&packed).unwrap()), [0..1, 1..2, 2..3]);
+        // Files are read one at a time.
+        assert_eq!(batches(&list(&checkout).unwrap()), [0..1, 1..2, 2..3]);
+        assert_eq!(batches(&[]), []);
+
+        // Frames of two packs whose positions happen to meet are still two reads.
+        let frame = |pack: &Arc<Pack>, offset: u64| StoredSubmission {
+            key: format!("2026-12/{offset}.json"),
+            location: Location::Frame {
+                pack: pack.clone(),
+                offset,
+                length: 100,
+            },
+        };
+        let (one, other) = (Arc::new(Pack::Local("one.pack".into())), Arc::new(Pack::Local("other.pack".into())));
+        assert_eq!(batches(&[frame(&one, 216), frame(&one, 116), frame(&other, 16)]), [0..2, 2..3]);
+    }
+
+    #[test]
+    fn a_download_that_fails_is_an_error_and_a_damaged_frame_one_unreadable_submission() {
+        let (bucket, mut pack, listed) = in_one_remote_pack();
+
+        bucket.fail_after(Some(0));
+        let error = fetch(&listed).err().expect("the download failed").to_string();
+        assert!(error.contains("no answer"), "{error}");
+        // Nothing of the batch was read as unreadable: the next attempt reads all of it.
+        bucket.fail_after(None);
+        let mut inflater = Inflater::new();
+        assert_eq!(read(&fetch(&listed).unwrap().submission(2, &mut inflater)).5.len(), 1);
+
+        // Bytes that arrived but do not decompress are that submission's trouble alone.
+        let oldest = PackReader::open(&pack).unwrap().entries()[0].clone();
+        pack[(oldest.offset + oldest.length / 2) as usize] ^= 1;
+        bucket.put("packs/2026/12/01/00-x.pack", pack);
+        let listed = list_remote(bucket).unwrap();
+        let fetched = fetch(&listed).unwrap();
+        let (id, _, _, error, _, traces) = read(&fetched.submission(2, &mut inflater));
+        assert_eq!((id.as_str(), traces.len()), ("aaa", 0));
+        assert!(
+            error.as_ref().is_some_and(|error| error.contains("memory/packs/2026/12/01/00-x.pack")),
+            "{error:?}"
+        );
+        assert_eq!(read(&fetched.submission(1, &mut inflater)).5.len(), 1);
+    }
+
+    /// The compactor takes a removed submission out of its pack under the same key. Frames of
+    /// the pack as it was listed are then other bytes.
+    #[test]
+    fn a_pack_rewritten_after_it_was_listed_is_an_error() {
+        let (bucket, _, listed) = in_one_remote_pack();
+        let (rewritten, _) = pack_of(&submissions()[1..], &options());
+        bucket.put("packs/2026/12/01/00-x.pack", rewritten);
+
+        let error = fetch(&listed).err().expect("the pack changed").to_string();
+
+        assert!(error.contains("changed since it was listed"), "{error}");
+    }
+
+    #[test]
+    fn a_pack_of_a_bucket_that_does_not_open_fails_the_listing() {
+        let (bucket, _, _) = in_one_remote_pack();
+        bucket.put("packs/2026/12/02/00-y.pack", b"not a pack".to_vec());
+        let error = list_remote(bucket).unwrap_err().to_string();
+        assert!(error.contains("memory/packs/2026/12/02/00-y.pack"), "{error}");
+    }
+
+    #[test]
+    fn frames_that_are_not_one_batch_are_refused() {
+        let (_, _, listed) = in_one_remote_pack();
+        let apart = [listed[0].clone(), listed[2].clone()];
+        assert_eq!(fetch(&apart).err().expect("not a batch").kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[ignore = "reads a real bucket: set TRACE_PACK_TEST_REMOTE to <rclone remote>:<bucket>"]
+    fn provider_gives_the_newest_submissions_of_the_archive_in_batches() {
+        let listed = list_remote(Arc::new(provider())).unwrap();
+        // Each once, newest first.
+        assert!(listed.windows(2).all(|pair| pair[0].key > pair[1].key));
+
+        // The three newest batches: each frame that comes is the submission its index names.
+        let mut read = 0;
+        for batch in batches(&listed).into_iter().take(3) {
+            let fetched = fetch(&listed[batch.clone()]).unwrap();
+            for index in 0..batch.len() {
+                let file = fetched
+                    .file_bytes(index)
+                    .unwrap_or_else(|message| panic!("{}: {message}", listed[batch.start + index].key));
+                assert!(!file.is_empty());
+                read += 1;
+            }
+        }
+        assert!(read > 3, "{read} submissions in three batches: neighbouring frames come together");
     }
 
     #[test]

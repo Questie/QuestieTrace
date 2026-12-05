@@ -1117,9 +1117,11 @@ dependencies = [
  "anyhow",
  "libdeflater",
  "rayon",
+ "rusty-s3",
  "serde_json",
  "sha2 0.10.9",
  "trace-data",
+ "ureq",
  "zstd",
 ]
 

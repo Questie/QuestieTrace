@@ -18,5 +18,8 @@ serde_json.workspace = true
 sha2.workspace = true
 zstd.workspace = true
 libdeflater.workspace = true
+# Reading packs from the archive bucket (src/remote.rs); the versions the compactor uses.
+rusty-s3 = "0.12.0"
+ureq = "3"
 
 [dev-dependencies]
