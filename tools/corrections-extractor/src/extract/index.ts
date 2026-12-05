@@ -222,14 +222,19 @@ export function withItemSparseNames(names: Map<number, Fact<string>>, locale: st
 
 type StoredField = <T, R>(key: ObserverKey, merge: (observations: Observation<T>[]) => R, extraKey?: string) => Map<number, Fact<R>>;
 
-/** mergeStartedBy without the observations of ignored NPCs and objects (emit/ignored.ts). */
-function mergeStarters(observations: Observation<StartedByStarter>[]) {
-  return mergeStartedBy(observations.filter((observation) => !isIgnoredGiver(observation.value)));
+type Giver = StartedByStarter | FinishedByFinisher;
+
+/** A merge of a quest's starters or finishers without the observations of ignored NPCs and objects (emit/ignored.ts). */
+function withoutIgnoredGivers<T extends Giver, R>(merge: (observations: Observation<T>[]) => R | undefined) {
+  return (observations: Observation<T>[]) => merge(observations.filter((observation) => !isIgnoredGiver(observation.value)));
 }
 
-/** mergeFinishedBy without the observations of ignored NPCs and objects (emit/ignored.ts). */
-function mergeFinishers(observations: Observation<FinishedByFinisher>[]) {
-  return mergeFinishedBy(observations.filter((observation) => !isIgnoredGiver(observation.value)));
+/**
+ * A merge of a quest's starters or finishers as seen, which decides its faction splits and turn-in points, and
+ * without the ignored NPCs and objects, which is exported.
+ */
+function seenAndExported<T extends Giver, R>(merge: (observations: Observation<T>[]) => R | undefined) {
+  return (observations: Observation<T>[]) => ({ seen: merge(observations), exported: withoutIgnoredGivers(merge)(observations) });
 }
 
 /**
@@ -257,6 +262,8 @@ function giversByFaction<T extends object, R>(merge: (observations: Observation<
 /**
  * The quest fields above `maxQuestId` whose Alliance and Horde values differ, as one record per quest
  * and faction. Quests known from Classic already have their faction corrections in QuestieDB.
+ * The split is decided on every giver seen; the values exported leave out the ignored NPCs and objects
+ * (emit/ignored.ts), so a faction left with no giver has no value of that field.
  */
 function factionSplitQuestValues(
   field: StoredField,
@@ -269,16 +276,30 @@ function factionSplitQuestValues(
     <T, R>(merge: (observations: Observation<T>[]) => FactionValues<R>) =>
     (observations: Observation<T>[]): FactionValues<R> =>
       (observations[0]?.entityId ?? 0) > maxQuestId ? merge(observations) : { alliance: undefined, horde: undefined };
-  const byField: [string, Map<number, Fact<FactionValues<unknown>>>][] = [
-    ["finishedBy", field("finishedBy", aboveMax(giversByFaction(mergeFinishers)), "questFactions")],
-    ["startedBy", field("startedBy", aboveMax(giversByFaction(mergeStarters)), "questFactions")],
+  const givers: [string, Map<number, Fact<FactionValues<{ seen: unknown; exported: unknown }>>>][] = [
+    ["finishedBy", field("finishedBy", aboveMax(giversByFaction(seenAndExported(mergeFinishedBy))), "questFactions")],
+    ["startedBy", field("startedBy", aboveMax(giversByFaction(seenAndExported(mergeStartedBy))), "questFactions")],
+  ];
+  const others: [string, Map<number, Fact<FactionValues<unknown>>>][] = [
     ["reputationReward", field("reputationReward", aboveMax(mergeReputationRewardByFaction))],
   ];
-  for (const [name, facts] of byField) {
+  const add = (name: string, questId: number, values: FactionValues<unknown>) => {
+    for (const [records, value] of [
+      [alliance, values.alliance],
+      [horde, values.horde],
+    ] as const) {
+      records.set(questId, { ...records.get(questId), ...(value === undefined ? {} : { [name]: value }) });
+    }
+  };
+  for (const [name, facts] of givers) {
     for (const [questId, fact] of facts) {
-      if (questId <= maxQuestId || !isFactionSplit(fact.value)) continue;
-      alliance.set(questId, { ...alliance.get(questId), [name]: fact.value.alliance });
-      horde.set(questId, { ...horde.get(questId), [name]: fact.value.horde });
+      const seen = { alliance: fact.value.alliance?.seen, horde: fact.value.horde?.seen };
+      if (questId > maxQuestId && isFactionSplit(seen)) add(name, questId, { alliance: fact.value.alliance?.exported, horde: fact.value.horde?.exported });
+    }
+  }
+  for (const [name, facts] of others) {
+    for (const [questId, fact] of facts) {
+      if (questId > maxQuestId && isFactionSplit(fact.value)) add(name, questId, fact.value);
     }
   }
   return { alliance, horde };
@@ -428,13 +449,16 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
   const zoneOrSortFacts = aggregateScalarSummary(scalars.zoneOrSort);
   const field = <T, R>(key: ObserverKey, merge: (observations: Observation<T>[]) => R, extraKey?: string) =>
     aggregateStoredField<T, R>(store, key, merge, extraKey);
-  const finishedByFacts = onlyDefinedFacts(field("finishedBy", mergeFinishers));
+  // The turn-in points are placed on the finishers as seen, though the ignored ones are left out of the export.
+  const finishedByBoth = field("finishedBy", seenAndExported(mergeFinishedBy));
+  const seenFinishedByFacts = onlyDefinedFacts(mapFacts(finishedByBoth, (value) => value.seen));
+  const finishedByFacts = onlyDefinedFacts(mapFacts(finishedByBoth, (value) => value.exported));
   // Quest turn-in POIs are spawns of the quest's single finisher: they join its spawn observations.
   // They are kept apart from the observed spawns, so finalize can run again on the same accumulator.
   store.clear("npcTurnInSpawns");
   store.clear("objectTurnInSpawns");
   for (const pois of store.stream<TurnInPoiValue>("turnInPoi")) {
-    const turnInSpawns = turnInPoiSpawns(pois, finishedByFacts);
+    const turnInSpawns = turnInPoiSpawns(pois, seenFinishedByFacts);
     store.add("npcTurnInSpawns", turnInSpawns.npcs);
     store.add("objectTurnInSpawns", turnInSpawns.objects);
   }
@@ -446,7 +470,7 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
   for (const [questId, fact] of questXpFacts) {
     if (fact.value !== undefined) questXpRows.set(questId, { level: questLevelFacts.get(questId)!.value, xp: fact.value });
   }
-  const startedByFacts = onlyDefinedFacts(field("startedBy", mergeStarters));
+  const startedByFacts = onlyDefinedFacts(field("startedBy", withoutIgnoredGivers(mergeStartedBy)));
   const characterRequirements = mergeAllCharacterRequirements(scalars.questCharacters, scalars.characterLevels);
   const covered = withAllObjectivesCovered(
     withObjectives(field("objectives", mergeObjectivesWithCompletions, "triggerEnd")),
@@ -552,8 +576,9 @@ export function finalize(acc: ExtractAccumulator, options: Omit<ExtractOptions, 
 
   const staticQuestRecords = new Map<number, Record<string, unknown>>();
   for (const [id, record] of exportedQuestRecords) {
-    const split = factionSplits.alliance.get(id);
-    const kept = split ? Object.fromEntries(Object.entries(record).filter(([name]) => !(name in split))) : record;
+    // A faction left with no giver has no value of the field, so a field is split when either faction has it.
+    const splits = [factionSplits.alliance.get(id), factionSplits.horde.get(id)].filter((split) => split !== undefined);
+    const kept = splits.length > 0 ? Object.fromEntries(Object.entries(record).filter(([name]) => !splits.some((split) => name in split))) : record;
     if (Object.keys(kept).length > 0) staticQuestRecords.set(id, kept);
   }
 
