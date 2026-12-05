@@ -39,6 +39,18 @@ describe("parseForeverRaceFixes", () => {
     );
   });
 
+  it("should ignore a commented-out mask and read one with a trailing comment", () => {
+    const lua = `
+        [1] = { -- First
+            -- [questKeys.requiredRaces] = raceIDs.ORC,
+        },
+        [2] = {
+            [questKeys.requiredRaces] = raceIDs.TAUREN, -- only Tauren
+        },`;
+
+    expect(parseForeverRaceFixes(lua)).toEqual(new Map([[2, 32]]));
+  });
+
   it("should skip a mask with a name it does not know", () => {
     expect(parseForeverRaceFixes("[1] = {\n [questKeys.requiredRaces] = raceIDs.GOBLINS,\n},")).toEqual(new Map());
   });
