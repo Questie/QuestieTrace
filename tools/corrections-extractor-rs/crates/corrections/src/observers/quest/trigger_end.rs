@@ -61,7 +61,9 @@ struct ZoneTally {
 
 /// Contributors who completed each credited objective (medium confidence), by its text: how many
 /// completions a quest's progress matches must explain a share of (TS
-/// `mergeObjectivesWithCompletions`). `contributor_of` names the contributor of a session.
+/// `mergeObjectivesWithCompletions`). A lower bound: completions not seen unfinished first, or
+/// without a position, have no such observation. `contributor_of` names the contributor of a
+/// session.
 pub fn credit_completions(observations: &[Observation<QuestTriggerEndValue>], contributor_of: impl Fn(SessionId) -> ContributorId) -> HashMap<String, usize> {
     let mut completed_by: HashMap<&str, HashSet<ContributorId>> = HashMap::new();
     for obs in observations.iter().filter(|obs| obs.confidence == Confidence::Medium) {
