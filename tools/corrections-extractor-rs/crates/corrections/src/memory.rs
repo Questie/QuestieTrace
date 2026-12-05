@@ -82,7 +82,7 @@ impl HeapSize for QuestTriggerEndValue {
 
 impl HeapSize for ReputationTurnInValue {
     fn heap_size(&self) -> usize {
-        self.gains.heap_size() + self.spillover.heap_size()
+        self.gains.heap_size() + self.spillover.heap_size() + self.capped.capacity() * std::mem::size_of::<f64>()
     }
 }
 

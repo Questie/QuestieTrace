@@ -162,7 +162,8 @@ codec_struct!(QuestTriggerEndValue { text, locations });
 codec_struct!(ReputationTurnInValue {
     player_faction,
     gains,
-    spillover
+    spillover,
+    capped
 });
 codec_struct!(QuestXpValue { xp, player_level });
 codec_struct!(NpcDrop { npc_id });
@@ -318,6 +319,7 @@ mod tests {
             player_faction: Faction::Horde,
             gains: FactionRecord::from([(72.0, 250.0), (1134.0, -25.0)]),
             spillover: FactionRecord::default(),
+            capped: vec![87.0],
         }]);
         round_trip(&[QuestXpValue {
             xp: 1450.0,

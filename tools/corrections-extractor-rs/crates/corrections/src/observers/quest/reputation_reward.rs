@@ -27,7 +27,12 @@
 //!   MAX_BONUS_FACTOR times its size are rested/event bonuses, so a gain or loss of that size is
 //!   never counted against it. Lower amounts (e.g. cut off at a reputation cap) still count
 //!   against it.
-//! - Turn-ins without any change are ignored: every faction was capped.
+//! - A faction at the bottom of hated or the top of exalted right after the turn-in is recorded
+//!   as capped instead of with its change, which the limit may have cut off, together with its
+//!   spillover. Every faction at a limit is listed, not only the quest's, and a change that just
+//!   reaches a limit is dropped too. A capped faction's turn-ins do not count against its
+//!   presence.
+//! - Turn-ins without any other change are ignored.
 //! - A quest is dropped when both Alliance and Horde turned it in and their results differ,
 //!   including when one side has too little data to decide.
 
@@ -93,6 +98,11 @@ impl FactionRecord {
         self.0.insert(at, (id, value));
     }
 
+    /// `delete record[id]`.
+    fn remove(&mut self, id: f64) {
+        self.0.retain(|&(key, _)| key != id);
+    }
+
     fn contains(&self, id: f64) -> bool {
         self.0.iter().any(|&(key, _)| key == id)
     }
@@ -131,6 +141,9 @@ pub struct ReputationTurnInValue {
     pub gains: FactionRecord,
     /// factionID -> factionID of the gain it spilled over from.
     pub spillover: FactionRecord,
+    /// Factions at the bottom of hated or the top of exalted after the turn-in, whose change may be
+    /// cut off; empty when none is (TS leaves `capped` out).
+    pub capped: Vec<f64>,
 }
 
 const CHANGE_WINDOW: f64 = 0.5;
@@ -141,6 +154,8 @@ const MIN_PRESENCE_SHARE: f64 = 0.5;
 const SPILLOVER_RATIO: f64 = 4.0;
 const SPILLOVER_TOLERANCE: f64 = 1.0;
 const MAX_BONUS_FACTOR: f64 = 1.1;
+const HATED: f64 = 1.0;
+const EXALTED: f64 = 8.0;
 
 /// Whether an amount is the base amount raised by a bonus, which never lowers a gain or a loss.
 fn is_bonus(amount: f64, base: f64) -> bool {
@@ -176,6 +191,22 @@ impl FactionApi {
         }
     }
 
+    /// Whether a sample is at the bottom of hated or the top of exalted, where reputation changes
+    /// are cut off.
+    fn is_at_limit(self, value: &Value, standing: Option<f64>) -> bool {
+        let Some(standing) = standing else { return false };
+        let (reaction, min, max) = match self {
+            FactionApi::FactionData => (value.get("reaction"), value.get("currentReactionThreshold"), value.get("nextReactionThreshold")),
+            FactionApi::FactionInfo => (value.get(3), value.get(4), value.get(5)),
+        };
+        let number = |field: Option<&Value>| field.and_then(Value::as_num);
+        match (number(reaction), number(min), number(max)) {
+            (Some(HATED), Some(min), _) => standing <= min,
+            (Some(EXALTED), _, Some(max)) => standing >= max - 1.0,
+            _ => false,
+        }
+    }
+
     fn name<'v>(self, value: &'v Value) -> Option<&'v str> {
         match self {
             FactionApi::FactionData => value.get("name")?.as_str(),
@@ -188,6 +219,7 @@ struct StandingSample {
     t: f64,
     /// None when the sample holds no standing.
     standing: Option<f64>,
+    at_limit: bool,
 }
 
 /// The faction streams of each api with a numeric key, as (factionID, key, entries).
@@ -213,9 +245,14 @@ fn standing_streams(session: &Session) -> IndexMap<Num, Vec<Vec<StandingSample>>
                 continue;
             }
             // `!value || typeof value !== "object"`: only tables have a standing.
-            let samples = entries.iter().map(|entry| StandingSample {
-                t: entry_t(entry),
-                standing: entry_v(entry).filter(|v| v.is_table()).and_then(|v| api.standing(v)),
+            let samples = entries.iter().map(|entry| {
+                let table = entry_v(entry).filter(|v| v.is_table());
+                let standing = table.and_then(|v| api.standing(v));
+                StandingSample {
+                    t: entry_t(entry),
+                    standing,
+                    at_limit: table.is_some_and(|v| api.is_at_limit(v, standing)),
+                }
             });
             streams.entry(Num(faction_id)).or_default().push(samples.collect());
         }
@@ -276,14 +313,37 @@ fn chat_gains(messages: &[String], faction_ids: &HashMap<String, f64>) -> Option
 /// Last standing at or before `t` (strictly before when `strict`): None when nothing was
 /// sampled yet (TS undefined), Some(None) for a sample without standing (TS null).
 fn standing_at(stream: &[StandingSample], t: f64, strict: bool) -> Option<Option<f64>> {
+    sample_at(stream, t, strict).map(|sample| sample.standing)
+}
+
+/// The last sample at or before `t` (strictly before when `strict`).
+fn sample_at(stream: &[StandingSample], t: f64, strict: bool) -> Option<&StandingSample> {
     let mut result = None;
     for sample in stream {
         if if strict { sample.t >= t } else { sample.t > t } {
             break;
         }
-        result = Some(sample.standing);
+        result = Some(sample);
     }
     result
+}
+
+/// The stream a faction's change around `t` is read from: the first with a standing on both
+/// sides, else the preferred one.
+fn stream_at(faction_streams: &[Vec<StandingSample>], t: f64) -> &[StandingSample] {
+    let has_both = |stream: &&Vec<StandingSample>| {
+        matches!(standing_at(stream, t - CHANGE_WINDOW, true), Some(Some(_))) && matches!(standing_at(stream, t + CHANGE_WINDOW, false), Some(Some(_)))
+    };
+    faction_streams.iter().find(has_both).unwrap_or(&faction_streams[0])
+}
+
+/// Factions at a reputation limit right after `t`, whose change at `t` may be cut off.
+fn capped_factions(streams: &IndexMap<Num, Vec<Vec<StandingSample>>>, t: f64) -> Vec<f64> {
+    streams
+        .iter()
+        .filter(|(_, faction_streams)| sample_at(stream_at(faction_streams, t), t + CHANGE_WINDOW, false).is_some_and(|sample| sample.at_limit))
+        .map(|(faction_id, _)| faction_id.0)
+        .collect()
 }
 
 /// Gains from the reputation values around `t`; None when a faction was first seen within
@@ -291,17 +351,11 @@ fn standing_at(stream: &[StandingSample], t: f64, strict: bool) -> Option<Option
 fn standing_gains(streams: &IndexMap<Num, Vec<Vec<StandingSample>>>, t: f64) -> Option<FactionRecord> {
     let mut gains = FactionRecord::default();
     for (faction_id, faction_streams) in streams {
-        let boundaries: Vec<_> = faction_streams
-            .iter()
-            .map(|stream| (standing_at(stream, t - CHANGE_WINDOW, true), standing_at(stream, t + CHANGE_WINDOW, false)))
-            .collect();
-        // The first stream with a standing at both boundaries wins; otherwise the preferred one.
-        let (before, after) = boundaries
-            .iter()
-            .find(|(before, after)| matches!((before, after), (Some(Some(_)), Some(Some(_)))))
-            .unwrap_or(&boundaries[0]);
+        let stream = stream_at(faction_streams, t);
+        let (before, after) = (standing_at(stream, t - CHANGE_WINDOW, true), standing_at(stream, t + CHANGE_WINDOW, false));
         let Some(after) = after else { continue };
-        let Some(before) = before else { return None };
+        // A faction first seen within the window: the whole turn-in is unreadable.
+        let before = before?;
         let (Some(before), Some(after)) = (before, after) else { continue };
         if before == after {
             continue;
@@ -394,13 +448,29 @@ pub fn observe(session: &Session) -> Vec<Observation<ReputationTurnInValue>> {
             let faction_ids = faction_ids.get_or_insert_with(|| faction_ids_by_name(session));
             gains = chat_gains(&messages, faction_ids);
         }
-        let Some(gains) = gains.filter(|gains| !gains.is_empty()) else { continue };
-
-        let (gains, spillover) = split_spillover(&gains);
+        let Some(gains) = gains else { continue };
+        let capped = capped_factions(streams, t);
+        // Split before dropping capped factions, so the spillover of a capped faction is not taken
+        // for a gain.
+        let (mut gains, spillover) = split_spillover(&gains);
+        for &faction_id in &capped {
+            gains.remove(faction_id);
+        }
+        let mut kept_spillover = FactionRecord::default();
+        for (faction_id, source) in spillover
+            .iter()
+            .filter(|&(faction_id, source)| !capped.contains(&faction_id) && !capped.contains(&source))
+        {
+            kept_spillover.insert(faction_id, source);
+        }
+        if gains.is_empty() && kept_spillover.is_empty() {
+            continue;
+        }
         let value = ReputationTurnInValue {
             player_faction,
             gains,
-            spillover,
+            spillover: kept_spillover,
+            capped,
         };
         observations.push(Observation::new(quest_id as i64, value, Confidence::High, t));
     }
@@ -422,7 +492,8 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
     if observations.is_empty() {
         return None;
     }
-    let presence_needed = observations.len() as f64 * MIN_PRESENCE_SHARE;
+    // Turn-ins that could show a faction's change: those where it was not at a reputation limit.
+    let presence_needed = |faction_id: &Num| observations.iter().filter(|obs| !obs.value.capped.contains(&faction_id.0)).count() as f64 * MIN_PRESENCE_SHARE;
 
     // factionID -> amount -> sessions; JS Map keys turn -0 into 0.
     let mut sessions_by_faction: IndexMap<Num, IndexMap<Num, IndexSet<SessionId>>> = IndexMap::new();
@@ -441,7 +512,7 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
 
     let mut rewards: QuestReputationRewardValue = Vec::new();
     for (faction_id, amounts) in &sessions_by_faction {
-        if (turn_ins_by_faction[faction_id] as f64) < presence_needed {
+        if (turn_ins_by_faction[faction_id] as f64) < presence_needed(faction_id) {
             continue;
         }
         let supported: IndexMap<Num, &IndexSet<SessionId>> = amounts
@@ -491,7 +562,7 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
             continue;
         }
         let turn_ins: usize = sources.values().sum();
-        if (turn_ins as f64) < presence_needed {
+        if (turn_ins as f64) < presence_needed(faction_id) {
             continue;
         }
         if spillover_sessions.get(faction_id).map_or(0, HashSet::len) < MIN_SESSIONS {
@@ -633,7 +704,133 @@ mod tests {
             player_faction: Faction::Horde,
             gains: gains.into(),
             spillover: spillover.into(),
+            capped: vec![],
         }
+    }
+
+    const HATED_FIELDS: [(&str, f64); 3] = [("reaction", 1.0), ("currentReactionThreshold", -42000.0), ("nextReactionThreshold", -6000.0)];
+    const EXALTED_FIELDS: [(&str, f64); 3] = [("reaction", 8.0), ("currentReactionThreshold", 42000.0), ("nextReactionThreshold", 43000.0)];
+
+    /// One faction's C_Reputation samples (t, standing), each with `fields` (a standing's reaction
+    /// and thresholds).
+    type FactionSamples<'s> = (u32, &'s [(f64, f64)], &'s [(&'s str, f64)]);
+
+    /// An orc's session with turn-in events and C_Reputation samples of factions.
+    fn limits_session(events: Vec<Json>, standings: &[FactionSamples]) -> Json {
+        let mut factions = serde_json::Map::new();
+        for &(faction_id, samples, fields) in standings {
+            let entries = samples
+                .iter()
+                .map(|&(t, value)| {
+                    let mut sample = json!({ "name": faction_name(faction_id), "factionID": faction_id, "currentStanding": value });
+                    for &(field, value) in fields {
+                        sample[field] = json!(value);
+                    }
+                    api_sample(t, sample)
+                })
+                .collect();
+            factions.insert(faction_id.to_string(), Json::Array(entries));
+        }
+        session_json(
+            json!({
+                "GetLocale": { "player": [api_sample(0.0, json!("enUS"))] },
+                "UnitRace": { "player": [api_sample(0.0, orc())] },
+                "UnitFactionGroup": { "player": [api_sample(0.0, horde())] },
+                "C_Reputation.GetFactionDataByID": factions,
+            }),
+            events,
+        )
+    }
+
+    fn capped_value<const G: usize>(gains: [(f64, f64); G], capped: &[f64]) -> ReputationTurnInValue {
+        ReputationTurnInValue {
+            capped: capped.to_vec(),
+            ..turn_in_value(gains, [])
+        }
+    }
+
+    #[test]
+    fn records_a_loss_cut_off_at_the_bottom_of_hated_and_a_faction_already_there_as_capped() {
+        let cut_off = limits_session(
+            vec![turn_in(10.0, 99001.0)],
+            &[
+                (68, &[(0.0, 3000.0), (10.0, 4000.0)], &[]),
+                (87, &[(0.0, -40000.0), (10.0, -42000.0)], &HATED_FIELDS),
+            ],
+        );
+        assert_eq!(values(&cut_off), [capped_value([(68.0, 1000.0)], &[87.0])]);
+        let already = limits_session(
+            vec![turn_in(10.0, 99001.0)],
+            &[(68, &[(0.0, 3000.0), (10.0, 4000.0)], &[]), (87, &[(0.0, -42000.0)], &HATED_FIELDS)],
+        );
+        assert_eq!(values(&already), [capped_value([(68.0, 1000.0)], &[87.0])]);
+    }
+
+    #[test]
+    fn records_a_gain_cut_off_at_the_top_of_exalted_as_capped_and_keeps_one_that_leaves_hated() {
+        let exalted = limits_session(
+            vec![turn_in(10.0, 99001.0)],
+            &[
+                (68, &[(0.0, 42900.0), (10.0, 42999.0)], &EXALTED_FIELDS),
+                (87, &[(0.0, 400.0), (10.0, 375.0)], &[]),
+            ],
+        );
+        assert_eq!(values(&exalted), [capped_value([(87.0, -25.0)], &[68.0])]);
+        let leaving = limits_session(vec![turn_in(10.0, 99001.0)], &[(87, &[(0.0, -42000.0), (10.0, -41750.0)], &HATED_FIELDS)]);
+        assert_eq!(values(&leaving), [turn_in_value([(87.0, 250.0)], [])]);
+    }
+
+    #[test]
+    fn drops_the_spillover_of_a_capped_faction_and_turn_ins_where_every_changed_faction_is_capped() {
+        let spillover = limits_session(
+            vec![turn_in(10.0, 99001.0)],
+            &[
+                (68, &[(0.0, 42900.0), (10.0, 42999.0)], &EXALTED_FIELDS),
+                (76, &[(0.0, 5000.0), (10.0, 5025.0)], &[]),
+                (87, &[(0.0, 400.0), (10.0, 375.0)], &[]),
+            ],
+        );
+        assert_eq!(values(&spillover), [capped_value([(87.0, -25.0)], &[68.0])]);
+        let all_capped = limits_session(vec![turn_in(10.0, 99001.0)], &[(87, &[(0.0, -42000.0)], &HATED_FIELDS)]);
+        assert_eq!(values(&all_capped), []);
+    }
+
+    /// GetFactionInfoByID's sample: name at 1, standing id at 3, bar min and max at 4 and 5, bar
+    /// value at 6.
+    fn legacy_at_hated(t: f64, bar_value: f64) -> Json {
+        api_sample(
+            t,
+            packed(&[
+                json!("Bloodsail Buccaneers"),
+                Json::Null,
+                json!(1),
+                json!(-42000),
+                json!(-6000),
+                json!(bar_value),
+            ]),
+        )
+    }
+
+    #[test]
+    fn reads_the_limits_of_the_legacy_faction_api_from_the_stream_the_change_is_read_from() {
+        let session = |modern: Json| {
+            session_json(
+                json!({
+                    "UnitRace": { "player": [api_sample(0.0, orc())] },
+                    "UnitFactionGroup": { "player": [api_sample(0.0, horde())] },
+                    "C_Reputation.GetFactionDataByID": modern,
+                    "GetFactionInfoByID": { "87": [legacy_at_hated(0.0, -42000.0)] },
+                }),
+                vec![turn_in(10.0, 99001.0)],
+            )
+        };
+        let sample = |faction_id: u32, t: f64, standing: f64| api_sample(t, json!({ "factionID": faction_id, "currentStanding": standing }));
+        // 87 has only the legacy stream, at the bottom of hated.
+        let legacy_only = session(json!({ "68": [sample(68, 0.0, 3000.0), sample(68, 10.0, 3100.0)] }));
+        assert_eq!(values(&legacy_only), [capped_value([(68.0, 100.0)], &[87.0])]);
+        // 87's change is read from its modern stream, which is at no limit.
+        let modern = session(json!({ "87": [sample(87, 0.0, 400.0), sample(87, 10.0, 375.0)] }));
+        assert_eq!(values(&modern), [turn_in_value([(87.0, -25.0)], [])]);
     }
 
     #[test]
@@ -890,6 +1087,7 @@ mod tests {
             player_faction: faction,
             gains: gains.into(),
             spillover: spillover.into(),
+            capped: vec![],
         };
         Observation {
             entity_id: 1,
@@ -1078,6 +1276,51 @@ mod tests {
     fn merge_drops_spillover_whose_source_reward_was_not_decided() {
         let observations = [vote(1, A, [(69.0, 100.0)], [(47.0, 69.0)]), vote(2, A, [(69.0, 50.0)], [(47.0, 69.0)])];
         assert_eq!(merge(&observations), None);
+    }
+
+    fn capped_vote<const G: usize, const S: usize>(
+        session: u32,
+        gains: [(f64, f64); G],
+        spillover: [(f64, f64); S],
+        capped: &[f64],
+    ) -> Observation<ReputationTurnInValue> {
+        let mut observation = vote(session, A, gains, spillover);
+        observation.value.capped = capped.to_vec();
+        observation
+    }
+
+    #[test]
+    fn merge_does_not_count_turn_ins_with_a_capped_faction_against_its_presence() {
+        let observations = [
+            vote(1, A, [(92.0, -5000.0), (93.0, 1000.0)], []),
+            vote(2, A, [(92.0, -5000.0), (93.0, 1000.0)], []),
+            capped_vote(3, [(93.0, 1000.0)], [], &[92.0]),
+            capped_vote(4, [(93.0, 1000.0)], [], &[92.0]),
+            capped_vote(5, [(93.0, 1000.0)], [], &[92.0]),
+        ];
+        assert_eq!(merge(&observations), Some(vec![(92.0, -5000.0), (93.0, 1000.0)]));
+        // Missing from most turn-ins without being capped: still dropped.
+        let observations = [
+            vote(1, A, [(92.0, -5000.0), (93.0, 1000.0)], []),
+            vote(2, A, [(92.0, -5000.0), (93.0, 1000.0)], []),
+            capped_vote(3, [(93.0, 1000.0)], [], &[92.0]),
+            vote(4, A, [(93.0, 1000.0)], []),
+            vote(5, A, [(93.0, 1000.0)], []),
+            vote(6, A, [(93.0, 1000.0)], []),
+        ];
+        assert_eq!(merge(&observations), Some(vec![(93.0, 1000.0)]));
+    }
+
+    #[test]
+    fn merge_does_not_count_turn_ins_with_a_capped_faction_against_its_spillover_presence() {
+        let observations = [
+            vote(1, A, [(69.0, 100.0)], [(47.0, 69.0)]),
+            vote(2, A, [(69.0, 100.0)], [(47.0, 69.0)]),
+            capped_vote(3, [(69.0, 100.0)], [], &[47.0]),
+            capped_vote(4, [(69.0, 100.0)], [], &[47.0]),
+            capped_vote(5, [(69.0, 100.0)], [], &[47.0]),
+        ];
+        assert_eq!(merge(&observations), Some(vec![(47.0, 25.0), (69.0, 100.0)]));
     }
 
     #[test]
