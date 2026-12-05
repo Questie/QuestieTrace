@@ -549,13 +549,23 @@ fn is_watch_objective(name: &str) -> bool {
     ["watch ", "observe ", "witness "].iter().any(|prefix| starts_with_ascii_ci(name, prefix))
 }
 
+/// Objectives won by talking someone round, which get the talk icon ("Recruit 5 Ogre Miners" is
+/// "Ogre Miners recruited"): `/^(recruit|convince|persuade) |\s(recruited|convinced|persuaded)$/i`.
+fn is_persuade_objective(name: &str) -> bool {
+    ["recruit ", "convince ", "persuade "].iter().any(|prefix| starts_with_ascii_ci(name, prefix))
+        || ["recruited", "convinced", "persuaded"].iter().any(|word| ends_with_whitespace_and(name, word))
+}
+
 /// The map icon of a creature matched by an objective's progress (TS merge `progressIcon`):
-/// "talk" or "event" for talk objectives, "event" for watching something, none for kills,
-/// "interact" for every other action ("Pinto Horse", "Brie found").
+/// "talk" or "event" for talk objectives and talking someone round, "event" for watching
+/// something, none for kills, "interact" for every other action ("Pinto Horse", "Brie found").
 fn progress_icon(text: &str) -> Option<CreatureIcon> {
     let name = js::trim(strip_objective_progress(text));
     if is_watch_objective(name) {
         return Some(CreatureIcon::Event);
+    }
+    if is_persuade_objective(name) {
+        return Some(CreatureIcon::Talk);
     }
     talk_objective_icon(name).or_else(|| (!is_kill_objective(name)).then_some(CreatureIcon::Interact))
 }
@@ -1725,6 +1735,10 @@ mod tests {
             ("0/3 Destroy the Gnoll Tents", "Gnoll Tent", None),
             ("0/1 Watch Ott craft the blade", "Ott", Some(CreatureIcon::Event)),
             ("0/1 Witness the Stormpike Apocalypse", "Stormpike Apocalypse", Some(CreatureIcon::Event)),
+            ("0/5 Ogre Miners recruited", "Ogre Miner", Some(CreatureIcon::Talk)),
+            ("0/1 Convince the Twilight Miner", "Twilight Miner", Some(CreatureIcon::Talk)),
+            ("0/3 Persuade the Farmers", "Farmer", Some(CreatureIcon::Talk)),
+            ("0/8 Deathguards motivated", "Deathguard Cyrus", Some(CreatureIcon::Interact)),
         ];
         for (text, npc, icon) in cases {
             let merged = merge(&[obs(vec![by_progress(npc, text, 7.0, 0)], 1.0, 1)]);
