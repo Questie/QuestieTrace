@@ -6,7 +6,6 @@ pub mod codec;
 pub mod guid;
 pub mod item_link;
 pub mod js;
-pub mod memory;
 pub mod observation;
 pub mod observe;
 pub mod observers;

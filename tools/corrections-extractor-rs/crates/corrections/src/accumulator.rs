@@ -3,13 +3,15 @@
 //! merge in a log on disk ([`crate::spilled`]).
 //! (Which session copies are folded at all is decided in run.rs.)
 
-use crate::aggregate::{Num, ScalarSummary, SessionScalars};
+use crate::aggregate::{Num, SessionScalars};
 use crate::memory::FieldMemory;
-use crate::observation::{ContributorId, Localized, Observation, SessionId, Sessions};
+use crate::merge::quest::characters::CharacterTally;
+use crate::merge::scalars::ScalarSummary;
+use crate::merge::sessions::{ContributorId, Sessions};
+use crate::observation::{Localized, Observation, SessionId};
 use crate::observe::{StagedLookups, StagedSession};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
-use crate::observers::quest::characters::CharacterTally;
 use crate::observers::quest::finished_by::FinishedByFinisher;
 use crate::observers::quest::objectives::ObjectiveSlot;
 use crate::observers::quest::objectives_text::QuestObjectivesTextValue;

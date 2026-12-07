@@ -1,5 +1,6 @@
-//! Field observers: one module per field and entity, each with its value type, observer and
-//! (for fields with a custom merge) merge, next to their tests. See DESIGN.md.
+//! Field observers: one module per field and entity, each with its value type and observer, next
+//! to their tests. The merges of what they observe are in the `corrections` crate, under the same
+//! names (`merge/`). See DESIGN.md.
 
 pub mod guid_encounters;
 pub mod item;

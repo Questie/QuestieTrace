@@ -37,9 +37,11 @@ pub fn supported_ids<T, const KINDS: usize>(observations: &[Observation<T>], giv
 
 #[cfg(test)]
 mod tests {
+    use crate::merge::quest::finished_by::{self, FinishedByValue};
+    use crate::merge::quest::started_by::{self, StartedByValue};
     use crate::observation::{Confidence, Observation, SessionId};
-    use crate::observers::quest::finished_by::{self, FinishedByFinisher, FinishedByValue};
-    use crate::observers::quest::started_by::{self, StartedByStarter, StartedByValue};
+    use crate::observers::quest::finished_by::FinishedByFinisher;
+    use crate::observers::quest::started_by::StartedByStarter;
 
     /// `value` seen in `sessions` sessions, `per_session` times in each (relations.test.ts `seen`).
     fn seen<T: Clone>(value: T, sessions: u32, per_session: u32) -> Vec<Observation<T>> {

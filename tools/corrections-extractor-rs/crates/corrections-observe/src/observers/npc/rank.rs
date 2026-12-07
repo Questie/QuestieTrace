@@ -4,16 +4,10 @@
 //!
 //! UnitClassification[token] from Modules/Trackers/UnitState.lua, paired with the NPC's GUID
 //! (see unit_state.rs).
-//!
-//! The classification is static, so sessions can only disagree through a wrong pairing. The
-//! rank seen in the most sessions wins; a tie or a rank seen in only one session gives no
-//! value. Rank 0 is not exported, since it adds nothing over nil.
 
-use crate::observation::{Confidence, Observation, SessionId};
+use crate::observation::{Confidence, Observation};
 use crate::observers::npc::unit_state::unit_state_encounters;
-use indexmap::{IndexMap, IndexSet};
 use rustc_hash::FxHashSet;
-use std::cmp::Reverse;
 use trace_data::Session;
 
 fn rank_by_classification(classification: &str) -> Option<i64> {
@@ -26,8 +20,6 @@ fn rank_by_classification(classification: &str) -> Option<i64> {
         _ => None,
     }
 }
-
-const MIN_SESSIONS: usize = 2;
 
 /// Each rank of each NPC once per session.
 pub fn observe(session: &Session) -> Vec<Observation<i64>> {
@@ -43,23 +35,6 @@ pub fn observe(session: &Session) -> Vec<Observation<i64>> {
         observations.push(Observation::new(encounter.npc_id, rank, Confidence::High, encounter.t));
     }
     observations
-}
-
-/// None when no rank is reliable enough to export, or the rank is 0.
-pub fn merge(observations: &[Observation<i64>]) -> Option<i64> {
-    let mut sessions_by_rank: IndexMap<i64, IndexSet<SessionId>> = IndexMap::new();
-    for obs in observations {
-        sessions_by_rank.entry(obs.value).or_default().insert(obs.session);
-    }
-    let mut counts: Vec<(i64, usize)> = sessions_by_rank.iter().map(|(&rank, sessions)| (rank, sessions.len())).collect();
-    // Stable, like JS sort: equal counts keep their first-seen order.
-    counts.sort_by_key(|&(_, count)| Reverse(count));
-    let (best_rank, best_count) = *counts.first()?;
-    let second_count = counts.get(1).map(|&(_, count)| count);
-    if best_count < MIN_SESSIONS || Some(best_count) == second_count {
-        return None;
-    }
-    (best_rank != 0).then_some(best_rank)
 }
 
 #[cfg(test)]
@@ -87,13 +62,6 @@ mod tests {
         })
     }
 
-    fn vote(session: u32, rank: i64) -> Observation<i64> {
-        Observation {
-            session: SessionId(session),
-            ..Observation::new(1, rank, Confidence::High, 0.0)
-        }
-    }
-
     #[test]
     fn maps_each_classification_to_its_rank() {
         let cases = [
@@ -108,8 +76,7 @@ mod tests {
         for (classification, rank) in cases {
             let functions = json!({
                 "UnitGUID": { "target": [sample(5.0, creature_guid(200001).into())] },
-                "UnitClassification": { "target": [sample(5.0, classification.into())] },
-            });
+                "UnitClassification": { "target": [sample(5.0, classification.into())] }});
             assert_eq!(observed(functions, vec![]), [(200001, rank, Confidence::High, 5.0)], "{classification}");
         }
     }
@@ -118,8 +85,7 @@ mod tests {
     fn skips_unknown_classifications() {
         let functions = json!({
             "UnitGUID": { "target": [sample(5.0, creature_guid(200001).into())] },
-            "UnitClassification": { "target": [sample(5.0, "unknown".into())] },
-        });
+            "UnitClassification": { "target": [sample(5.0, "unknown".into())] }});
         assert_eq!(observed(functions, vec![]), []);
     }
 
@@ -127,8 +93,7 @@ mod tests {
     fn does_not_pair_a_stale_classification_with_a_guid_sampled_at_another_event() {
         let functions = json!({
             "UnitGUID": { "target": [sample(3.0, creature_guid(200001).into()), sample(8.0, creature_guid(200002).into())] },
-            "UnitClassification": { "target": [sample(3.0, "elite".into())] },
-        });
+            "UnitClassification": { "target": [sample(3.0, "elite".into())] }});
         let events = vec![event(3.0, "PLAYER_TARGET_CHANGED", packed(&[])), event(8.0, "QUEST_DETAIL", packed(&[]))];
         let ids: Vec<i64> = observed(functions, events).into_iter().map(|(id, ..)| id).collect();
         assert_eq!(ids, [200001]);
@@ -138,34 +103,8 @@ mod tests {
     fn records_one_observation_per_npc_and_rank_in_a_session() {
         let functions = json!({
             "UnitGUID": { "target": [sample(3.0, creature_guid(200001).into()), sample(4.0, Json::Null), sample(5.0, creature_guid(200001).into())] },
-            "UnitClassification": { "target": [sample(3.0, "elite".into()), sample(4.0, "normal".into()), sample(5.0, "elite".into())] },
-        });
+            "UnitClassification": { "target": [sample(3.0, "elite".into()), sample(4.0, "normal".into()), sample(5.0, "elite".into())] }});
         let ranks: Vec<(i64, i64)> = observed(functions, vec![]).into_iter().map(|(id, rank, ..)| (id, rank)).collect();
         assert_eq!(ranks, [(200001, 1)]);
-    }
-
-    #[test]
-    fn merge_returns_the_rank_seen_in_the_most_sessions() {
-        assert_eq!(merge(&[vote(1, 1), vote(2, 1), vote(3, 4)]), Some(1));
-    }
-
-    #[test]
-    fn merge_counts_several_observations_in_one_session_once() {
-        assert_eq!(merge(&[vote(1, 4), vote(1, 4), vote(1, 4), vote(2, 1), vote(3, 1)]), Some(1));
-    }
-
-    #[test]
-    fn merge_gives_nothing_when_the_most_common_ranks_tie() {
-        assert_eq!(merge(&[vote(1, 1), vote(2, 1), vote(3, 4), vote(4, 4)]), None);
-    }
-
-    #[test]
-    fn merge_gives_nothing_for_a_rank_seen_in_only_one_session() {
-        assert_eq!(merge(&[vote(1, 1), vote(1, 1)]), None);
-    }
-
-    #[test]
-    fn merge_gives_nothing_for_rank_0() {
-        assert_eq!(merge(&[vote(1, 0), vote(2, 0)]), None);
     }
 }

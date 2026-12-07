@@ -18,7 +18,7 @@ use crate::aggregate::Num;
 use crate::guid::{parse_guid, GuidKind};
 use crate::item_link::parse_item_link;
 use crate::js;
-use crate::observation::{Confidence, ContributorId, Observation, SessionId};
+use crate::observation::{Confidence, Observation};
 use crate::probes::{locale_at, stream_value_at, unit_name_at};
 use crate::resources::faction_id_for_name;
 use indexmap::{IndexMap, IndexSet};
@@ -92,85 +92,6 @@ impl CreatureIcon {
 
 /// What the tracker's privacy filter replaces player names with (Core.SanitizeText).
 pub const REDACTED_NAME: &str = "<name>";
-
-/// Questie's positional objectives table. JS shape `{1: creatures, 2: objects, 3: items, 4:
-/// [faction, value], 5: kill credits}`, each key only present when its list is non-empty or its
-/// pair is known, plus the map icon of the creatures matched by an objective's progress and the
-/// NPCs behind each kill credit for review (TS `QuestObjectivesValue`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct QuestObjectivesValue {
-    pub creatures: Vec<f64>,
-    pub objects: Vec<f64>,
-    pub items: Vec<f64>,
-    /// The reputation objective: (faction id, standing value).
-    pub reputation: Option<(f64, f64)>,
-    /// Objectives credited by any of several NPCs (Questie's killCreditObjective).
-    pub kill_credits: Vec<KillCredit>,
-    /// The map icon of the creatures matched by an objective's progress, in `creatures` order.
-    pub creature_icons: Vec<(f64, CreatureIcon)>,
-    /// The NPCs each kill credit was built from, for review (killCredit-review.json); not exported.
-    pub kill_credit_review: Vec<KillCreditReview>,
-}
-
-/// The map icon of an objective: Questie's ICON_TYPE_<name>.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ObjectiveIcon {
-    Talk,
-    Event,
-    Interact,
-    Slay,
-}
-
-impl ObjectiveIcon {
-    /// As TS writes it: `"talk"`, `"event"`, `"interact"`, `"slay"`.
-    pub fn name(self) -> &'static str {
-        match self {
-            ObjectiveIcon::Talk => "talk",
-            ObjectiveIcon::Event => "event",
-            ObjectiveIcon::Interact => "interact",
-            ObjectiveIcon::Slay => "slay",
-        }
-    }
-}
-
-impl From<CreatureIcon> for ObjectiveIcon {
-    fn from(icon: CreatureIcon) -> ObjectiveIcon {
-        match icon {
-            CreatureIcon::Talk => ObjectiveIcon::Talk,
-            CreatureIcon::Event => ObjectiveIcon::Event,
-            CreatureIcon::Interact => ObjectiveIcon::Interact,
-        }
-    }
-}
-
-/// One objective credited by any of several NPCs: Questie's `{{ids}, baseId, nil, icon}`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct KillCredit {
-    /// Ascending.
-    pub ids: Vec<f64>,
-    /// The NPC most characters progressed the objective with.
-    pub base_id: f64,
-    pub icon: Option<ObjectiveIcon>,
-}
-
-/// The NPCs a kill credit was built from, for review.
-#[derive(Clone, Debug, PartialEq)]
-pub struct KillCreditReview {
-    /// Position of the objective in the quest log.
-    pub index: usize,
-    /// The objective's text without progress.
-    pub text: String,
-    pub kept: Vec<ReviewedNpc>,
-    pub dropped: Vec<ReviewedNpc>,
-}
-
-/// An NPC a progress-matched objective progressed with, and how many contributors saw it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReviewedNpc {
-    pub id: f64,
-    pub name: String,
-    pub contributors: usize,
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum EvidenceKind {
@@ -314,7 +235,7 @@ fn parse_reputation_objective(text: &str) -> Option<(f64, f64)> {
 
 /// The objective's text without its progress counter, in either the prefix ("0/1 Name") or
 /// suffix ("Name: 0/1") layout.
-pub(crate) fn strip_objective_progress(text: &str) -> &str {
+pub fn strip_objective_progress(text: &str) -> &str {
     strip_progress_suffix(strip_progress_prefix(text))
 }
 
@@ -554,15 +475,8 @@ const NAME_STOPWORDS: [&str; 3] = ["the", "of", "and"];
 
 /// Whether `s` starts with `prefix`, ASCII letters in either case. The TS patterns are ASCII
 /// under a non-unicode /i, where no other character folds to an ASCII letter, so this is exact.
-fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+pub fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
-
-/// Whether `s` ends with whitespace followed by `word` (`/\s<word>$/i`).
-fn ends_with_whitespace_and(s: &str, word: &str) -> bool {
-    s.len() > word.len()
-        && s.as_bytes()[s.len() - word.len()..].eq_ignore_ascii_case(word.as_bytes())
-        && s[..s.len() - word.len()].chars().next_back().is_some_and(js::is_whitespace)
 }
 
 /// Whether `s` has whitespace, `word`, then whitespace or its end (`/\s<word>(\s|$)/i`).
@@ -576,7 +490,7 @@ fn has_whitespace_word(s: &str, word: &str) -> bool {
 /// The map icon of a talk objective (`TALK_OBJECTIVES`), or None when the objective text is no
 /// talk objective: `/^listen to /i` is an event, `/^(speak|talk) (with|to) |^report (back )?to
 /// |^meet |^return to |\smet(\s|$)|^(obtain|receive|recieve) instructions from /i` a talk.
-pub(crate) fn talk_objective_icon(name: &str) -> Option<CreatureIcon> {
+pub fn talk_objective_icon(name: &str) -> Option<CreatureIcon> {
     if starts_with_ascii_ci(name, "listen to ") {
         return Some(CreatureIcon::Event);
     }
@@ -595,44 +509,6 @@ pub(crate) fn talk_objective_icon(name: &str) -> Option<CreatureIcon> {
     ];
     let talk = has_whitespace_word(name, "met") || TALK_PREFIXES.iter().any(|prefix| starts_with_ascii_ci(name, prefix));
     talk.then_some(CreatureIcon::Talk)
-}
-
-/// Kill objectives, which keep Questie's default kill icon:
-/// `/^(kill|slay|destroy|defeat) |\s(slain|killed|destroyed|defeated)$/i`.
-fn is_kill_objective(name: &str) -> bool {
-    ["kill ", "slay ", "destroy ", "defeat "]
-        .iter()
-        .any(|prefix| starts_with_ascii_ci(name, prefix))
-        || ["slain", "killed", "destroyed", "defeated"]
-            .iter()
-            .any(|word| ends_with_whitespace_and(name, word))
-}
-
-/// Objectives that have the player watch something happen, which get the event icon like "Listen
-/// to": `/^(watch|observe|witness) /i`.
-fn is_watch_objective(name: &str) -> bool {
-    ["watch ", "observe ", "witness "].iter().any(|prefix| starts_with_ascii_ci(name, prefix))
-}
-
-/// Objectives won by talking someone round, which get the talk icon ("Recruit 5 Ogre Miners" is
-/// "Ogre Miners recruited"): `/^(recruit|convince|persuade) |\s(recruited|convinced|persuaded)$/i`.
-fn is_persuade_objective(name: &str) -> bool {
-    ["recruit ", "convince ", "persuade "].iter().any(|prefix| starts_with_ascii_ci(name, prefix))
-        || ["recruited", "convinced", "persuaded"].iter().any(|word| ends_with_whitespace_and(name, word))
-}
-
-/// The map icon of a creature matched by an objective's progress (TS merge `progressIcon`):
-/// "talk" or "event" for talk objectives and talking someone round, "event" for watching
-/// something, none for kills, "interact" for every other action ("Pinto Horse", "Brie found").
-fn progress_icon(text: &str) -> Option<CreatureIcon> {
-    let name = js::trim(strip_objective_progress(text));
-    if is_watch_objective(name) {
-        return Some(CreatureIcon::Event);
-    }
-    if is_persuade_objective(name) {
-        return Some(CreatureIcon::Talk);
-    }
-    talk_objective_icon(name).or_else(|| (!is_kill_objective(name)).then_some(CreatureIcon::Interact))
 }
 
 /// `/[^\p{L}'-]+/u`: what separates the words of a name.
@@ -1003,12 +879,9 @@ const PARTICIPLE_ENDINGS: [&str; 20] = [
 
 /// A word after an article is a noun, not the done action: "Bring the Seed to Tharnariun".
 const ARTICLES: [&str; 3] = ["the", "a", "an"];
-const PREPOSITIONS: [&str; 16] = [
+pub const PREPOSITIONS: [&str; 16] = [
     "to", "on", "onto", "into", "in", "at", "with", "by", "from", "for", "behind", "under", "near", "over", "inside", "upon",
 ];
-/// Share of the completions of its objective an NPC named only partly after what was done must
-/// explain.
-const PARTLY_NAMED_MIN_EXPLAINED: f64 = 0.5;
 
 fn is_participle(word: &str) -> bool {
     PARTICIPLE_ENDINGS
@@ -1018,7 +891,7 @@ fn is_participle(word: &str) -> bool {
 
 /// The merge's words of a text: lower-case words of three or more letters, without stopwords, a
 /// possessive "'s" and a plural "s".
-fn merge_words(text: &str) -> Vec<String> {
+pub fn merge_words(text: &str) -> Vec<String> {
     WORD_SEPARATOR
         .split(&text.to_lowercase())
         .map(|word| word.strip_suffix("'s").unwrap_or(word))
@@ -1030,46 +903,14 @@ fn merge_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The words of an objective text without progress, as `name.split(/\s+/)` gives them (the text
-/// is trimmed, so no part is empty).
-fn text_parts(text: &str) -> Vec<&str> {
-    js::trim(strip_objective_progress(text))
-        .split(js::is_whitespace)
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
 /// The position of the done action among `parts`: the first done word after the first word, not
 /// after an article, and last or followed by a preposition.
-fn done_index(parts: &[&str]) -> Option<usize> {
+pub fn done_index(parts: &[&str]) -> Option<usize> {
     (1..parts.len()).find(|&at| {
         !ARTICLES.contains(&parts[at - 1].to_lowercase().as_str())
             && is_participle(parts[at])
             && (at == parts.len() - 1 || PREPOSITIONS.contains(&parts[at + 1].to_lowercase().as_str()))
     })
-}
-
-/// TS `namesNpc`: whether the objective names the NPC as what it is done to, not only a place or
-/// something near it: "Recruit the Windshapers" names Windshaper Shamans, "Confront Lorthuna" High
-/// Priestess Lorthuna, "Find Shaw's Agent in Theramore" no Theramore Guard. The words before the
-/// first preposition are what the objective is about, or, in a text naming a thing and what was
-/// done to it, the thing.
-fn names_npc(text: &str, npc_name: &str) -> bool {
-    let parts = text_parts(text);
-    let preposition = || (1..parts.len()).find(|&at| PREPOSITIONS.contains(&parts[at].to_lowercase().as_str()));
-    let end = done_index(&parts).or_else(preposition).unwrap_or(parts.len());
-    let npc_words: HashSet<String> = merge_words(npc_name).into_iter().collect();
-    merge_words(&parts[..end].join(" ")).iter().any(|word| npc_words.contains(word))
-}
-
-/// TS `sharedWords`: the distinct words of an NPC's name that are in the objective text.
-fn shared_words(text: &str, npc_name: &str) -> usize {
-    let text_words: HashSet<String> = merge_words(strip_objective_progress(text)).into_iter().collect();
-    merge_words(npc_name)
-        .into_iter()
-        .filter(|word| text_words.contains(word))
-        .collect::<HashSet<_>>()
-        .len()
 }
 
 /// How well the NPC a progress match names can be what the objective is about (TS
@@ -1166,258 +1007,6 @@ struct SessionSlots {
     last_progress: IndexMap<usize, usize>,
 }
 
-/// Share of the contributors who completed an objective that its progress matches must account
-/// for. Below it, the NPC was only by chance the one targeted (92872: 3 of 234 had a Stromgarde
-/// Cavalryman targeted when they threw the pouch), or the objective is an event few happen to have
-/// a target for.
-const PROGRESS_MIN_EXPLAINED: f64 = 0.2;
-/// Contributors a progress-matched objective needs when how many completed it is not known.
-const PROGRESS_MIN_CONTRIBUTORS: usize = 5;
-
-/// Share of the most common NPC's contributors an NPC needs to be part of a kill credit. A stopgap:
-/// an NPC targeted right after the one that made the objective progress is sometimes taken for it,
-/// and rare NPCs that do credit the objective are left out with them.
-const KILL_CREDIT_MIN_SHARE: f64 = 0.25;
-
-/// One NPC an objective slot was matched to, across sessions.
-#[derive(Clone)]
-struct Candidate {
-    /// The name of its first match.
-    name: String,
-    /// Its first match named it only partly after what the objective did.
-    weak: bool,
-    /// Matched by its name.
-    exact: bool,
-    /// Matched by the objective's progress.
-    progressed: bool,
-    sessions: HashSet<SessionId>,
-    contributors: HashSet<ContributorId>,
-}
-
-/// Matched ids with their candidates.
-type Candidates = Vec<(Num, Candidate)>;
-
-/// Objective index -> matched id -> its candidate, both in the order first seen.
-type CandidatesBySlot = IndexMap<usize, IndexMap<Num, Candidate>>;
-
-/// The candidate matched in the most sessions, the lowest id on ties.
-fn pick<'c>(candidates: impl IntoIterator<Item = &'c (Num, Candidate)>) -> Num {
-    // Ids are finite, so total_cmp orders them like `a - b`.
-    candidates
-        .into_iter()
-        .min_by(|a, b| b.1.sessions.len().cmp(&a.1.sessions.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0)))
-        .expect("a slot has a candidate")
-        .0
-}
-
-/// Most contributors first, the lowest id on ties.
-fn by_contributors(a: &(Num, Candidate), b: &(Num, Candidate)) -> Ordering {
-    b.1.contributors.len().cmp(&a.1.contributors.len()).then_with(|| a.0 .0.total_cmp(&b.0 .0))
-}
-
-/// The creatures an objective progressed with that are what it is about, and those left out.
-struct ProgressCandidates {
-    /// Most contributors first: several make a kill credit.
-    kept: Candidates,
-    /// Weak ones explaining too few completions are not listed; ones sharing fewer of the
-    /// objective's words than others, and ones below a quarter of the most common one's
-    /// contributors, are, most contributors first.
-    dropped: Candidates,
-}
-
-/// TS `progressCandidates`: the creatures of `candidates`, matched by an objective's progress alone,
-/// that are what it is about, and those left out. None when those left explain too few completions.
-/// `completed` are the contributors who completed the objective, when known.
-fn progress_candidates(mut candidates: Candidates, text: &str, completed: Option<usize>) -> Option<ProgressCandidates> {
-    // An NPC named only partly after what the objective did must explain half its completions.
-    candidates.retain(|(_, candidate)| {
-        !candidate.weak || completed.is_some_and(|completed| candidate.contributors.len() as f64 >= completed as f64 * PARTLY_NAMED_MIN_EXPLAINED)
-    });
-    // NPCs standing among the ones the objective is about share fewer of its words (94888: Rog'mar
-    // Scouts among the Farholde Scouts to rescue).
-    let most_shared = candidates.iter().map(|(_, candidate)| shared_words(text, &candidate.name)).max()?;
-    let (mut ranked, less_shared): (Candidates, Candidates) = candidates
-        .into_iter()
-        .partition(|(_, candidate)| shared_words(text, &candidate.name) == most_shared);
-    // An NPC the objective names is trusted however few completions it explains; one it does not
-    // must explain enough of them on its own.
-    if let Some(completed) = completed {
-        if ranked.iter().any(|(_, candidate)| names_npc(text, &candidate.name)) {
-            ranked
-                .retain(|(_, candidate)| names_npc(text, &candidate.name) || candidate.contributors.len() as f64 >= completed as f64 * PROGRESS_MIN_EXPLAINED);
-        }
-    }
-    ranked.sort_by(by_contributors);
-    let most = ranked[0].1.contributors.len() as f64;
-    // Ranked by contributors, so the NPCs kept come first.
-    let kept_count = ranked
-        .iter()
-        .take_while(|(_, candidate)| candidate.contributors.len() as f64 >= most * KILL_CREDIT_MIN_SHARE)
-        .count();
-    let mut dropped = ranked.split_off(kept_count);
-    let kept = ranked;
-    // What is exported must explain the completions, not what was left out.
-    let contributors = kept.iter().flat_map(|(_, candidate)| &candidate.contributors).collect::<HashSet<_>>().len();
-    let named = kept.iter().any(|(_, candidate)| names_npc(text, &candidate.name));
-    let too_few = match completed {
-        None => contributors < PROGRESS_MIN_CONTRIBUTORS,
-        Some(completed) => !named && (contributors as f64) < completed as f64 * PROGRESS_MIN_EXPLAINED,
-    };
-    if too_few {
-        return None;
-    }
-    dropped.extend(less_shared);
-    dropped.sort_by(by_contributors);
-    Some(ProgressCandidates { kept, dropped })
-}
-
-/// Merges matched objectives across observations into Questie's positional buckets.
-///
-/// Ids are ordered by their objective's index in the GetQuestObjectives result, since unmatched
-/// objectives leave gaps in each observation's matches. Observations may resolve one objective to
-/// different ids (creatures sharing a name), so a slot matched by name gets one id: the one matched
-/// in the most sessions, lowest id on ties. A slot matched by its progress keeps every NPC that
-/// made it progress often enough: with several, it is one objective credited by any of them.
-/// `contributor_of` names the contributor of a session. `completions` are the contributors who
-/// completed an objective, by its text without progress: known for objectives completed by a
-/// single credit, from their triggerEnd observations.
-pub fn merge(
-    observations: &[Observation<Vec<ObjectiveSlot>>],
-    contributor_of: impl Fn(SessionId) -> ContributorId,
-    completions: &HashMap<String, usize>,
-) -> QuestObjectivesValue {
-    let (mut monsters, mut objects, mut items) = (CandidatesBySlot::new(), CandidatesBySlot::new(), CandidatesBySlot::new());
-    // Objective index -> the text of the progress match last seen there.
-    let mut progress_slots: HashMap<usize, &str> = HashMap::new();
-    // (faction, value) -> sessions that matched it, in the order first seen.
-    let mut reputation_sessions: IndexMap<(Num, Num), IndexSet<SessionId>> = IndexMap::new();
-    for observation in observations {
-        let contributor = contributor_of(observation.session);
-        for objective in &observation.value {
-            let slots = match objective.kind {
-                ObjectiveKind::Monster => &mut monsters,
-                ObjectiveKind::Object => &mut objects,
-                ObjectiveKind::Item => &mut items,
-                ObjectiveKind::Reputation => {
-                    let pair = (objective.id, objective.value.unwrap_or(Num(0.0)));
-                    reputation_sessions.entry(pair).or_default().insert(observation.session);
-                    continue;
-                }
-            };
-            if let Some(progress) = &objective.progress {
-                progress_slots.insert(objective.index, &progress.text);
-            }
-            let candidate = slots.entry(objective.index).or_default().entry(objective.id).or_insert_with(|| Candidate {
-                name: objective.name.clone(),
-                weak: objective.progress.as_ref().is_some_and(|progress| progress.weak),
-                exact: false,
-                progressed: false,
-                sessions: HashSet::new(),
-                contributors: HashSet::new(),
-            });
-            if objective.progress.is_some() {
-                candidate.progressed = true;
-            } else {
-                candidate.exact = true;
-            }
-            candidate.sessions.insert(observation.session);
-            candidate.contributors.insert(contributor);
-        }
-    }
-
-    let by_index = |slots: CandidatesBySlot| -> Vec<(usize, Candidates)> {
-        let mut slots: Vec<(usize, Candidates)> = slots.into_iter().map(|(index, candidates)| (index, candidates.into_iter().collect())).collect();
-        slots.sort_by_key(|(index, _)| *index);
-        slots
-    };
-    let ordered = |slots: CandidatesBySlot| -> Vec<f64> {
-        let ids: IndexSet<Num> = by_index(slots).iter().map(|(_, candidates)| pick(candidates)).collect();
-        ids.into_iter().map(|id| id.0).collect()
-    };
-
-    let mut kill_credits = Vec::new();
-    let mut kill_credit_review = Vec::new();
-    // Per creature slot, its creature and the icon its progress matches give it.
-    let mut creature_slots: Vec<(Num, Option<CreatureIcon>)> = Vec::new();
-    for (index, candidates) in by_index(monsters) {
-        let Some(&text) = progress_slots.get(&index) else {
-            creature_slots.push((pick(&candidates), None));
-            continue;
-        };
-        // Creatures matched by their name are what the objective is about whatever its progress
-        // shows; those its progress made must pass progress_candidates.
-        let exact: Candidates = candidates.iter().filter(|(_, candidate)| candidate.exact).cloned().collect();
-        let progressed: Candidates = candidates.into_iter().filter(|(_, candidate)| candidate.progressed).collect();
-        let progressed = progress_candidates(progressed, text, completions.get(text).copied());
-        let icon = progress_icon(text);
-        let progressed_kept = progressed.as_ref().map_or(0, |progressed| progressed.kept.len());
-        if !exact.is_empty() && progressed_kept < 2 {
-            let kept = progressed.as_ref().map_or(&[][..], |progressed| &progressed.kept[..]);
-            creature_slots.push((pick(exact.iter().chain(kept)), icon));
-            continue;
-        }
-        let Some(ProgressCandidates { kept, dropped }) = progressed else { continue };
-        let is_exact = |id: &Num| exact.iter().any(|(exact_id, _)| exact_id == id);
-        let dropped: Candidates = dropped.into_iter().filter(|(id, _)| !is_exact(id)).collect();
-        // Creatures matched by name are part of a kill credit next to those its progress made.
-        let by_name: Candidates = exact.iter().filter(|(id, _)| !kept.iter().any(|(kept_id, _)| kept_id == id)).cloned().collect();
-        let kept: Candidates = kept.into_iter().chain(by_name).collect();
-        if kept.len() == 1 {
-            creature_slots.push((kept[0].0, icon));
-            continue;
-        }
-        let mut ids: Vec<f64> = kept.iter().map(|(id, _)| id.0).collect();
-        ids.sort_by(f64::total_cmp);
-        kill_credits.push(KillCredit {
-            ids,
-            base_id: kept[0].0 .0,
-            icon: if is_kill_objective(text) {
-                Some(ObjectiveIcon::Slay)
-            } else {
-                icon.map(ObjectiveIcon::from)
-            },
-        });
-        let reviewed = |(id, candidate): &(Num, Candidate)| ReviewedNpc {
-            id: id.0,
-            name: candidate.name.clone(),
-            contributors: candidate.contributors.len(),
-        };
-        kill_credit_review.push(KillCreditReview {
-            index,
-            text: text.to_owned(),
-            kept: kept.iter().map(reviewed).collect(),
-            dropped: dropped.iter().map(reviewed).collect(),
-        });
-    }
-
-    // The pair seen in the most sessions; ties to the lowest faction, then the lowest value.
-    let mut reputations: Vec<(&(Num, Num), &IndexSet<SessionId>)> = reputation_sessions.iter().collect();
-    reputations.sort_by(|a, b| {
-        b.1.len()
-            .cmp(&a.1.len())
-            .then_with(|| a.0 .0 .0.total_cmp(&b.0 .0 .0))
-            .then_with(|| a.0 .1 .0.total_cmp(&b.0 .1 .0))
-    });
-
-    let creatures: IndexSet<Num> = creature_slots.iter().map(|&(id, _)| id).collect();
-    // A creature's icon is the first its slots give it.
-    let mut icons: IndexMap<Num, CreatureIcon> = IndexMap::new();
-    for &(id, icon) in &creature_slots {
-        if let Some(icon) = icon {
-            icons.entry(id).or_insert(icon);
-        }
-    }
-    QuestObjectivesValue {
-        creatures: creatures.into_iter().map(|id| id.0).collect(),
-        objects: ordered(objects),
-        items: ordered(items),
-        reputation: reputations.first().map(|((faction, value), _)| (faction.0, value.0)),
-        kill_credits,
-        creature_icons: icons.into_iter().map(|(id, icon)| (id.0, icon)).collect(),
-        kill_credit_review,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1503,8 +1092,7 @@ mod tests {
         json!({
             "C_QuestLog.GetQuestObjectives": { "33": stream(samples.into_iter().enumerate().map(|(i, sample)| (5.0 + 15.0 * i as f64, json!([sample])))) },
             "UnitGUID": guids,
-            "UnitName": names,
-        })
+            "UnitName": names})
     }
 
     fn progress_matches_of(functions: Json) -> Vec<Vec<ObjectiveMatch>> {
@@ -1687,8 +1275,7 @@ mod tests {
     fn reputation_matches(text: &str) -> Vec<ObjectiveMatch> {
         let observations = observed(json!({
             "GetLocale": { "player": stream([(0.0, json!("enUS"))]) },
-            "C_QuestLog.GetQuestObjectives": { "92743": stream([(3.0, json!([{ "type": "reputation", "text": text }]))]) },
-        }));
+            "C_QuestLog.GetQuestObjectives": { "92743": stream([(3.0, json!([{ "type": "reputation", "text": text }]))]) }}));
         observations.into_iter().next().map(|observation| observation.value).unwrap_or_default()
     }
 
@@ -1730,8 +1317,7 @@ mod tests {
             "GetLocale": { "player": stream([(0.0, json!("enUS"))]) },
             "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "item", "text": "Tough Wolf Meat: 0/8" }])) },
             "GetLootSlotLink": { "1": stream([(4.0, json!(ITEM_LINK))]) },
-            "GetLootSlotInfo": { "1": stream([(4.0, json!({ "2": "Tough Wolf Meat", "7": true, "n": 10 }))]) },
-        }));
+            "GetLootSlotInfo": { "1": stream([(4.0, json!({ "2": "Tough Wolf Meat", "7": true, "n": 10 }))]) }}));
         let observed: Vec<_> = observations.into_iter().map(|o| (o.entity_id, o.value, o.confidence, o.t)).collect();
         let expected = vec![matched(ObjectiveKind::Item, "Tough Wolf Meat", "Tough Wolf Meat: 0/8", 750.0, 0)];
         assert_eq!(observed, [(33, expected, Confidence::Low, 3.0)]);
@@ -1742,8 +1328,7 @@ mod tests {
         let id = first_id(json!({
             "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "item", "text": "Tough Wolf Meat: 0/8" }])) },
             "GetLootSlotLink": { "1": stream([(4.0, json!(ITEM_LINK))]), "2": stream([(5.0, json!(ITEM_LINK))]) },
-            "GetLootSlotInfo": { "2": stream([(5.0, json!({ "2": "Tough Wolf Meat", "7": true, "n": 10 }))]) },
-        }));
+            "GetLootSlotInfo": { "2": stream([(5.0, json!({ "2": "Tough Wolf Meat", "7": true, "n": 10 }))]) }}));
         assert_eq!(id, 750.0);
     }
 
@@ -1757,13 +1342,10 @@ mod tests {
             ])) },
             "UnitGUID": {
                 "npc": stream([(3.0, json!("Creature-0-5208-0-7-299-000123"))]),
-                "target": stream([(3.0, json!("GameObject-0-5208-0-7-2843-0000399"))]),
-            },
+                "target": stream([(3.0, json!("GameObject-0-5208-0-7-2843-0000399"))])},
             "UnitName": {
                 "npc": stream([(3.0, unit_name("Kobold Vermin"))]),
-                "target": stream([(3.0, unit_name("Suspicious Cache"))]),
-            },
-        }));
+                "target": stream([(3.0, unit_name("Suspicious Cache"))])}}));
         assert_eq!(
             matches,
             [
@@ -1780,8 +1362,7 @@ mod tests {
                 { "type": "item", "text": "Twisted Water Totem: 0/5" },
                 { "type": "item", "text": "Tough Wolf Meat: 0/8" },
             ])) },
-            "GetLootSlotLink": { "1": stream([(4.0, json!(ITEM_LINK))]) },
-        }));
+            "GetLootSlotLink": { "1": stream([(4.0, json!(ITEM_LINK))]) }}));
         assert_eq!(matches, [matched(ObjectiveKind::Item, "Tough Wolf Meat", "Tough Wolf Meat: 0/8", 750.0, 1)]);
     }
 
@@ -1790,8 +1371,7 @@ mod tests {
         let observations = observed(json!({
             "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "monster", "text": "0/10 Kobold Workers slain" }])) },
             "UnitGUID": { "target": stream([(3.0, json!("Creature-0-5208-0-7-299-000123"))]) },
-            "UnitName": { "target": stream([(3.0, unit_name("Kobold Worker"))]) },
-        }));
+            "UnitName": { "target": stream([(3.0, unit_name("Kobold Worker"))]) }}));
         assert_eq!(observations, []);
     }
 
@@ -1801,8 +1381,7 @@ mod tests {
         let matches = first_matches(json!({
             "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "monster", "text": "0/1 Kobold Vermin slain" }])) },
             "UnitGUID": { "target": stream([(250.0, json!("Creature-0-5208-0-7-299-000123"))]) },
-            "UnitName": { "target": stream([(250.0, unit_name("Kobold Vermin"))]) },
-        }));
+            "UnitName": { "target": stream([(250.0, unit_name("Kobold Vermin"))]) }}));
         assert_eq!(
             matches[0],
             matched(ObjectiveKind::Monster, "Kobold Vermin", "0/1 Kobold Vermin slain", 299.0, 0)
@@ -1816,8 +1395,7 @@ mod tests {
             "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "monster", "text": "0/1 Kobold Vermin slain" }])) },
             "GetQuestID": stream([(3.0, json!(999))]),
             "UnitGUID": { "target": stream([(3.0, json!("Creature-0-5208-0-7-299-000123"))]) },
-            "UnitName": { "target": stream([(3.0, unit_name("Kobold Vermin"))]) },
-        }));
+            "UnitName": { "target": stream([(3.0, unit_name("Kobold Vermin"))]) }}));
         assert_eq!(
             matches[0],
             matched(ObjectiveKind::Monster, "Kobold Vermin", "0/1 Kobold Vermin slain", 299.0, 0)
@@ -1832,13 +1410,10 @@ mod tests {
             "GetQuestID": stream([(3.0, json!(33)), (5.0, json!(999))]),
             "UnitGUID": {
                 "target": stream([(3.0, json!("Creature-0-5208-0-7-299-000123"))]),
-                "npc": stream([(5.0, json!("Creature-0-5208-0-7-300-000456"))]),
-            },
+                "npc": stream([(5.0, json!("Creature-0-5208-0-7-300-000456"))])},
             "UnitName": {
                 "target": stream([(3.0, unit_name("Kobold Vermin"))]),
-                "npc": stream([(5.0, unit_name("Kobold Vermin"))]),
-            },
-        }));
+                "npc": stream([(5.0, unit_name("Kobold Vermin"))])}}));
         assert_eq!(id, 299.0);
     }
 
@@ -1848,8 +1423,7 @@ mod tests {
         let id = first_id(json!({
             "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "item", "text": "Tough Wolf Meat: 0/8" }])) },
             "GetLootSlotLink": { "1": stream([(4.0, json!(ITEM_LINK))]) },
-            "GetLootSlotInfo": { "1": stream([(4.0, json!({ "2": "Tough Wolf Meat", "7": false, "8": 33, "9": false, "n": 10 }))]) },
-        }));
+            "GetLootSlotInfo": { "1": stream([(4.0, json!({ "2": "Tough Wolf Meat", "7": false, "8": 33, "9": false, "n": 10 }))]) }}));
         assert_eq!(id, 750.0);
     }
 
@@ -1864,8 +1438,7 @@ mod tests {
             "GetLootSlotInfo": { "1": stream([
                 (1.0, json!({ "2": "Excavation Tools", "7": false, "8": 86613, "9": false, "n": 10 })),
                 (5.0, json!({ "2": "Excavation Tools", "7": false, "n": 10 })),
-            ]) },
-        }));
+            ]) }}));
         assert_eq!(id, 278398.0);
     }
 
@@ -1880,8 +1453,7 @@ mod tests {
             "GetLootSlotInfo": { "1": stream([
                 (1.0, json!({ "2": "Excavation Tools", "7": false, "8": 86000, "9": false, "n": 10 })),
                 (5.0, json!({ "2": "Excavation Tools", "7": true, "n": 10 })),
-            ]) },
-        }));
+            ]) }}));
         assert_eq!(id, 278398.0);
     }
 
@@ -1890,8 +1462,7 @@ mod tests {
         let matches = first_matches(json!({
             "C_QuestLog.GetQuestObjectives": { "92109": objectives(json!([{ "type": "item", "text": "0/5 Empty Vial" }])) },
             "GetQuestID": stream([(9.0, json!(92109))]),
-            "GetQuestItemLink": { "required": { "1": stream([(9.0, json!("|cnIQ1:|Hitem:3371::::::::10:1485::::::::::|h[Empty Vial]|h|r"))]) } },
-        }));
+            "GetQuestItemLink": { "required": { "1": stream([(9.0, json!("|cnIQ1:|Hitem:3371::::::::10:1485::::::::::|h[Empty Vial]|h|r"))]) } }}));
         assert_eq!(matches, [matched(ObjectiveKind::Item, "Empty Vial", "0/5 Empty Vial", 3371.0, 0)]);
     }
 
@@ -1899,8 +1470,7 @@ mod tests {
     fn matches_an_item_objective_to_an_item_a_merchant_sells() {
         let id = first_id(json!({
             "C_QuestLog.GetQuestObjectives": { "92109": objectives(json!([{ "type": "item", "text": "0/5 Empty Vial" }])) },
-            "GetMerchantItemLink": { "4": stream([(5.0, json!("|cnIQ1:|Hitem:3371::::::::10:1485::::::::::|h[Empty Vial]|h|r"))]) },
-        }));
+            "GetMerchantItemLink": { "4": stream([(5.0, json!("|cnIQ1:|Hitem:3371::::::::10:1485::::::::::|h[Empty Vial]|h|r"))]) }}));
         assert_eq!(id, 3371.0);
     }
 
@@ -1910,8 +1480,7 @@ mod tests {
             "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "item", "text": "Tough Wolf Meat: 0/8" }])) },
             "GetLootSlotLink": { "1": stream([(4.0, json!(ITEM_LINK))]) },
             "GetQuestID": stream([(9.0, json!(33))]),
-            "GetQuestItemLink": { "required": { "1": stream([(9.0, json!("|Hitem:9999::::::::1::::::::::|h[Tough Wolf Meat]|h|r"))]) } },
-        }));
+            "GetQuestItemLink": { "required": { "1": stream([(9.0, json!("|Hitem:9999::::::::1::::::::::|h[Tough Wolf Meat]|h|r"))]) } }}));
         assert_eq!(id, 9999.0);
     }
 
@@ -1920,8 +1489,7 @@ mod tests {
         let id = first_id(json!({
             "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "item", "text": "Tough Wolf Meat: 0/8" }])) },
             "GetLootSlotLink": stream([(4.0, json!(ITEM_LINK))]),
-            "GetLootSlotInfo": stream([(4.0, json!({ "2": "Tough Wolf Meat", "7": true, "n": 10 }))]),
-        }));
+            "GetLootSlotInfo": stream([(4.0, json!({ "2": "Tough Wolf Meat", "7": true, "n": 10 }))])}));
         assert_eq!(id, 750.0);
     }
 
@@ -1929,8 +1497,7 @@ mod tests {
     fn skips_non_en_us_objective_text() {
         let observations = observed(json!({
             "GetLocale": { "player": stream([(0.0, json!("deDE"))]) },
-            "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "item", "text": "Wolfsfleisch: 0/8" }])) },
-        }));
+            "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "item", "text": "Wolfsfleisch: 0/8" }])) }}));
         assert_eq!(observations, []);
     }
 
@@ -1939,8 +1506,7 @@ mod tests {
         let matches = first_matches(json!({
             "C_QuestLog.GetQuestObjectives": { "92465": objectives(json!([{ "type": "monster", "text": "0/6 Roiling Winds destroyed" }])) },
             "UnitGUID": { "target": stream([(3.0, json!("Creature-0-5208-0-7-251143-000123"))]) },
-            "UnitName": { "target": stream([(3.0, unit_name("Roiling Winds"))]) },
-        }));
+            "UnitName": { "target": stream([(3.0, unit_name("Roiling Winds"))]) }}));
         assert_eq!(
             matches,
             [matched(ObjectiveKind::Monster, "Roiling Winds", "0/6 Roiling Winds destroyed", 251143.0, 0)]
@@ -1953,13 +1519,10 @@ mod tests {
             "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "object", "text": "0/1 Ancient Seed Planted" }])) },
             "UnitGUID": {
                 "target": stream([(3.0, json!("GameObject-0-5208-0-7-100-0000399"))]),
-                "npc": stream([(3.0, json!("GameObject-0-5208-0-7-200-0000399"))]),
-            },
+                "npc": stream([(3.0, json!("GameObject-0-5208-0-7-200-0000399"))])},
             "UnitName": {
                 "target": stream([(3.0, unit_name("Ancient Seed"))]),
-                "npc": stream([(3.0, unit_name("Ancient Seed Planted"))]),
-            },
-        }));
+                "npc": stream([(3.0, unit_name("Ancient Seed Planted"))])}}));
         assert_eq!(id, 200.0);
     }
 
@@ -1968,8 +1531,7 @@ mod tests {
         let matches = first_matches(json!({
             "C_QuestLog.GetQuestObjectives": { "33": objectives(json!([{ "type": "object", "text": "0/1 Bones of the Slain" }])) },
             "UnitGUID": { "target": stream([(3.0, json!("GameObject-0-5208-0-7-2843-0000399"))]) },
-            "UnitName": { "target": stream([(3.0, unit_name("Bones of the Slain"))]) },
-        }));
+            "UnitName": { "target": stream([(3.0, unit_name("Bones of the Slain"))]) }}));
         assert_eq!(
             matches[0],
             matched(ObjectiveKind::Object, "Bones of the Slain", "0/1 Bones of the Slain", 2843.0, 0)
@@ -1983,8 +1545,7 @@ mod tests {
                 { "type": "log", "text": "Some flavor text" },
                 { "type": "event", "text": "0/1 Something happened" },
                 { "type": "", "text": "0/1 Untyped" },
-            ])) },
-        }));
+            ])) }}));
         assert_eq!(observations, []);
     }
 
@@ -1994,33 +1555,28 @@ mod tests {
     fn objectives_real_trace_fixture() -> Json {
         let objective = |text: &str, fulfilled: u32| json!([{ "type": "monster", "numRequired": 8, "finished": false, "text": text, "objectiveType": 0, "numFulfilled": fulfilled }]);
         json!({
-            "startedAt": 0,
-            "startedAtPrecise": 0,
-            "events": [],
-            "functions": {
-                "GetLocale": { "player": [{ "t": 0, "tp": 0.005454300029669, "v": "enUS" }] },
-                "C_QuestLog.GetQuestObjectives": {
-                    "92461": [
-                        { "t": 31.988000000012, "tp": 31.720352599979, "v": objective("0/8 Juvenile Vuldren slain", 0) },
-                        { "t": 297.72100000002, "tp": 297.2064575, "v": objective("1/8 Juvenile Vuldren slain", 1) },
-                    ],
-                },
-                "UnitGUID": {
-                    "target": [
-                        // An unrelated NPC targeted earlier in the session (noise).
-                        { "t": 288.20600000001, "tp": 287.69539800001, "v": "Creature-0-6782-2991-380-251368-000031C01F" },
-                        // The quest-objective kill: targeted well after the 0/8 objective sample.
-                        { "t": 296.804, "tp": 296.29263139999, "v": "Creature-0-6782-2991-380-250873-0000326AFF" },
-                    ],
-                },
-                "UnitName": {
-                    "target": [
-                        { "t": 288.20600000001, "tp": 287.69539800001, "v": { "1": "Elatrell Featherlight", "n": 2 } },
-                        { "t": 296.804, "tp": 296.29263139999, "v": { "1": "Juvenile Vuldren", "n": 2 } },
-                    ],
-                },
-            },
-        })
+        "startedAt": 0,
+        "startedAtPrecise": 0,
+        "events": [],
+        "functions": {
+            "GetLocale": { "player": [{ "t": 0, "tp": 0.005454300029669, "v": "enUS" }] },
+            "C_QuestLog.GetQuestObjectives": {
+                "92461": [
+                    { "t": 31.988000000012, "tp": 31.720352599979, "v": objective("0/8 Juvenile Vuldren slain", 0) },
+                    { "t": 297.72100000002, "tp": 297.2064575, "v": objective("1/8 Juvenile Vuldren slain", 1) },
+                ]},
+            "UnitGUID": {
+                "target": [
+                    // An unrelated NPC targeted earlier in the session (noise).
+                    { "t": 288.20600000001, "tp": 287.69539800001, "v": "Creature-0-6782-2991-380-251368-000031C01F" },
+                    // The quest-objective kill: targeted well after the 0/8 objective sample.
+                    { "t": 296.804, "tp": 296.29263139999, "v": "Creature-0-6782-2991-380-250873-0000326AFF" },
+                ]},
+            "UnitName": {
+                "target": [
+                    { "t": 288.20600000001, "tp": 287.69539800001, "v": { "1": "Elatrell Featherlight", "n": 2 } },
+                    { "t": 296.804, "tp": 296.29263139999, "v": { "1": "Juvenile Vuldren", "n": 2 } },
+                ]}}})
     }
 
     const JUVENILE_VULDREN_CREATURE_ID: f64 = 250873.0;
@@ -2072,596 +1628,13 @@ mod tests {
         assert_eq!(name_without_trailing_verb("Cured Ham", ObjectiveKind::Item), None);
     }
 
-    fn obs(value: Vec<ObjectiveMatch>, t: f64, session: u32) -> Observation<Vec<ObjectiveSlot>> {
-        Observation {
-            entity_id: 33,
-            value: value.iter().filter_map(ObjectiveMatch::slot).collect(),
-            confidence: Confidence::Low,
-            t,
-            session: SessionId(session),
-        }
-    }
-
-    fn item(id: f64, index: usize) -> ObjectiveMatch {
-        matched(ObjectiveKind::Item, &format!("Item {id}"), &format!("Item {id}: 0/1"), id, index)
-    }
-
-    fn value(creatures: &[f64], objects: &[f64], items: &[f64]) -> QuestObjectivesValue {
-        QuestObjectivesValue {
-            creatures: creatures.to_vec(),
-            objects: objects.to_vec(),
-            items: items.to_vec(),
-            ..QuestObjectivesValue::default()
-        }
-    }
-
-    /// A progress match needs 5 contributors when how many completed the objective is not known.
-    fn in_five_sessions(found: ObjectiveMatch) -> Vec<Observation<Vec<ObjectiveSlot>>> {
-        (1..=5).map(|session| obs(vec![found.clone()], 1.0, session)).collect()
-    }
-
-    /// The merge with every session its own contributor, the completions unknown.
-    fn merged(observations: &[Observation<Vec<ObjectiveSlot>>]) -> QuestObjectivesValue {
-        merge(observations, |session| ContributorId(session.0), &HashMap::new())
-    }
-
-    #[test]
-    fn gives_creatures_matched_by_progress_the_icon_of_their_objectives_text() {
-        let cases = [
-            ("0/1 Report to Shari Stilwell in Brill", "Shari Stilwell", Some(CreatureIcon::Talk)),
-            ("0/1 Listen to Illaya", "Illaya Amberwind", Some(CreatureIcon::Event)),
-            (
-                "1/1 Veteran of the Third War met in Mount Hyjal",
-                "Veteran of the Third War",
-                Some(CreatureIcon::Talk),
-            ),
-            ("0/1 Recieve Instructions from Randal Emerson", "Randal Emerson", Some(CreatureIcon::Talk)),
-            ("0/1 Pinto Horse", "Pinto", Some(CreatureIcon::Interact)),
-            ("Poultice Delivered to Maruke: 0/1", "Maruke", Some(CreatureIcon::Interact)),
-            ("0/8 Scourge Invaders slain", "Scourge Invader", None),
-            ("0/3 Destroy the Gnoll Tents", "Gnoll Tent", None),
-            ("0/1 Watch Ott craft the blade", "Ott", Some(CreatureIcon::Event)),
-            ("0/1 Witness the Stormpike Apocalypse", "Stormpike Apocalypse", Some(CreatureIcon::Event)),
-            ("0/5 Ogre Miners recruited", "Ogre Miner", Some(CreatureIcon::Talk)),
-            ("0/1 Convince the Twilight Miner", "Twilight Miner", Some(CreatureIcon::Talk)),
-            ("0/3 Persuade the Farmers", "Farmer", Some(CreatureIcon::Talk)),
-            ("0/8 Deathguards motivated", "Deathguard Cyrus", Some(CreatureIcon::Interact)),
-        ];
-        for (text, npc, icon) in cases {
-            let merged = merged(&in_five_sessions(by_progress(npc, text, 7.0, 0)));
-            assert_eq!(merged.creature_icons, icon.map(|icon| (7.0, icon)).into_iter().collect::<Vec<_>>(), "{text}");
-        }
-    }
-
-    /// Whether a progress match of `text` to the NPC `npc` reaches the merged creatures.
-    fn progress_kept(text: &str, npc: &str) -> bool {
-        !merged(&in_five_sessions(by_progress(npc, text, 7.0, 0))).creatures.is_empty()
-    }
-
-    #[test]
-    fn keeps_progress_matches_whose_npc_the_objective_is_about() {
-        let cases = [
-            ("0/1 Pinto Horse", "Pinto"),
-            ("0/5 Kodos Tamed", "Tamed Kodo"),
-            ("0/8 Deathguards motivated", "Deathguard Cyrus"),
-            ("0/10 Kobold Workers slain", "Kobold Worker"),
-            ("0/5 Rats captured", "Deeprun Rat"),
-            ("0/5 Peons Awoken", "Lazy Peon"),
-            ("0/1 Listen to Illaya", "Illaya Amberwind"),
-            ("0/1 Gauge Neeru Fireblade's reaction", "Neeru Fireblade"),
-            ("0/1 Report to Shari Stilwell in Brill", "Shari Stilwell"),
-            ("0/6 Lost One slain", "Lost One Muckdweller"),
-            ("0/1 Confront Lorthuna", "High Priestess Lorthuna"),
-            ("0/1 Report to Sergeant Ulka", "Sergeant Ulka"),
-            ("0/1 Speak with Sully", "Sully McCleary"),
-            ("0/1 Ghansurok baited with Nightsaber meat", "Ghansurok"),
-            ("0/1 Poultice Delivered to Maruke", "Maruke"),
-            ("0/1 Farholde Scouts rescued", "Farholde Scout"),
-            ("0/1 Inspect the Striped Frostsaber", "Riding Striped Frostsaber"),
-            ("0/1 Inspect Striped Frostsaber", "Riding Striped Frostsaber"),
-            ("0/1 Offer aid to the Frightened Paladin", "Frightened Paladin"),
-            ("0/1 Bring the Seed to Tharnariun", "Tharnariun Treetender"),
-            ("0/1 Take the Helmet to Gorn", "Gorn Steelhelm"),
-        ];
-        for (text, npc) in cases {
-            assert!(progress_kept(text, npc), "{text} matched to {npc}");
-        }
-    }
-
-    #[test]
-    fn drops_progress_matches_whose_npc_shares_too_little_of_the_objectives_name() {
-        let cases = [
-            ("0/8 Tarantula Egg destroyed", "Greater Tarantula"),
-            ("0/3 Twilight Ritual Circle destroyed", "Twilight Ritualist"),
-            ("0/1 Eastern pylon repaired", "Decrepit Pylon Protector"),
-            ("0/4 Portals Banished", "Demon Portal Guardian"),
-            ("0/7 Deviate Ravager slain", "Deviate Slayer"),
-            ("0/1 Twilight miner convinced", "Twilight Shadowmancer"),
-            ("0/1 Fallrook Varietal delivered to Dun Garok", "Dun Garok Mountaineer"),
-            ("0/1 Warlock Bones Thrown on Slime Altar", "Noxious Slime"),
-            ("0/1 Ghansurok baited with Nightsaber meat", "Nightsaber Guardian"),
-            ("0/1 Sealed Company Request delivered to Hillsbrad council", "Hillsbrad Footman"),
-        ];
-        for (text, npc) in cases {
-            assert!(!progress_kept(text, npc), "{text} matched to {npc}");
-        }
-    }
-
     // describe("progress matches that explain too few completions")
-
-    const POUCH: &str = "0/1 Pouch of Tomb Dust thrown into the sea behind Stromgarde";
-
-    #[test]
-    fn drops_a_progress_match_fewer_than_a_fifth_of_the_contributors_who_completed_the_objective_made() {
-        // 92872: three characters had a Stromgarde Cavalryman targeted when they threw the pouch,
-        // 234 completed it.
-        let completions = HashMap::from([("Pouch of Tomb Dust thrown into the sea behind Stromgarde".to_owned(), 234)]);
-        let cavalrymen = progressed(2738.0, "Stromgarde Cavalryman", POUCH, 30, 0, 0);
-        assert_eq!(
-            merge(&cavalrymen, |session| ContributorId(session.0), &completions).creatures,
-            Vec::<f64>::new()
-        );
-    }
-
-    #[test]
-    fn keeps_a_progress_match_a_fifth_of_the_completions_were_made_with() {
-        let completions = HashMap::from([("Pinto Horse".to_owned(), 100)]);
-        let pintos = progressed(1.0, "Pinto", "0/1 Pinto Horse", 20, 0, 0);
-        assert_eq!(merge(&pintos, |session| ContributorId(session.0), &completions).creatures, [1.0]);
-    }
-
-    #[test]
-    fn drops_a_progress_match_of_fewer_than_5_contributors_when_the_completions_are_unknown() {
-        assert_eq!(merged(&progressed(1.0, "Pinto", "0/3 Pinto Horse", 4, 0, 0)).creatures, Vec::<f64>::new());
-        assert_eq!(merged(&progressed(1.0, "Pinto", "0/3 Pinto Horse", 5, 0, 0)).creatures, [1.0]);
-    }
 
     // describe("npcs named only partly after what an objective did")
 
-    #[test]
-    fn keeps_an_npc_named_only_partly_after_the_objective_at_least_half_of_the_completions_were_made_with() {
-        // "to Enho" names Enho Runehoof only by his first name; all 119 completions had him targeted.
-        let completions = HashMap::from([("Poultice Delivered to Enho".to_owned(), 119)]);
-        let enho = progressed(265862.0, "Enho Runehoof", "0/1 Poultice Delivered to Enho", 119, 0, 0);
-        assert_eq!(merge(&enho, |session| ContributorId(session.0), &completions).creatures, [265862.0]);
-    }
-
-    #[test]
-    fn drops_an_npc_named_only_after_the_place_fewer_than_half_of_the_completions_were_made_with() {
-        let completions = HashMap::from([("Fallrook Varietal delivered to Dun Garok".to_owned(), 513)]);
-        let mountaineers = progressed(2344.0, "Dun Garok Mountaineer", "0/1 Fallrook Varietal delivered to Dun Garok", 114, 0, 0);
-        assert_eq!(
-            merge(&mountaineers, |session| ContributorId(session.0), &completions).creatures,
-            Vec::<f64>::new()
-        );
-    }
-
-    #[test]
-    fn drops_an_npc_named_only_partly_after_the_objective_when_its_completions_are_unknown() {
-        let enho = progressed(265862.0, "Enho Runehoof", "0/3 Poultice Delivered to Enho", 119, 0, 0);
-        assert_eq!(merged(&enho).creatures, Vec::<f64>::new());
-    }
-
     // describe("npcs an objective names")
-
-    #[test]
-    fn keeps_npcs_the_objective_names_however_few_of_its_completions_were_made_with_them() {
-        for (text, npc) in [
-            ("0/1 Recruit the Windshapers", "Windshaper Shaman"),
-            ("0/1 Confront Lorthuna", "High Priestess Lorthuna"),
-        ] {
-            let completions = HashMap::from([(text[4..].to_owned(), 936)]);
-            let matched = progressed(259058.0, npc, text, 29, 0, 0);
-            assert_eq!(
-                merge(&matched, |session| ContributorId(session.0), &completions).creatures,
-                [259058.0],
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn still_drops_npcs_that_only_share_a_place_with_the_objective_when_too_few_completions_were_made_with_them() {
-        let cases = [
-            ("0/1 Find Shaw's Agent in Theramore", "Theramore Guard"),
-            ("0/1 Travel to Theramore and find the mysterious merchant.", "Theramore Guard"),
-            ("0/1 Find the secluded house in Shen'dar Highlands", "Highlands Ursera"),
-        ];
-        for (text, npc) in cases {
-            let completions = HashMap::from([(text[4..].to_owned(), 460)]);
-            let matched = progressed(4979.0, npc, text, 7, 0, 0);
-            assert_eq!(
-                merge(&matched, |session| ContributorId(session.0), &completions).creatures,
-                Vec::<f64>::new(),
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn does_not_let_an_npc_the_objective_does_not_name_pass_along_with_one_it_names() {
-        // Both share one word with the text, but only the agent is what it is about.
-        let text = "0/1 Find the Agent in Theramore";
-        let completions = HashMap::from([(text[4..].to_owned(), 460)]);
-        let quest = [
-            progressed(1.0, "Agent Smith", text, 10, 0, 0),
-            progressed(4979.0, "Theramore Guard", text, 7, 0, 100),
-        ]
-        .concat();
-        assert_eq!(merge(&quest, |session| ContributorId(session.0), &completions).creatures, [1.0]);
-    }
-
-    #[test]
-    fn keeps_only_the_npcs_sharing_the_most_words_with_the_objective() {
-        // 94888: Rog'mar Scouts stand among the Farholde Scouts to rescue.
-        let scouts = [
-            progressed(256904.0, "Farholde Scout", "0/5 Farholde Scouts rescued", 417, 0, 0),
-            progressed(257450.0, "Rog'mar Scout", "0/5 Farholde Scouts rescued", 159, 0, 1000),
-        ]
-        .concat();
-        let value = merged(&scouts);
-        assert_eq!((value.creatures, value.kill_credits), (vec![256904.0], vec![]));
-    }
-
-    #[test]
-    fn reviews_the_npcs_sharing_fewer_words_among_those_left_out() {
-        let text = "0/5 Farholde Scouts rescued";
-        let scouts = [
-            progressed(256904.0, "Farholde Scout", text, 417, 0, 0),
-            progressed(256905.0, "Farholde Scout", text, 300, 0, 1000),
-            progressed(257450.0, "Rog'mar Scout", text, 159, 0, 2000),
-        ]
-        .concat();
-        let review = merged(&scouts).kill_credit_review;
-        let ids = |npcs: &[ReviewedNpc]| npcs.iter().map(|npc| npc.id).collect::<Vec<_>>();
-        assert_eq!((ids(&review[0].kept), ids(&review[0].dropped)), (vec![256904.0, 256905.0], vec![257450.0]));
-    }
 
     // describe("objective slots")
 
-    /// `contributors` sessions of different contributors, numbered from `first_session`, with
-    /// `found` as their one match.
-    fn matched_in(found: ObjectiveMatch, contributors: u32, first_session: u32) -> Vec<Observation<Vec<ObjectiveSlot>>> {
-        (0..contributors).map(|i| obs(vec![found.clone()], 1.0, first_session + i)).collect()
-    }
-
-    #[test]
-    fn does_not_give_a_creature_the_icon_of_a_progress_match_of_another_slot_that_was_dropped() {
-        let quest = [
-            matched_in(by_progress("Sully McCleary", "0/1 Speak with Sully", 7.0, 0), 1, 0),
-            matched_in(matched(ObjectiveKind::Monster, "Sully McCleary", "Sully McCleary slain: 0/1", 7.0, 1), 3, 100),
-        ]
-        .concat();
-        let value = merged(&quest);
-        assert_eq!((value.creatures, value.creature_icons), (vec![7.0], vec![]));
-    }
-
-    #[test]
-    fn keeps_a_creature_matched_by_name_in_a_slot_whose_progress_matches_are_too_few() {
-        let quest = [
-            matched_in(matched(ObjectiveKind::Monster, "Kobold Vermin", "Kobold Vermin slain: 0/10", 6.0, 0), 3, 0),
-            matched_in(by_progress("Kobold Vermin", "Kobold Vermin slain: 1/10", 6.0, 0), 1, 100),
-        ]
-        .concat();
-        assert_eq!(merged(&quest).creatures, [6.0]);
-    }
-
-    #[test]
-    fn drops_a_progress_match_whose_exported_npc_alone_explains_too_few_completions() {
-        // Together they reach a fifth of the 900 completions, but the Highlands Bear is left out of
-        // the export.
-        let text = "0/1 Find the secluded house in Shen'dar Highlands";
-        let quest = [
-            matched_in(by_progress("Highlands Ursera", text, 1.0, 0), 150, 0),
-            matched_in(by_progress("Highlands Bear", text, 2.0, 0), 30, 1000),
-        ]
-        .concat();
-        let completions = HashMap::from([(text[4..].to_owned(), 900)]);
-        assert_eq!(merge(&quest, |session| ContributorId(session.0), &completions).creatures, Vec::<f64>::new());
-    }
-
-    #[test]
-    fn still_makes_a_kill_credit_of_a_slot_that_progressed_with_several_npcs_when_one_was_also_matched_by_name() {
-        let text = "Lost One slain: 0/10";
-        let quest = [
-            matched_in(matched(ObjectiveKind::Monster, "Lost One Hunter", text, 759.0, 0), 3, 0),
-            matched_in(by_progress("Lost One Hunter", text, 759.0, 0), 20, 100),
-            matched_in(by_progress("Lost One Seer", text, 761.0, 0), 15, 200),
-        ]
-        .concat();
-        assert_eq!(merged(&quest).kill_credits, [credit(&[759.0, 761.0], 759.0, Some(ObjectiveIcon::Slay))]);
-    }
-
-    #[test]
-    fn adds_creatures_matched_by_name_to_a_kill_credit_though_its_progress_left_them_out() {
-        // 758 progressed with too few contributors to be kept, but was matched by name too.
-        let text = "Lost One slain: 0/10";
-        let quest = [
-            matched_in(matched(ObjectiveKind::Monster, "Lost One Fisherman", text, 758.0, 0), 3, 0),
-            matched_in(by_progress("Lost One Fisherman", text, 758.0, 0), 1, 50),
-            matched_in(by_progress("Lost One Hunter", text, 759.0, 0), 20, 100),
-            matched_in(by_progress("Lost One Seer", text, 761.0, 0), 15, 200),
-        ]
-        .concat();
-        let value = merged(&quest);
-        assert_eq!(value.kill_credits, [credit(&[758.0, 759.0, 761.0], 759.0, Some(ObjectiveIcon::Slay))]);
-        let review = &value.kill_credit_review[0];
-        assert_eq!(
-            (review.kept.iter().map(|npc| npc.id).collect::<Vec<_>>(), review.dropped.len()),
-            (vec![759.0, 761.0, 758.0], 0)
-        );
-    }
-
-    #[test]
-    fn gives_the_creature_a_slot_exports_its_progress_icon_also_when_it_was_matched_by_name() {
-        let text = "Speak with Sully McCleary: 0/1";
-        let quest = [
-            matched_in(matched(ObjectiveKind::Monster, "Sully McCleary", text, 7.0, 0), 3, 0),
-            matched_in(by_progress("Sully McCleary", text, 7.0, 0), 5, 100),
-        ]
-        .concat();
-        assert_eq!(merged(&quest).creature_icons, [(7.0, CreatureIcon::Talk)]);
-    }
-
     // describe("kill credits")
-
-    /// `contributors` sessions of different contributors whose objective at `index` progressed with
-    /// NPC `id`; sessions numbered from `first_session`.
-    fn progressed(id: f64, name: &str, text: &str, contributors: u32, index: usize, first_session: u32) -> Vec<Observation<Vec<ObjectiveSlot>>> {
-        (0..contributors)
-            .map(|i| {
-                let slots = [by_progress(name, text, id, index)].iter().filter_map(ObjectiveMatch::slot).collect();
-                Observation {
-                    session: SessionId(first_session + i),
-                    ..Observation::new(93429, slots, Confidence::Low, 1.0)
-                }
-            })
-            .collect()
-    }
-
-    fn lost_ones() -> Vec<Observation<Vec<ObjectiveSlot>>> {
-        let text = "0/10 Lost One slain";
-        [
-            progressed(759.0, "Lost One Hunter", text, 40, 0, 0),
-            progressed(760.0, "Lost One Muckdweller", text, 39, 0, 100),
-            progressed(762.0, "Lost One Riftseeker", text, 22, 0, 200),
-            progressed(761.0, "Lost One Seer", text, 19, 0, 300),
-            progressed(757.0, "Lost One Fisherman", text, 5, 0, 400),
-        ]
-        .concat()
-    }
-
-    fn credit(ids: &[f64], base_id: f64, icon: Option<ObjectiveIcon>) -> KillCredit {
-        KillCredit {
-            ids: ids.to_vec(),
-            base_id,
-            icon,
-        }
-    }
-
-    #[test]
-    fn credits_an_objective_that_progressed_with_several_npcs_to_each_of_them_the_most_common_as_base() {
-        let value = merged(&lost_ones());
-        // Fewer than a quarter of the most common one's contributors saw the Fisherman (757).
-        assert_eq!(value.kill_credits, [credit(&[759.0, 760.0, 761.0, 762.0], 759.0, Some(ObjectiveIcon::Slay))]);
-        assert_eq!(value.creatures, Vec::<f64>::new());
-    }
-
-    #[test]
-    fn gives_a_kill_credit_of_another_action_its_progress_icon() {
-        let kodos = [
-            progressed(4700.0, "Tamed Kodo", "0/5 Kodos Tamed", 10, 0, 0),
-            progressed(4701.0, "Tamed Kodo", "0/5 Kodos Tamed", 9, 0, 100),
-        ]
-        .concat();
-        assert_eq!(merged(&kodos).kill_credits, [credit(&[4700.0, 4701.0], 4700.0, Some(ObjectiveIcon::Interact))]);
-    }
-
-    #[test]
-    fn keeps_an_objective_with_a_single_npc_a_creature_objective_next_to_a_kill_credit() {
-        let quest = [lost_ones(), progressed(1.0, "Pinto", "0/1 Pinto Horse", 30, 1, 1000)].concat();
-        let value = merged(&quest);
-        assert_eq!(value.creatures, [1.0]);
-        assert_eq!(value.kill_credits, [credit(&[759.0, 760.0, 761.0, 762.0], 759.0, Some(ObjectiveIcon::Slay))]);
-    }
-
-    #[test]
-    fn counts_the_contributors_not_the_sessions_of_each_npc() {
-        // 40 sessions of one contributor saw 760, 8 contributors 759: 760 is under a quarter.
-        let text = "0/10 Lost One slain";
-        let quest = [
-            progressed(759.0, "Lost One Hunter", text, 8, 0, 0),
-            progressed(760.0, "Lost One Muckdweller", text, 40, 0, 100),
-        ]
-        .concat();
-        let value = merge(&quest, |session| ContributorId(if session.0 >= 100 { 100 } else { session.0 }), &HashMap::new());
-        assert_eq!((value.creatures, value.kill_credits), (vec![759.0], vec![]));
-    }
-
-    #[test]
-    fn reports_the_npcs_of_each_kill_credit_also_those_left_out() {
-        let npc = |id: f64, name: &str, contributors: usize| ReviewedNpc {
-            id,
-            name: name.into(),
-            contributors,
-        };
-        assert_eq!(
-            merged(&lost_ones()).kill_credit_review,
-            [KillCreditReview {
-                index: 0,
-                text: "Lost One slain".into(),
-                kept: vec![
-                    npc(759.0, "Lost One Hunter", 40),
-                    npc(760.0, "Lost One Muckdweller", 39),
-                    npc(762.0, "Lost One Riftseeker", 22),
-                    npc(761.0, "Lost One Seer", 19),
-                ],
-                dropped: vec![npc(757.0, "Lost One Fisherman", 5)],
-            }]
-        );
-    }
-
-    #[test]
-    fn gives_creatures_matched_by_name_no_icon() {
-        let killed = matched(ObjectiveKind::Monster, "Kobold Vermin", "0/1 Pinto Horse", 299.0, 1);
-        assert_eq!(merged(&[obs(vec![killed], 1.0, 1)]), value(&[299.0], &[], &[]));
-    }
-
-    fn reputation(faction: f64, standing: f64) -> ObjectiveMatch {
-        let text = "Friendly / Friendly Magram Clan Centaur";
-        ObjectiveMatch {
-            value: Some(standing),
-            ..matched(ObjectiveKind::Reputation, "Friendly Magram Clan Centaur", text, faction, 1)
-        }
-    }
-
-    #[test]
-    fn merges_the_reputation_objective_next_to_the_others_as_the_pair_seen_in_the_most_sessions() {
-        assert_eq!(
-            merged(&[obs(vec![item(254392.0, 0), reputation(93.0, 3000.0)], 1.0, 1)]),
-            QuestObjectivesValue {
-                reputation: Some((93.0, 3000.0)),
-                ..value(&[], &[], &[254392.0])
-            }
-        );
-        let observations = [
-            obs(vec![reputation(93.0, 9000.0)], 1.0, 1),
-            obs(vec![reputation(93.0, 3000.0)], 2.0, 2),
-            obs(vec![reputation(93.0, 3000.0)], 3.0, 3),
-        ];
-        assert_eq!(merged(&observations).reputation, Some((93.0, 3000.0)));
-    }
-
-    #[test]
-    fn merge_fills_only_the_buckets_that_have_data() {
-        let matches = vec![
-            matched(ObjectiveKind::Object, "Suspicious Cache", "0/1 Suspicious Cache", 2843.0, 0),
-            matched(ObjectiveKind::Item, "Tough Wolf Meat", "Tough Wolf Meat: 0/8", 750.0, 1),
-        ];
-        assert_eq!(merged(&[obs(matches, 1.0, 0)]), value(&[], &[2843.0], &[750.0]));
-    }
-
-    #[test]
-    fn merge_dedupes_ids_of_one_objective_seen_in_several_observations() {
-        let matches = vec![matched(ObjectiveKind::Monster, "Kobold Vermin", "0/10 Kobold Vermin slain", 299.0, 0)];
-        assert_eq!(merged(&[obs(matches.clone(), 1.0, 0), obs(matches, 2.0, 0)]), value(&[299.0], &[], &[]));
-    }
-
-    #[test]
-    fn merge_emits_one_id_per_objective_when_observations_disagree() {
-        let hecklefang = |id| matched(ObjectiveKind::Monster, "Hecklefang Stalker", "0/7 Hecklefang Stalker slain", id, 0);
-        let stormhide = |id| matched(ObjectiveKind::Monster, "Stormhide", "0/7 Stormhide slain", id, 1);
-        let result = merged(&[
-            obs(vec![hecklefang(4128.0), stormhide(3456.0)], 1.0, 1),
-            obs(vec![hecklefang(4128.0), stormhide(3238.0)], 2.0, 2),
-            obs(vec![stormhide(3238.0)], 3.0, 3),
-        ]);
-        assert_eq!(result, value(&[4128.0, 3238.0], &[], &[]));
-    }
-
-    #[test]
-    fn merge_prefers_the_lowest_id_seen_in_equally_many_sessions() {
-        let result = merged(&[obs(vec![item(20.0, 0)], 1.0, 1), obs(vec![item(10.0, 0)], 2.0, 2)]);
-        assert_eq!(result.items, [10.0]);
-    }
-
-    #[test]
-    fn merge_counts_repeated_observations_of_one_session_once() {
-        let result = merged(&[
-            obs(vec![item(10.0, 0)], 1.0, 1),
-            obs(vec![item(10.0, 0)], 2.0, 1),
-            obs(vec![item(10.0, 0)], 3.0, 1),
-            obs(vec![item(20.0, 0)], 4.0, 2),
-            obs(vec![item(20.0, 0)], 5.0, 3),
-        ]);
-        assert_eq!(result.items, [20.0]);
-    }
-
-    #[test]
-    fn merge_of_no_observations_is_empty() {
-        assert_eq!(merged(&[]), QuestObjectivesValue::default());
-    }
-
-    #[test]
-    fn merge_orders_ids_by_api_objective_index_not_numerically() {
-        let result = merged(&[obs(vec![item(251291.0, 0), item(251284.0, 1), item(251261.0, 2)], 1.0, 0)]);
-        assert_eq!(result.items, [251291.0, 251284.0, 251261.0]);
-    }
-
-    #[test]
-    fn merge_keeps_api_order_when_observations_matched_only_some_objectives() {
-        // Water(0), Earth(1), Fire(2), Air(3): evidence for each totem shows up at different times.
-        let result = merged(&[
-            obs(vec![item(274046.0, 2)], 1.0, 0),
-            obs(vec![item(274044.0, 1), item(274046.0, 2), item(274047.0, 3)], 2.0, 0),
-            obs(vec![item(274045.0, 0), item(274044.0, 1), item(274046.0, 2), item(274047.0, 3)], 3.0, 1),
-        ]);
-        assert_eq!(result.items, [274045.0, 274044.0, 274046.0, 274047.0]);
-    }
-
-    #[test]
-    fn merge_keeps_api_order_for_each_objective_type_independently() {
-        let matches = vec![
-            matched(ObjectiveKind::Monster, "Mob B", "0/1 Mob B slain", 200.0, 0),
-            matched(ObjectiveKind::Object, "Obj A", "0/1 Obj A", 100.0, 1),
-            matched(ObjectiveKind::Monster, "Mob A", "0/1 Mob A slain", 100.0, 2),
-            matched(ObjectiveKind::Item, "Item B", "Item B: 0/1", 300.0, 3),
-            matched(ObjectiveKind::Object, "Obj B", "0/1 Obj B", 200.0, 4),
-            matched(ObjectiveKind::Item, "Item A", "Item A: 0/1", 100.0, 5),
-        ];
-        assert_eq!(merged(&[obs(matches, 1.0, 0)]), value(&[200.0, 100.0], &[100.0, 200.0], &[300.0, 100.0]));
-    }
-
-    #[test]
-    fn per_session_keeps_the_text_of_an_objectives_last_progress_match() {
-        // Each of 5 sessions sees index 0 progress with Elrick, then with Pinto under another text,
-        // then with Elrick again: the objective is Elrick's talk objective, as its last text says.
-        let observations: Vec<Observation<Vec<ObjectiveSlot>>> = (1..=5)
-            .flat_map(|session| {
-                let at = |found: ObjectiveMatch, t: f64| Observation {
-                    entity_id: 33,
-                    value: vec![found],
-                    confidence: Confidence::Low,
-                    t,
-                    session: SessionId(session),
-                };
-                per_session(vec![
-                    at(by_progress("Elrick", "0/1 Speak with Elrick", 1.0, 0), 5.0),
-                    at(by_progress("Pinto", "0/1 Pinto Horse", 2.0, 0), 30.0),
-                    at(by_progress("Elrick", "1/1 Speak with Elrick", 1.0, 0), 60.0),
-                ])
-            })
-            .collect();
-        let merged = merged(&observations);
-        assert_eq!((merged.creatures, merged.creature_icons), (vec![1.0], vec![(1.0, CreatureIcon::Talk)]));
-    }
-
-    #[test]
-    fn per_session_keeps_each_slot_of_a_quest_once_and_merges_alike() {
-        let at = |entity_id: i64, matches: Vec<ObjectiveMatch>, t: f64| Observation {
-            entity_id,
-            value: matches,
-            confidence: Confidence::Low,
-            t,
-            session: SessionId::UNSET,
-        };
-        let observations = vec![
-            at(33, vec![item(750.0, 0), item(751.0, 1)], 1.0),
-            at(44, vec![item(900.0, 0)], 2.0),
-            at(33, vec![item(751.0, 1), item(752.0, 1)], 3.0),
-        ];
-        let reduced = per_session(observations.clone());
-        let slots = |o: &Observation<Vec<ObjectiveSlot>>| (o.entity_id, o.t, o.value.iter().map(|s| (s.index, s.id.0)).collect::<Vec<_>>());
-        assert_eq!(
-            reduced.iter().map(slots).collect::<Vec<_>>(),
-            [(33, 1.0, vec![(0, 750.0), (1, 751.0), (1, 752.0)]), (44, 2.0, vec![(0, 900.0)])]
-        );
-        // The merge cannot tell: it counts sessions per slot (progress texts aside, see below).
-        let quest_33: Vec<_> = observations
-            .iter()
-            .filter(|o| o.entity_id == 33)
-            .map(|o| o.clone().map(|m| m.iter().filter_map(ObjectiveMatch::slot).collect()))
-            .collect();
-        assert_eq!(merged(&reduced[..1]), merged(&quest_33));
-    }
 }

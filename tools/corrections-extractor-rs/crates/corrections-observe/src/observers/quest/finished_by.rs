@@ -14,11 +14,7 @@
 //! gossip, where questnpc is never set: at QUEST_COMPLETE/QUEST_TURNED_IN it is whatever the
 //! player last interacted with (a vendor next to the finisher, say), so it is never used there.
 //! Objects are only taken from questnpc.
-//!
-//! Merge: per finisher kind, the finishers seen in enough sessions (see [`super::givers`]); no
-//! value when there is none.
 
-use super::givers::supported_ids;
 use super::interaction::{quest_event_lookup, InteractionLookup, InteractionValue};
 use crate::guid::{parse_guid, GuidKind};
 use crate::observation::{Confidence, Observation};
@@ -32,23 +28,8 @@ pub enum FinishedByFinisher {
     Object(i64),
 }
 
-/// The merged finishers, each list ascending.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct FinishedByValue {
-    pub creatures: Vec<i64>,
-    pub objects: Vec<i64>,
-}
-
 const GOSSIP_TOKENS: [&str; 2] = ["questnpc", "npc"];
 const QUEST_DIALOG_TOKENS: [&str; 1] = ["questnpc"];
-
-pub fn merge(observations: &[Observation<FinishedByFinisher>]) -> Option<FinishedByValue> {
-    let [creatures, objects] = supported_ids(observations, |finisher| match *finisher {
-        FinishedByFinisher::Creature(id) => (0, id),
-        FinishedByFinisher::Object(id) => (1, id),
-    });
-    (!creatures.is_empty() || !objects.is_empty()).then_some(FinishedByValue { creatures, objects })
-}
 
 /// GetQuestID() during the interaction; 0 and an ambiguous sample are no quest.
 fn quest_id_at(lookup: &InteractionLookup) -> Option<f64> {
@@ -180,8 +161,7 @@ mod tests {
         let session = session_json(
             json!({
                 "GetQuestID": [sample(3.0, 3.0, json!(96659))],
-                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(197))], "npc": [sample(3.0, 3.0, json!(GAME_OBJECT_2843))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(197))], "npc": [sample(3.0, 3.0, json!(GAME_OBJECT_2843))] }}),
             vec![trace_event("QUEST_COMPLETE", 3.0, 3.0, &[])],
         );
         assert_eq!(values(&session), [Creature(197)]);
@@ -192,8 +172,7 @@ mod tests {
         let session = session_json(
             json!({
                 "GetQuestID": [sample(3.0, 3.0, json!(96659))],
-                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(197))], "npc": [sample(3.0, 3.0, json!("Creature-0-5208-0-7-200-000040"))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(197))], "npc": [sample(3.0, 3.0, json!("Creature-0-5208-0-7-200-000040"))] }}),
             vec![trace_event("QUEST_COMPLETE", 3.0, 3.0, &[])],
         );
         assert_eq!(values(&session), [Creature(197)]);
@@ -204,8 +183,7 @@ mod tests {
         let session = session_json(
             json!({
                 "GetQuestID": [sample(3.0, 3.0, json!(96659)), sample(10.0, 10.0, json!(12345))],
-                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(197)), sample(10.0, 10.0, json!("Creature-0-5208-0-7-200-000040"))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(197)), sample(10.0, 10.0, json!("Creature-0-5208-0-7-200-000040"))] }}),
             vec![trace_event("QUEST_COMPLETE", 3.0, 3.0, &[]), trace_event("QUEST_COMPLETE", 10.0, 10.0, &[])],
         );
         assert_eq!(quests_and_values(&session), [(96659, Creature(197)), (12345, Creature(200))]);
@@ -275,8 +253,7 @@ mod tests {
         let session = session_json(
             json!({
                 "GetQuestID": [sample(1.0, 1.001, json!(1104)), sample(2.0, 2.002, json!(0)), sample(3.0, 3.001, json!(1105))],
-                "UnitGUID": { "questnpc": [sample(1.0, 1.001, creature_guid(4453)), sample(2.0, 2.001, None), sample(3.0, 3.001, creature_guid(4454))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(1.0, 1.001, creature_guid(4453)), sample(2.0, 2.001, None), sample(3.0, 3.001, creature_guid(4454))] }}),
             vec![
                 trace_event("QUEST_COMPLETE", 1.0, 1.0, &[]),
                 trace_event("QUEST_FINISHED", 2.0, 2.0, &[]),
@@ -292,8 +269,7 @@ mod tests {
         let session = session_json(
             json!({
                 "C_GossipInfo.GetActiveQuests": [sample(3.0, 3.0, json!([{ "questID": 99196, "title": "A Donation of Wool", "repeatable": false, "isLegendary": false }]))],
-                "UnitGUID": { "npc": [sample(3.0, 3.0, creature_guid(276171))] },
-            }),
+                "UnitGUID": { "npc": [sample(3.0, 3.0, creature_guid(276171))] }}),
             vec![trace_event("GOSSIP_SHOW", 3.0, 3.0, &[])],
         );
         assert_eq!(observed(&session), [(99196, Creature(276171), Confidence::Medium, 3.0)]);
@@ -307,8 +283,7 @@ mod tests {
                     { "questID": 99196, "title": "A Donation of Wool", "repeatable": false },
                     { "questID": 99197, "title": "Another Quest", "repeatable": false },
                 ]))],
-                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(276171))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(276171))] }}),
             vec![trace_event("GOSSIP_SHOW", 3.0, 3.0, &[])],
         );
         let results = quests_and_values(&session);
@@ -326,8 +301,7 @@ mod tests {
                     { "title": "No ID here", "repeatable": false },
                     { "questID": 0, "title": "Zero ID", "repeatable": false },
                 ]))],
-                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(276171))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(276171))] }}),
             vec![trace_event("GOSSIP_SHOW", 3.0, 3.0, &[])],
         );
         assert_eq!(observed(&session), []);
@@ -351,8 +325,7 @@ mod tests {
         let session = session_json(
             json!({
                 "GetQuestID": [sample(0.0, 0.0, json!(99196))],
-                "UnitGUID": { "questnpc": [sample(3.0, 3.002, object_guid(410369))], "npc": [sample(3.0, 3.002, creature_guid(276172))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(3.0, 3.002, object_guid(410369))], "npc": [sample(3.0, 3.002, creature_guid(276172))] }}),
             vec![trace_event("QUEST_COMPLETE", 3.0, 3.001, &[])],
         );
         assert_eq!(values(&session), [Object(410369)]);
@@ -365,9 +338,7 @@ mod tests {
                 "GetQuestID": [sample(0.0, 0.0, json!(99196))],
                 "UnitGUID": {
                     "questnpc": [sample(1.0, 1.0, creature_guid(276171)), sample(3.0, 3.002, None)],
-                    "npc": [sample(3.0, 3.002, creature_guid(276172))],
-                },
-            }),
+                    "npc": [sample(3.0, 3.002, creature_guid(276172))]}}),
             vec![trace_event("QUEST_COMPLETE", 3.0, 3.001, &[])],
         );
         assert_eq!(values(&session), []);
@@ -378,8 +349,7 @@ mod tests {
         let session = session_json(
             json!({
                 "GetQuestID": [sample(3.0, 3.002, json!(99196)), sample(3.0, 3.012, json!(99197))],
-                "UnitGUID": { "questnpc": [sample(3.0, 3.003, creature_guid(276171)), sample(3.0, 3.013, creature_guid(276172))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(3.0, 3.003, creature_guid(276171)), sample(3.0, 3.013, creature_guid(276172))] }}),
             vec![trace_event("QUEST_COMPLETE", 3.0, 3.001, &[]), trace_event("QUEST_COMPLETE", 3.0, 3.011, &[])],
         );
         assert_eq!(quests_and_values(&session), [(99196, Creature(276171)), (99197, Creature(276172))]);
@@ -390,8 +360,7 @@ mod tests {
         let session = session_json(
             json!({
                 "GetQuestID": [sample(0.0, 0.0, json!(99196))],
-                "UnitGUID": { "questnpc": [sample(1.0, 1.0, creature_guid(276171)), sample(3.0, 3.012, creature_guid(276172))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(1.0, 1.0, creature_guid(276171)), sample(3.0, 3.012, creature_guid(276172))] }}),
             vec![trace_event("QUEST_COMPLETE", 3.0, 3.001, &[]), trace_event("MERCHANT_SHOW", 3.0, 3.011, &[])],
         );
         assert_eq!(values(&session), [Creature(276171)]);
@@ -402,8 +371,7 @@ mod tests {
         let session = session_json(
             json!({
                 "GetQuestID": [sample(0.0, 0.0, json!(99196))],
-                "UnitGUID": { "questnpc": [sample(1.0, 1.0, object_guid(410369)), sample(3.0, 3.012, None)] },
-            }),
+                "UnitGUID": { "questnpc": [sample(1.0, 1.0, object_guid(410369)), sample(3.0, 3.012, None)] }}),
             vec![
                 trace_event("QUEST_COMPLETE", 3.0, 3.001, &[]),
                 trace_event("QUEST_FINISHED", 3.0, 3.011, &[]),
@@ -427,8 +395,7 @@ mod tests {
         let session = session_json(
             json!({
                 "GetQuestID": [sample(0.0, 0.0, json!(99196))],
-                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(276171)), sample(3.0, 3.0, creature_guid(276172))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(3.0, 3.0, creature_guid(276171)), sample(3.0, 3.0, creature_guid(276172))] }}),
             vec![trace_event("QUEST_COMPLETE", 3.0, 3.0, &[]), trace_event("QUEST_COMPLETE", 3.0, 3.0, &[])],
         );
         assert_eq!(observed(&session), []);
@@ -442,9 +409,7 @@ mod tests {
                     "GetQuestID": [sample(0.0, 0.0, json!(99196))],
                     "UnitGUID": {
                         "questnpc": [sample(1.0, 1.0, creature_guid(276171)), sample(3.0, 3.002, tied_guid.clone())],
-                        "npc": [sample(1.0, 1.0, creature_guid(276173))],
-                    },
-                }),
+                        "npc": [sample(1.0, 1.0, creature_guid(276173))]}}),
                 vec![trace_event("QUEST_COMPLETE", 3.0, 3.001, &[]), trace_event("MERCHANT_SHOW", 3.0, 3.002, &[])],
             );
             assert_eq!(observed(&session), [], "tied guid {tied_guid:?}");
@@ -456,8 +421,7 @@ mod tests {
         let session = session_json(
             json!({
                 "GetQuestID": [sample(1.0, 1.0, json!(99196)), sample(3.0, 3.002, json!(99197))],
-                "UnitGUID": { "questnpc": [sample(1.0, 1.0, creature_guid(276171))] },
-            }),
+                "UnitGUID": { "questnpc": [sample(1.0, 1.0, creature_guid(276171))] }}),
             vec![trace_event("QUEST_COMPLETE", 3.0, 3.001, &[]), trace_event("QUEST_FINISHED", 3.0, 3.002, &[])],
         );
         assert_eq!(observed(&session), []);
@@ -468,8 +432,7 @@ mod tests {
         let session = session_json(
             json!({
                 "UnitGUID": { "npc": [sample(1.0, 1.0, creature_guid(276171)), sample(3.0, 3.002, creature_guid(276172))] },
-                "C_GossipInfo.GetActiveQuests": [sample(1.0, 1.0, json!([{ "questID": 99196 }]))],
-            }),
+                "C_GossipInfo.GetActiveQuests": [sample(1.0, 1.0, json!([{ "questID": 99196 }]))]}),
             vec![trace_event("GOSSIP_SHOW", 3.0, 3.001, &[]), trace_event("GOSSIP_SHOW", 3.0, 3.001, &[])],
         );
         assert_eq!(observed(&session), []);
@@ -480,8 +443,7 @@ mod tests {
         let session = session_json(
             json!({
                 "UnitGUID": { "npc": [sample(3.0, 3.002, creature_guid(276171))] },
-                "C_GossipInfo.GetActiveQuests": [sample(3.0, 3.002, json!([{ "questID": 99196 }]))],
-            }),
+                "C_GossipInfo.GetActiveQuests": [sample(3.0, 3.002, json!([{ "questID": 99196 }]))]}),
             vec![],
         );
         assert_eq!(observed(&session), []);
@@ -492,8 +454,7 @@ mod tests {
         let session = session_json(
             json!({
                 "UnitGUID": { "npc": [sample(3.0, 3.002, creature_guid(276171)), sample(3.0, 3.012, creature_guid(276172))] },
-                "C_GossipInfo.GetActiveQuests": [sample(3.0, 3.002, json!([{ "questID": 99196 }]))],
-            }),
+                "C_GossipInfo.GetActiveQuests": [sample(3.0, 3.002, json!([{ "questID": 99196 }]))]}),
             vec![trace_event("GOSSIP_SHOW", 3.0, 3.001, &[]), trace_event("GOSSIP_SHOW", 3.0, 3.011, &[])],
         );
         assert_eq!(quests_and_values(&session), [(99196, Creature(276171)), (99196, Creature(276172))]);
@@ -504,8 +465,7 @@ mod tests {
         let session = session_json(
             json!({
                 "UnitGUID": { "npc": [sample(1.0, 1.002, creature_guid(276171)), sample(2.0, 2.002, None), sample(3.0, 3.002, creature_guid(276172))] },
-                "C_GossipInfo.GetActiveQuests": [sample(1.0, 1.002, json!([{ "questID": 99196 }]))],
-            }),
+                "C_GossipInfo.GetActiveQuests": [sample(1.0, 1.002, json!([{ "questID": 99196 }]))]}),
             vec![
                 trace_event("GOSSIP_SHOW", 1.0, 1.001, &[]),
                 trace_event("GOSSIP_CLOSED", 2.0, 2.001, &[]),
@@ -521,8 +481,7 @@ mod tests {
             let session = session_json(
                 json!({
                     "UnitGUID": { "npc": [sample(1.0, 1.002, creature_guid(276171)), sample(3.0, 3.002, creature_guid(276172))] },
-                    "C_GossipInfo.GetActiveQuests": [sample(1.0, 1.002, json!([{ "questID": 99196 }])), sample(3.0, 3.002, clearing_list.clone())],
-                }),
+                    "C_GossipInfo.GetActiveQuests": [sample(1.0, 1.002, json!([{ "questID": 99196 }])), sample(3.0, 3.002, clearing_list.clone())]}),
                 vec![
                     trace_event("GOSSIP_SHOW", 1.0, 1.001, &[]),
                     trace_event("GOSSIP_SHOW", 3.0, 3.001, &[]),
@@ -538,8 +497,7 @@ mod tests {
         let session = session_json(
             json!({
                 "UnitGUID": { "npc": [sample(3.0, 3.002, creature_guid(276171)), sample(3.0, 3.012, creature_guid(276172))] },
-                "C_GossipInfo.GetActiveQuests": [sample(3.0, 3.002, json!([{ "questID": 99196 }])), sample(3.0, 3.012, json!([{ "questID": 99197 }]))],
-            }),
+                "C_GossipInfo.GetActiveQuests": [sample(3.0, 3.002, json!([{ "questID": 99196 }])), sample(3.0, 3.012, json!([{ "questID": 99197 }]))]}),
             vec![trace_event("GOSSIP_SHOW", 3.0, 3.001, &[]), trace_event("GOSSIP_SHOW", 3.0, 3.011, &[])],
         );
         assert_eq!(quests_and_values(&session), [(99196, Creature(276171)), (99197, Creature(276172))]);

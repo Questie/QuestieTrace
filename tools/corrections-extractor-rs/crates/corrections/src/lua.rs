@@ -5,7 +5,7 @@
 //! shape TS builds; [`Js::object`] keeps JS property order.
 
 use crate::js::{self, format_number};
-use crate::observers::quest::character_requirements::{ALLIANCE, HORDE};
+use crate::merge::quest::character_requirements::{ALLIANCE, HORDE};
 use std::collections::HashMap;
 use std::fmt::Write;
 

@@ -33,8 +33,8 @@ git show --stat --format= <sha> -- tools/corrections-extractor
     decision 2);
   - the bucket source (rclone, batches, prefetch) and offline mode;
   - timing logs;
-  - moving files between `observers/` and `merge/`: Rust keeps a field's observer, value type
-    and merge in one module.
+  - nothing else of the layout: Rust has the same split, a field's observer and value type in
+    `crates/corrections-observe/src/observers/` and its merge in `crates/corrections/src/merge/`.
 - **Watch for addon schema changes** (`chore: bump schema version`) whose new streams the
   TypeScript side starts reading. `trace-data` decodes everything generically, but each new read
   needs its Rust counterpart.
@@ -121,9 +121,15 @@ TypeScript idioms keep coming back:
 | a merge returning `undefined`, then `onlyDefinedFacts` | a merge returning `Option`, then `only_defined` |
 | an id table (world drops, spawn-anywhere NPCs) | copy it under `#[rustfmt::skip]` (keeps the group comments), then diff its ids against the TypeScript file with `grep -oE` |
 
-- **Where code goes.** A field lives in one module under
-  `crates/corrections/src/observers/<entity>/`. A merge helper shared by several fields gets its
-  own module: `observers/quest/givers.rs` holds TypeScript's `merge/quest/relations.ts`.
+- **Where code goes.** A field's observer and value type are one module under
+  `crates/corrections-observe/src/observers/<entity>/`; its merge is the module of the same name
+  under `crates/corrections/src/merge/<entity>/`, as in TypeScript's `observers/` and `merge/`. A
+  merge helper shared by several fields gets its own module: `merge/quest/givers.rs` holds
+  TypeScript's `merge/quest/relations.ts`.
+- **Which side a change is on matters.** Nothing in `corrections` can change what is observed:
+  the compiler holds that line, because `corrections-observe` does not depend on it. Put code
+  that only a merge uses in `corrections`, or it sits on the observing side for no reason. A
+  helper both sides use stays in `corrections-observe`, public.
 - **Files a new field touches.** A new staged field also touches `observe.rs` (`StagedSession`,
   `StagedLookups`), `accumulator.rs`, `memory.rs` (`--stats`) and `finalize.rs`.
 - **Tests.** Port each commit's `.test.ts` changes and keep their expectations, rewritten

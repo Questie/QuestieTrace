@@ -9,17 +9,18 @@
 
 use crate::aggregate::Num;
 use crate::js;
-use crate::observation::{Observation, SessionId};
-use crate::observers::npc::zone_sizes::zone_size_yards;
-use crate::observers::spawn::{
+use crate::merge::npc::zone_sizes::zone_size_yards;
+use crate::merge::spawn::{
     best_coordinates_by_zone, compare_coords, compare_numbers, coord_key, distinct_coordinates_by_zone, find_exclusive_token, in_js_property_order,
-    round_2_decimals, CoordKey, SpawnObservation, SpawnToken,
+    round_2_decimals, CoordKey,
 };
+use crate::observation::{Observation, SessionId};
+use crate::observers::spawn::{SpawnObservation, SpawnToken};
 use indexmap::IndexMap;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// Identical to the object merge in TS.
-pub use crate::observers::spawn::{merge_zone_id, Spawns};
+pub use crate::merge::spawn::{merge_zone_id, Spawns};
 
 /// Tokens whose coordinates replace all other sources, in priority order.
 const EXCLUSIVE_TOKENS: [SpawnToken; 2] = [SpawnToken::QuestPoi, SpawnToken::QuestNpc];

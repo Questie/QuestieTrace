@@ -1,7 +1,7 @@
 //! questKeys.requiredLevel - Questie field 4. Port of `extract/observers/quest/requiredLevel.ts`.
 //!
 //! The player's level at each QUEST_ACCEPTED, read from the UnitLevel("player") stream. The
-//! lowest level across sessions wins.
+//! lowest level across sessions wins (`merge/quest/required_level.rs` of the `corrections` crate).
 //!
 //! That stream only records changes, and UnitLevel("player") can still report the old level
 //! inside PLAYER_LEVEL_UP, so it shows a new level up to about a second late. A quest accepted
@@ -69,11 +69,6 @@ pub fn observe(session: &Session) -> Vec<Observation<f64>> {
         .collect()
 }
 
-/// The lowest acceptance level across sessions.
-pub fn merge(observations: &[Observation<f64>]) -> f64 {
-    observations.iter().map(|o| o.value).fold(f64::INFINITY, f64::min)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,11 +127,5 @@ mod tests {
     fn skips_accepts_without_any_known_level() {
         let session = session_json(serde_json::json!({}), vec![accepted(3.0, 96659.0)]);
         assert_eq!(observed(&session), []);
-    }
-
-    #[test]
-    fn merge_takes_the_minimum_across_sessions() {
-        let obs = |level| Observation::new(96659, level, Confidence::Medium, 0.0);
-        assert_eq!(merge(&[obs(30.0), obs(25.0), obs(28.0)]), 25.0);
     }
 }

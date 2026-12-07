@@ -25,7 +25,7 @@ The port keeps the observable behaviour and changes how it is computed:
 | Incremental DuckDB/parquet store between runs | None: every run is a full scan of a local checkout |
 | Observations as JSON values with string keys | Typed observations per field |
 | Scalar observations summarized on the main thread | Pre-merged per session and value on the worker that observed them |
-| Raw custom-merge observations on disk | On disk too, for the run only: one log per field, keyed by entity, merged one segment of entities at a time (`src/spilled.rs`, `crates/spill`). At about 50 KB per submission they outgrew memory |
+| Raw custom-merge observations on disk | On disk too, for the run only: one log per field, keyed by entity, merged one segment of entities at a time (`corrections/src/spilled.rs`, `crates/spill`). At about 50 KB per submission they outgrew memory |
 
 Source: a trace-data checkout or a directory of packs (`--trace-data` or `TRACE_DATA_DIR`), or
 the packs of the archive bucket (`--remote` or `TRACE_REMOTE`), read without storing them. A
@@ -48,8 +48,13 @@ crates/
   trace-data/    Reading submissions: listing and sampling, the JSON envelope, export markers,
                  print decoding, inflate, CBOR, the Lua-like Value tree, lazy Session view,
                  stream lookups (value_at, nearest_by_time). Knows nothing about corrections.
-  corrections/   The extraction: observers (one module per field), the fold (session order and
-                 dedupe), scalar summaries, merges, finalize, Lua writers, lookups, CLI.
+  corrections-observe/
+                 What is observed in a submission: the observers (one module per field), their
+                 value types and codecs, the probes they share, the tables they read. It does
+                 not depend on corrections, so nothing there can change an observation.
+  corrections/   The rest of the extraction: the fold (session order and dedupe), the merges
+                 (one module per field, as the observers), finalize, Lua writers, lookups, CLI.
+                 It names the modules of corrections-observe as its own.
 scripts/
   parity.sh      Runs both tools on a sample and diffs their outputs.
 ```
@@ -116,11 +121,16 @@ Reviewed and left as they are: real trace data cannot produce any of them.
 
 ## Observers
 
-One module per field under `corrections/src/observers/<entity>/`, holding the field's value
-type, its observer and (for custom fields) its merge, next to their tests. An observer is a
-plain function `fn(&Session) -> Vec<Observation<T>>` and must not hold state between
-sessions. Shared helpers keep the names of their TS counterparts (`probes`, `correlate`,
-`guid`, `item_link`, `_encounters`, ...).
+One module per field under `corrections-observe/src/observers/<entity>/`, holding the field's
+value type and its observer, next to their tests. An observer is a plain function
+`fn(&Session) -> Vec<Observation<T>>` and must not hold state between sessions. Shared helpers
+keep the names of their TS counterparts (`probes`, `correlate`, `guid`, `item_link`,
+`_encounters`, ...).
+
+A field with a custom merge has it in the module of the same name under
+`corrections/src/merge/<entity>/`, next to its tests. The two crates are the line between what
+is observed and what is made of it: the TypeScript tool draws it between `extract/observers/`
+and `extract/merge/`, and hashes the first to know when its stored observations are stale.
 
 Tests are ported from the `.test.ts` next to each observer, keeping their expectations. A test
 that cannot be ported 1:1 says why.

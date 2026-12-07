@@ -62,7 +62,7 @@ would change the output without a test noticing.
 
 ## The extractor's spill
 
-- **Codec upkeep.** Every new observation value type needs an encoding in `src/spilled.rs`. Structs are one checked
+- **Codec upkeep.** Every new observation value type needs an encoding in `corrections-observe/src/codec.rs`. Structs are one checked
   line (`codec_struct!`); the enums that carry data (`StartedByStarter`, `FinishedByFinisher`) are written by hand.
   A `codec_tagged!` macro would make those one line too.
 - **Disk.** About 50 KB per submission while a run lasts (12.3 GB at 606k), plus a copy of the largest field while

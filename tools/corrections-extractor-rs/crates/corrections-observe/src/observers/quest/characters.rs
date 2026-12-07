@@ -1,5 +1,6 @@
 //! The race and class of characters, for questKeys.requiredRaces and questKeys.requiredClasses
-//! (Questie fields 6 and 7), merged in character_requirements.rs. Port of
+//! (Questie fields 6 and 7), merged in the `corrections` crate
+//! (`merge/quest/character_requirements.rs`). Port of
 //! `extract/observers/quest/questCharacters.ts` and `characterLevels.ts`.
 //!
 //! - Quest characters: the characters that saw a quest. A quest is only offered to, accepted,
@@ -9,67 +10,16 @@
 //!   never saw a quest is told from one that may not take it. entityId: the character's level;
 //!   once per level the session's UnitLevel("player") stream had.
 
-use super::character_requirements::CharacterCounts;
 use super::required_races::quest_sightings;
 use crate::aggregate::Num;
-use crate::memory::MAP_ENTRY_OVERHEAD;
-use crate::observation::{Confidence, ContributorId, Observation};
+use crate::observation::{Confidence, Observation};
 use crate::probes::player_character_at;
-use indexmap::IndexMap;
 use rustc_hash::FxHashSet;
 use trace_data::stream::{entry_t, entry_v, get_stream};
 use trace_data::{KeyRef, Session, Value};
 
 /// (raceId, classId) of `UnitRace` / `UnitClass("player")`. JS shape `[raceId, classId]`.
 pub type CharacterValue = (Num, Num);
-
-/// What the fold keeps of a character field: per entity, each character (race and class) seen and
-/// its distinct contributors, all in first-seen order. A character is played in many sessions,
-/// high-level ones most of all, so a contributor stands in for a character (TS: the scalar
-/// summary's `contributorCount` of `CONTRIBUTOR_FIELDS`, the only part of it these fields use).
-#[derive(Default)]
-pub struct CharacterTally {
-    entities: IndexMap<i64, IndexMap<CharacterValue, FxHashSet<ContributorId>>>,
-}
-
-impl CharacterTally {
-    /// Adds one session's observations, all of `contributor`.
-    pub fn add(&mut self, observations: Vec<Observation<CharacterValue>>, contributor: ContributorId) {
-        for obs in observations {
-            self.entities
-                .entry(obs.entity_id)
-                .or_default()
-                .entry(obs.value)
-                .or_default()
-                .insert(contributor);
-        }
-    }
-
-    /// Per entity, its characters' distinct contributors per (raceId, classId).
-    pub fn counts(&self) -> impl Iterator<Item = (i64, CharacterCounts)> + '_ {
-        self.entities.iter().map(|(&id, characters)| {
-            (
-                id,
-                characters.iter().map(|(&character, contributors)| (character, contributors.len())).collect(),
-            )
-        })
-    }
-
-    /// (characters, approximate bytes) held.
-    pub fn memory(&self) -> (usize, usize) {
-        let mut rows = 0;
-        let mut bytes = 0;
-        for characters in self.entities.values() {
-            rows += characters.len();
-            bytes += MAP_ENTRY_OVERHEAD + std::mem::size_of::<(i64, IndexMap<CharacterValue, FxHashSet<ContributorId>>)>();
-            for contributors in characters.values() {
-                bytes += MAP_ENTRY_OVERHEAD + std::mem::size_of::<(CharacterValue, FxHashSet<ContributorId>)>();
-                bytes += contributors.capacity() * (std::mem::size_of::<ContributorId>() + 1);
-            }
-        }
-        (rows, bytes)
-    }
-}
 
 /// TS `observeQuestCharacters`: the character's race and class for every quest the session saw,
 /// once per quest.
@@ -118,8 +68,7 @@ mod tests {
     fn undead_paladin() -> Json {
         json!({
             "UnitRace": { "player": stream([(0.0, json!({ "n": 3, "1": "Undead", "2": "Scourge", "3": 5 }))]) },
-            "UnitClass": { "player": stream([(0.0, json!({ "n": 3, "1": "Paladin", "2": "PALADIN", "3": 2 }))]) },
-        })
+            "UnitClass": { "player": stream([(0.0, json!({ "n": 3, "1": "Paladin", "2": "PALADIN", "3": 2 }))]) }})
     }
 
     fn with(mut functions: Json, more: Json) -> Json {
@@ -134,26 +83,13 @@ mod tests {
     }
 
     #[test]
-    fn tallies_the_distinct_contributors_of_each_character() {
-        let undead_paladin = (Num(5.0), Num(2.0));
-        let seen = || vec![Observation::new(90902, undead_paladin, Confidence::High, 1.0)];
-        let mut tally = CharacterTally::default();
-        for contributor in [1, 1, 2, 3] {
-            tally.add(seen(), ContributorId(contributor));
-        }
-        let counts: Vec<(i64, CharacterCounts)> = tally.counts().collect();
-        assert_eq!(counts, [(90902, IndexMap::from([(undead_paladin, 3)]))]);
-    }
-
-    #[test]
     fn records_the_race_and_class_of_the_character_for_every_quest_the_session_saw_once_per_quest() {
         let functions = with(
             undead_paladin(),
             json!({
                 "GetQuestID": stream([(2.0, json!(90902))]),
                 "C_GossipInfo.GetAvailableQuests": stream([(3.0, json!([{ "questID": 90903 }]))]),
-                "QuestLog": stream([(4.0, json!([90902]))]),
-            }),
+                "QuestLog": stream([(4.0, json!([90902]))])}),
         );
         let session = session_json(functions, vec![event(5.0, "QUEST_ACCEPTED", packed(&[json!(90902)]))]);
         assert_eq!(
@@ -166,8 +102,7 @@ mod tests {
     fn records_no_quest_character_when_the_race_or_class_is_unknown() {
         let functions = json!({
             "UnitRace": undead_paladin()["UnitRace"].clone(),
-            "GetQuestID": stream([(2.0, json!(90902))]),
-        });
+            "GetQuestID": stream([(2.0, json!(90902))])});
         assert_eq!(ids(with_session(&session_json(functions, vec![]), observe_quest_characters)), []);
     }
 

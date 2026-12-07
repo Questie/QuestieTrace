@@ -10,16 +10,17 @@
 
 use crate::aggregate::Num;
 use crate::js;
-use crate::observation::Observation;
-use crate::observers::spawn::{
+use crate::merge::spawn::{
     best_coordinates_by_zone, cluster_coordinates, cluster_threshold, compare_coords, coord_key, distinct_coordinates_by_zone, find_exclusive_token,
-    in_js_property_order, round_2_decimals, CoordKey, SpawnObservation, SpawnToken, CLUSTER_EPSILON,
+    in_js_property_order, round_2_decimals, CoordKey, CLUSTER_EPSILON,
 };
+use crate::observation::Observation;
+use crate::observers::spawn::{SpawnObservation, SpawnToken};
 use indexmap::IndexMap;
 use std::collections::HashMap;
 
 /// Identical to the npc merge in TS.
-pub use crate::observers::spawn::{merge_zone_id, Spawns};
+pub use crate::merge::spawn::{merge_zone_id, Spawns};
 
 /// Tokens whose coordinates replace all other sources, in priority order. A loot needs the
 /// player next to the object, like questnpc.

@@ -1,5 +1,5 @@
 //! The merges of item.npcDrops and item.objectDrops. Port of
-//! `extract/observers/item/dropsMerge.ts`.
+//! `extract/merge/item/drops.ts`.
 //!
 //! Each observation carries one source id; the merge unions them per item into ids
 //! ascending without duplicates (written out as a JS `number[]`). World-drop items are left out

@@ -6,20 +6,22 @@
 //! renders ([`Js`]) only when its record is built.
 
 use crate::accumulator::{Accumulator, LookupAccumulator};
-use crate::aggregate::{Num, ScalarSummary};
+use crate::aggregate::Num;
 use crate::js::format_number;
 use crate::lua::{write_corrections, write_dynamic_corrections, write_lookup, write_quest_xp, Header, Js, LookupTable, Record};
+use crate::merge::item::drops;
+use crate::merge::npc::{friendly_to_faction, level, rank, spawns as npc_spawns};
+use crate::merge::object::spawns as object_spawns;
+use crate::merge::quest::character_requirements::{merge_character_requirements, CharacterRequirements};
+use crate::merge::quest::characters::CharacterTally;
+use crate::merge::quest::faction_split::{givers_by_faction, is_faction_split, FactionValues, SessionFactions};
+use crate::merge::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
+use crate::merge::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
+use crate::merge::resources::item_name_for;
+use crate::merge::scalars::ScalarSummary;
 use crate::observation::Confidence;
 use crate::observe::{MaxIds, MAX_IDS};
-use crate::observers::item::drops_merge;
-use crate::observers::npc::{friendly_to_faction, level, rank, spawns_merge};
-use crate::observers::object::spawns_merge as object_spawns_merge;
-use crate::observers::quest::character_requirements::{merge_character_requirements, CharacterRequirements};
-use crate::observers::quest::characters::CharacterTally;
-use crate::observers::quest::faction_split::{givers_by_faction, is_faction_split, FactionValues, SessionFactions};
-use crate::observers::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
-use crate::observers::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
-use crate::resources::item_name_for;
+use crate::observers::quest::trigger_end::QuestTriggerEndValue;
 use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
 use spill::Result;
@@ -494,7 +496,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         let merged = trigger_end::merge(obs, zone_or_sort.get(&obs[0].entity_id).map(|zone| zone.0)).map(|value| (value, confidence));
         (merged, trigger_end::credit_completions(obs, |session| sessions.contributor(session)))
     })?);
-    let merged_trigger_ends: IndexMap<i64, (trigger_end::QuestTriggerEndValue, Confidence)> = only_defined(merged_trigger_ends);
+    let merged_trigger_ends: IndexMap<i64, (QuestTriggerEndValue, Confidence)> = only_defined(merged_trigger_ends);
     let no_completions = HashMap::new();
     // Objectives left without any objective (every match of the quest was rejected) are dropped.
     let merged_objectives: IndexMap<i64, objectives::QuestObjectivesValue> = acc
@@ -523,7 +525,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         .filter(|(id, _)| covers(id, false) || (is_credit(id) && covers(id, true)))
         .map(|(&id, value)| (id, value.clone()))
         .collect();
-    let trigger_end: IndexMap<i64, trigger_end::QuestTriggerEndValue> = merged_trigger_ends
+    let trigger_end: IndexMap<i64, QuestTriggerEndValue> = merged_trigger_ends
         .iter()
         .filter(|(id, _)| !is_credit(id) || covers(id, true))
         .map(|(&id, (value, _))| (id, value.clone()))
@@ -630,7 +632,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     let (npc_spawns, npc_zones) = unzip(
         npc_spawns
             .finish()?
-            .merge_parallel(|id, obs| (spawns_merge::merge_spawns(obs, quest_npc_ids.contains(&id)), spawns_merge::merge_zone_id(obs)))?,
+            .merge_parallel(|id, obs| (npc_spawns::merge_spawns(obs, quest_npc_ids.contains(&id)), npc_spawns::merge_zone_id(obs)))?,
     );
     let (npc_spawns, npc_zones) = (
         without_spawn_anywhere(npc_spawns, &SPAWN_ANYWHERE_NPC_IDS),
@@ -663,15 +665,15 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         .map(|(id, name)| (id, item_name_for("enUS", id).map_or(name, str::to_owned)))
         .collect();
     items.field("name", &item_names, |name| Js::str(name));
-    let npc_drops = drops_merge::without_world_drops(acc.npc_drops.finish()?.merge(drops_merge::merge_npc_drops)?);
-    let object_drops = drops_merge::without_world_drops(acc.object_drops.finish()?.merge(drops_merge::merge_object_drops)?);
+    let npc_drops = drops::without_world_drops(acc.npc_drops.finish()?.merge(drops::merge_npc_drops)?);
+    let object_drops = drops::without_world_drops(acc.object_drops.finish()?.merge(drops::merge_object_drops)?);
     items.field("npcDrops", &npc_drops, |drops| ids(drops));
     items.field("objectDrops", &object_drops, |drops| ids(drops));
 
     let (object_spawns, object_zones) = unzip(object_spawns.finish()?.merge_parallel(|id, obs| {
         (
-            object_spawns_merge::merge_spawns(obs, quest_object_ids.contains(&id)),
-            object_spawns_merge::merge_zone_id(obs),
+            object_spawns::merge_spawns(obs, quest_object_ids.contains(&id)),
+            object_spawns::merge_zone_id(obs),
         )
     })?);
     let (object_spawns, object_zones) = (
@@ -939,16 +941,15 @@ fn finalize_lookups(acc: &LookupAccumulator) -> (LookupModules, Vec<(i64, String
 mod tests {
     use super::*;
     use crate::aggregate::SessionScalars;
+    use crate::merge::quest::givers::MIN_GIVER_SESSIONS;
     use crate::observation::{Confidence, Localized, Observation};
     use crate::observe::StagedSession;
     use crate::observers::item::npc_drops::NpcDrop;
     use crate::observers::item::object_drops::ObjectDrop;
     use crate::observers::quest::finished_by::FinishedByFinisher;
-    use crate::observers::quest::givers::MIN_GIVER_SESSIONS;
-    use crate::observers::quest::objectives::{ObjectiveKind, ObjectiveMatch, ObjectiveSlot};
+    use crate::observers::quest::objectives::{per_session, ObjectiveKind, ObjectiveMatch, ObjectiveSlot};
     use crate::observers::quest::reputation_reward::ReputationTurnInValue;
     use crate::observers::quest::started_by::StartedByStarter;
-    use crate::observers::quest::trigger_end::QuestTriggerEndValue;
     use crate::observers::quest::turn_in_poi::TurnInPoiValue;
     use crate::observers::spawn::{SpawnObservation, SpawnToken};
     use crate::probes::Faction;
@@ -1119,7 +1120,7 @@ mod tests {
             progress: true,
         };
         let mut session = credit_session(1.0, vec![]);
-        session.objectives = objectives::per_session(vec![obs(QUEST, vec![rejected])]);
+        session.objectives = per_session(vec![obs(QUEST, vec![rejected])]);
         let quest = record(module(&finalized(vec![session]), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
         assert!(!quest.contains("questKeys.objectives"), "{quest}");
         assert!(quest.contains("[questKeys.triggerEnd] = {\"Defias Thug\""), "{quest}");
@@ -1148,7 +1149,7 @@ mod tests {
             StagedSession {
                 contributor_id: Some(key),
                 objective_count: SessionScalars::new(vec![obs(93429, Num(1.0))]),
-                objectives: objectives::per_session(vec![obs(93429, vec![lost_one])]),
+                objectives: per_session(vec![obs(93429, vec![lost_one])]),
                 ..StagedSession::default()
             }
         };
@@ -1230,11 +1231,7 @@ mod tests {
                 };
                 StagedSession {
                     objective_count: SessionScalars::new(vec![obs(QUEST, Num(1.0))]),
-                    objectives: if i < 6 {
-                        objectives::per_session(vec![obs(QUEST, vec![cavalryman])])
-                    } else {
-                        vec![]
-                    },
+                    objectives: if i < 6 { per_session(vec![obs(QUEST, vec![cavalryman])]) } else { vec![] },
                     trigger_end: vec![Observation::new(QUEST, completion, Confidence::Medium, 12.0)],
                     ..StagedSession::default()
                 }

@@ -6,8 +6,8 @@
 //! class played was. Races are allowed per faction: ALL_HORDE when a Horde character was seen,
 //! ALL_ALLIANCE for an Alliance one, 0 for both.
 
-use super::characters::CharacterValue;
 use crate::aggregate::Num;
+use crate::observers::quest::characters::CharacterValue;
 use indexmap::{IndexMap, IndexSet};
 
 /// Sightings per (raceId, classId), in first-seen order (TS keys them `"<raceId>:<classId>"`).

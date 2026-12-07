@@ -1,5 +1,5 @@
 //! The player's faction for every quest a session saw. Tells starters, finishers and rewards of
-//! Alliance and Horde apart (faction_split.rs). requiredRaces and requiredClasses come from the
+//! Alliance and Horde apart (the faction split, a merge). requiredRaces and requiredClasses come from the
 //! race and class of the same sightings (characters.rs). Port of
 //! `extract/observers/quest/requiredRaces.ts`.
 
