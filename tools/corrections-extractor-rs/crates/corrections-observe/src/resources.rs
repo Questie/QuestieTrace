@@ -8,16 +8,12 @@ use crate::js;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-macro_rules! resource {
-    ($file:literal) => {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../corrections-extractor/src/extract/", $file))
-    };
-}
-
-const AREA_TABLE: &str = resource!("resources/AreaTable.1.60.1.70009.csv");
-const FACTION: &str = resource!("resources/Faction.1.60.1.71139.csv");
-const QUEST_SORT: &str = resource!("resources/QuestSort.1.60.1.70009.csv");
-const UI_MAP: &str = resource!("resources/UiMap.1.60.1.70009.csv");
+// Each by its whole name, from this file: the observer version hashes the files it finds named
+// so (`build/observer_version.rs`), and refuses a name that is put together.
+const AREA_TABLE: &str = include_str!("../../../../corrections-extractor/src/extract/resources/AreaTable.1.60.1.70009.csv");
+const FACTION: &str = include_str!("../../../../corrections-extractor/src/extract/resources/Faction.1.60.1.71139.csv");
+const QUEST_SORT: &str = include_str!("../../../../corrections-extractor/src/extract/resources/QuestSort.1.60.1.70009.csv");
+const UI_MAP: &str = include_str!("../../../../corrections-extractor/src/extract/resources/UiMap.1.60.1.70009.csv");
 
 /// csv.ts `parseCsv`: the subset of CSV the DB2 exports use (quoted fields, "" escapes).
 pub fn parse_csv(csv: &str) -> Vec<Vec<String>> {

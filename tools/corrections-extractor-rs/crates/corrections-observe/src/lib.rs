@@ -1,9 +1,9 @@
 //! What the corrections extractor observes in a QuestieTrace submission. A port of the observers
 //! of `tools/corrections-extractor`; see DESIGN.md.
 
-/// The version of the code that observes: a hash of this crate and of trace-data, without their
-/// tests and comments (`build/observer_version.rs`). What one version observed in a submission,
-/// another may not.
+/// The version of the code that observes: a hash of this crate, of trace-data and of spill,
+/// without their tests and comments (`build/observer_version.rs`). What one version observed
+/// in a submission, another may not.
 pub const OBSERVER_VERSION: &str = env!("OBSERVER_VERSION");
 
 pub mod aggregate;

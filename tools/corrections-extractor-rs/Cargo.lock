@@ -135,7 +135,6 @@ dependencies = [
  "indexmap",
  "libdeflater",
  "proc-macro2",
- "quote",
  "regex",
  "rustc-hash",
  "ryu-js",
@@ -143,7 +142,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "spill",
- "syn 2.0.119",
  "trace-data",
 ]
 
