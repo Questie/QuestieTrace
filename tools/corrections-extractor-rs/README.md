@@ -43,7 +43,7 @@ A run **observes** the submissions it has not observed before, keeps what it obs
 | What changed | What a run does | 1% sample (6,698 submissions) |
 |---|---|---|
 | Nothing was observed yet, or the code that observes changed | Reads and observes every submission | 54 s |
-| New submissions arrived | Reads and observes those, replays everything | 4 to 6 s, plus the new ones |
+| New submissions arrived | Reads and observes those, replays everything | 4 to 6 s, plus the new ones (6 s from the bucket for a 0.2% sample) |
 | A merge or a writer changed (`--offline`) | Replays everything, reads no archive | 4 s |
 
 - **The store** is a directory (`--store`), with one SQLite file per version of the code that observes. That version is a hash of the `corrections-observe` and `trace-data` crates without their tests and comments, so a change to a merge, a writer, a test or a comment keeps the store, and a change to an observer starts another file. The file of the version used before is kept, for going back to it; older ones are removed. The 1% sample takes 134 MB, so the whole archive takes about 13 GB.
@@ -56,7 +56,7 @@ A run **observes** the submissions it has not observed before, keeps what it obs
 
 Every accepted submission is in `packs/` of the London archive bucket `intake-archive-bucket`, about 425 GiB on 2026-12-05; the compactor adds about one pack an hour. A run reads them in one of two ways, both with a personal read-only key in an rclone configuration (trace-intake's [docs/dataset.md](https://github.com/Questie/trace-intake/blob/ovh-migration/docs/dataset.md#packs) has the key and the remote):
 
-- **From the bucket, storing none of it.** The run downloads the packs' indexes, then the submissions it has yet to observe, and writes none of them to disk: only what it observed. The first run takes as long as the download of the whole archive; the next ones download what is new. A sample downloads only its submissions (`--sample 1` is about 1% of the bytes).
+- **From the bucket, storing none of it.** The run downloads the indexes of the packs that are new, which it keeps beside the store (`pack-indexes/`, 76 MB), then the submissions it has yet to observe, and writes none of those to disk: only what it observed. The first run takes as long as the download of the whole archive; the next ones download what is new. A sample downloads only its submissions (`--sample 1` is about 1% of the bytes).
 
   ```sh
   target/release/corrections-extractor-rs --remote ovhcloud-uk:intake-archive-bucket --output output

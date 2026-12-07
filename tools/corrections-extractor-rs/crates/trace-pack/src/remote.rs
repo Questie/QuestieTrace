@@ -478,6 +478,8 @@ pub struct MemoryBucket {
     downloads: Mutex<Vec<(String, Range<u64>)>>,
     /// Downloads that still succeed before every one fails. None: all succeed.
     answered: Mutex<Option<usize>>,
+    /// Whether a listing fails.
+    unlisted: Mutex<bool>,
 }
 
 impl MemoryBucket {
@@ -501,6 +503,11 @@ impl MemoryBucket {
         *self.answered.lock().expect("no holder panics") = downloads;
     }
 
+    /// Makes every listing fail, or succeed again.
+    pub fn fail_listings(&self, fail: bool) {
+        *self.unlisted.lock().expect("no holder panics") = fail;
+    }
+
     /// An ETag as a provider gives one: it changes when the content does.
     fn etag(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
@@ -514,6 +521,9 @@ impl ReadBucket for MemoryBucket {
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+        if *self.unlisted.lock().expect("no holder panics") {
+            bail!("bucket memory: listing of {prefix}: no answer");
+        }
         let objects = self.objects.lock().expect("no holder panics");
         let listed = objects.iter().filter(|(key, _)| key.starts_with(prefix)).map(|(key, bytes)| Listed {
             key: key.clone(),

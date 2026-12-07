@@ -280,7 +280,8 @@ fn run_as(options: &Options, version: &str, log: &dyn Fn(&str)) -> Result<Meta, 
     // The submissions the output is made of, newest first.
     let names: Vec<String> = match &options.archive {
         Some(archive) => {
-            let files = archive.list().map_err(|e| match archive {
+            // The indexes of a bucket's packs are kept beside what was observed.
+            let files = archive.list_keeping_indexes(&options.store.join("pack-indexes")).map_err(|e| match archive {
                 Archive::Directory(directory) => format!("{} has no readable submissions directory: {e}", directory.display()),
                 Archive::Bucket(_) => format!("The packs of {archive} could not be listed: {e}"),
             })?;
@@ -802,10 +803,14 @@ mod tests {
         assert_eq!((meta.submission_count, meta.session_count, meta.duplicate_sessions_skipped), (3, 3, 1));
     }
 
-    /// How many downloads listing `bucket` takes.
+    /// How many downloads it takes to read the index of a pack that no run has kept: its
+    /// header, its trailer and the index.
+    const INDEX_READS: usize = 3;
+
+    /// How many downloads listing `bucket` takes a run that kept no index of it.
     fn downloads_to_list(bucket: &Arc<MemoryBucket>) -> usize {
         let before = bucket.downloads().len();
-        source::list_remote(bucket.clone()).unwrap();
+        source::list_remote(bucket.clone(), None).unwrap();
         bucket.downloads().len() - before
     }
 
@@ -834,20 +839,21 @@ mod tests {
             );
             assert_eq!(output_files(&options.output), before, "{batches_that_arrive} batch(es) arrived");
 
-            // The batch that arrived is not asked for again: the next run reads the other.
+            // Neither the packs' indexes nor the batch that arrived are asked for again: the next
+            // run reads the other batch.
             bucket.fail_after(None);
             let downloads = bucket.downloads().len();
             run(&options, &|_| {}).unwrap();
             assert_eq!(
                 bucket.downloads().len() - downloads,
-                for_the_listing + 2 - batches_that_arrive,
+                2 - batches_that_arrive,
                 "{batches_that_arrive} batch(es) arrived"
             );
             assert_eq!(output_files(&options.output), before);
         }
 
         // Nor does a bucket that cannot be listed read as an empty one.
-        bucket.fail_after(Some(0));
+        bucket.fail_listings(true);
         let error = run(&options, &|_| {}).unwrap_err();
         assert!(error.starts_with("The packs of bucket memory could not be listed: "), "{error}");
         assert_eq!(output_files(&options.output), before);
@@ -861,10 +867,10 @@ mod tests {
         let before = output_files(&options.output);
         let counts = |meta: &Meta| (meta.submission_count, meta.session_count, meta.export_count, meta.duplicate_sessions_skipped);
 
-        // With the archive: it is listed, and that is all.
+        // With the archive: it is listed, and nothing of it is downloaded.
         let downloads = bucket.downloads().len();
         let second = run(&options, &|_| {}).unwrap();
-        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket));
+        assert_eq!(bucket.downloads().len() - downloads, 0);
         assert_eq!((counts(&second), output_files(&options.output)), (counts(&first), before.clone()));
 
         // Without it: the bucket is not asked at all, and may be gone.
@@ -889,7 +895,8 @@ mod tests {
         let downloads = bucket.downloads().len();
         run(&options, &|_| {}).unwrap();
 
-        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket) + 1);
+        // The new pack's index and its one batch.
+        assert_eq!(bucket.downloads().len() - downloads, INDEX_READS + 1);
         let quests = read(&options.output.join("foreverQuestTraces.lua"));
         // The copy stored before is the older one now.
         assert!(
@@ -912,7 +919,8 @@ mod tests {
         let downloads = bucket.downloads().len();
         let meta = run(&options, &|_| {}).unwrap();
 
-        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket));
+        // The index of the pack that was written again, and no submission.
+        assert_eq!(bucket.downloads().len() - downloads, INDEX_READS);
         let quests = read(&options.output.join("foreverQuestTraces.lua"));
         // The copy that was the older one is the session's only one now.
         assert!(
@@ -940,8 +948,8 @@ mod tests {
         let downloads = bucket.downloads().len();
         run(&options, &|_| {}).unwrap();
 
-        // Its frame alone: the submission beside it is the one that was observed.
-        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket) + 1);
+        // Its pack's index, and its frame alone: the one beside it is the one that was observed.
+        assert_eq!(bucket.downloads().len() - downloads, INDEX_READS + 1);
         assert!(read(&options.output.join("foreverQuestTraces.lua")).contains("Changed"));
         assert_eq!(output_files(&options.output), observed_anew(&bucket));
     }
@@ -961,7 +969,7 @@ mod tests {
         // Its pack is asked for again: the cause may have been the download.
         let downloads = bucket.downloads().len();
         assert_eq!(skipped(run(&options, &|_| {}).unwrap()), [broken]);
-        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket) + 1);
+        assert_eq!(bucket.downloads().len() - downloads, 1);
 
         // Without the archive it is reported as it was.
         let offline = Options {
@@ -1000,14 +1008,14 @@ mod tests {
 
         let downloads = bucket.downloads().len();
         run_as(&options, versions[1], &|_| {}).unwrap();
-        // Both batches again.
-        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket) + 2);
+        // Both batches again. The packs' indexes are the same for every version.
+        assert_eq!(bucket.downloads().len() - downloads, 2);
         assert_eq!(output_files(&options.output), before);
 
         // Back on the first version, nothing is read: its store was kept.
         let downloads = bucket.downloads().len();
         run_as(&options, versions[0], &|_| {}).unwrap();
-        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket));
+        assert_eq!(bucket.downloads().len() - downloads, 0);
     }
 
     #[test]

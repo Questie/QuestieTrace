@@ -100,7 +100,17 @@ impl Archive {
     pub fn list(&self) -> io::Result<Vec<StoredSubmission>> {
         match self {
             Archive::Directory(directory) => list(directory),
-            Archive::Bucket(bucket) => list_remote(bucket.clone()),
+            Archive::Bucket(bucket) => list_remote(bucket.clone(), None),
+        }
+    }
+
+    /// [`Self::list`], keeping the pack indexes of a bucket in the directory `indexes`, so that
+    /// the next listing asks only for those of packs that are new or were written again. See
+    /// [`list_remote`]. A directory's indexes are on disk already.
+    pub fn list_keeping_indexes(&self, indexes: &Path) -> io::Result<Vec<StoredSubmission>> {
+        match self {
+            Archive::Directory(directory) => list(directory),
+            Archive::Bucket(bucket) => list_remote(bucket.clone(), Some(indexes)),
         }
     }
 }
@@ -133,7 +143,7 @@ pub fn list(directory: &Path) -> io::Result<Vec<StoredSubmission>> {
         pack_files(&directory.join("packs"), &mut paths)?;
         paths.sort();
         let packs = paths.into_iter().map(|path| Ok((std::fs::metadata(&path)?.len(), Pack::Local(path))));
-        return submissions_of(packs.collect::<io::Result<Vec<_>>>()?);
+        return submissions_of(packs.collect::<io::Result<Vec<_>>>()?, None);
     }
     let files = list_submissions(directory)?;
     Ok(files.into_iter().map(|file| StoredSubmission::file(file.key, file.path)).collect())
@@ -146,7 +156,12 @@ const INDEX_READERS: usize = 32;
 
 /// Every submission in the packs of `bucket` (`packs/`, at any depth), newest first, as [`list`]
 /// gives those of a directory of the same packs. Only each pack's index is downloaded.
-pub fn list_remote(bucket: Arc<dyn ReadBucket>) -> io::Result<Vec<StoredSubmission>> {
+///
+/// With `indexes`, a directory this function keeps to itself, an index is downloaded once: it
+/// is kept there under the pack's key and ETag, and read from there for as long as the bucket
+/// lists the pack with both. The indexes of packs that are gone or were written again are
+/// removed. Reading the indexes of the archive's 1,960 packs took 37 s on 2026-12-05.
+pub fn list_remote(bucket: Arc<dyn ReadBucket>, indexes: Option<&Path>) -> io::Result<Vec<StoredSubmission>> {
     let mut listed = bucket.list(PACKS).map_err(|error| io::Error::other(format!("{error:#}")))?;
     listed.sort_by(|a, b| a.key.cmp(&b.key));
     // Anything else under packs/ is not a pack, such as the folder markers some tools create.
@@ -158,17 +173,106 @@ pub fn list_remote(bucket: Arc<dyn ReadBucket>) -> io::Result<Vec<StoredSubmissi
         };
         (object.size, pack)
     });
+    let packs: Vec<(u64, Pack)> = packs.collect();
+    let kept = match indexes {
+        Some(directory) => {
+            std::fs::create_dir_all(directory).map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", directory.display())))?;
+            // What is there and no listed pack's index: the index of a pack that is gone.
+            let listed: HashSet<PathBuf> = packs.iter().filter_map(|(_, pack)| kept_index_path(directory, pack)).collect();
+            for entry in std::fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|extension| extension == KEPT_INDEX) && !listed.contains(&path) {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+            Some(directory)
+        }
+        None => None,
+    };
     let readers = rayon::ThreadPoolBuilder::new().num_threads(INDEX_READERS).build().map_err(io::Error::other)?;
-    readers.install(|| submissions_of(packs.collect()))
+    readers.install(|| submissions_of(packs, kept))
+}
+
+/// The extension of a kept pack index. Files of the indexes directory without it are not touched.
+const KEPT_INDEX: &str = "packindex";
+
+/// Where the index of a bucket's pack is kept: a name made of its key and ETag, so that a pack
+/// written again under its key has another.
+fn kept_index_path(directory: &Path, pack: &Pack) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let Pack::Remote { key, etag, .. } = pack else { return None };
+    let mut hash = Sha256::new();
+    hash.update((key.len() as u64).to_le_bytes());
+    hash.update(key.as_bytes());
+    hash.update(etag.as_bytes());
+    let name: String = hash.finalize()[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(directory.join(format!("{name}.{KEPT_INDEX}")))
+}
+
+/// The parts of a pack that [`pack::read_index`] asked for, as a kept index holds them: each as
+/// where it starts, where it ends, and its bytes.
+type IndexParts = Vec<(Range<u64>, Vec<u8>)>;
+
+fn index_parts(kept: &[u8]) -> Option<IndexParts> {
+    let mut parts = Vec::new();
+    let mut rest = kept;
+    while !rest.is_empty() {
+        let (start, end) = (
+            u64::from_le_bytes(rest.get(..8)?.try_into().ok()?),
+            u64::from_le_bytes(rest.get(8..16)?.try_into().ok()?),
+        );
+        let length = usize::try_from(end.checked_sub(start)?).ok()?;
+        parts.push((start..end, rest.get(16..16 + length)?.to_vec()));
+        rest = &rest[16 + length..];
+    }
+    Some(parts)
+}
+
+/// The index of a pack: from `kept`, where it is the index of this pack as it is now, or else
+/// read from the pack and kept there.
+fn read_index_keeping(pack: &Pack, length: u64, kept: Option<PathBuf>) -> Result<Vec<pack::Entry>, String> {
+    let Some(path) = kept else {
+        return pack::read_index(length, |range| pack.read(range));
+    };
+    // A kept index that does not read as this pack's is no index: it is read again.
+    if let Some(parts) = std::fs::read(&path).ok().as_deref().and_then(index_parts) {
+        let from_kept = |range: Range<u64>| {
+            let part = parts.iter().find(|(kept, _)| *kept == range);
+            part.map(|(_, bytes)| bytes.clone()).ok_or_else(|| "not kept".to_owned())
+        };
+        if let Ok(entries) = pack::read_index(length, from_kept) {
+            return Ok(entries);
+        }
+    }
+    let mut parts: IndexParts = Vec::new();
+    let entries = pack::read_index(length, |range| {
+        let bytes = pack.read(range.clone())?;
+        parts.push((range, bytes.clone()));
+        Ok(bytes)
+    })?;
+    let mut kept = Vec::new();
+    for (range, bytes) in &parts {
+        kept.extend(range.start.to_le_bytes());
+        kept.extend(range.end.to_le_bytes());
+        kept.extend(bytes);
+    }
+    // Written beside and renamed: a file with the extension is always a whole index.
+    let beside = path.with_extension(format!("{KEPT_INDEX}-{:?}", std::thread::current().id()));
+    std::fs::write(&beside, kept)
+        .and_then(|()| std::fs::rename(&beside, &path))
+        .map_err(|error| format!("its index cannot be kept in {}: {error}", path.display()))?;
+    Ok(entries)
 }
 
 /// Every submission of `packs`, each given with its length. A pack whose index cannot be read
-/// is an error: a listing is all of the submissions or none.
-fn submissions_of(packs: Vec<(u64, Pack)>) -> io::Result<Vec<StoredSubmission>> {
+/// is an error: a listing is all of the submissions or none. With `indexes`, the indexes of a
+/// bucket's packs are kept in that directory.
+fn submissions_of(packs: Vec<(u64, Pack)>, indexes: Option<&Path>) -> io::Result<Vec<StoredSubmission>> {
     let listed = packs
         .into_par_iter()
         .map(|(length, pack)| {
-            let entries = pack::read_index(length, |range| pack.read(range)).map_err(|message| io::Error::other(format!("{}: {message}", pack.name())))?;
+            let kept = indexes.and_then(|directory| kept_index_path(directory, &pack));
+            let entries = read_index_keeping(&pack, length, kept).map_err(|message| io::Error::other(format!("{}: {message}", pack.name())))?;
             let pack = Arc::new(pack);
             Ok(entries
                 .into_iter()
@@ -594,7 +698,7 @@ mod tests {
         let (pack, _) = pack_of(&submissions(), &options());
         let bucket = Arc::new(MemoryBucket::new());
         bucket.put("packs/2026/12/01/00-x.pack", pack.clone());
-        let listed = list_remote(bucket.clone()).unwrap();
+        let listed = list_remote(bucket.clone(), None).unwrap();
         (bucket, pack, listed)
     }
 
@@ -611,7 +715,7 @@ mod tests {
         bucket.put("packs/readme.txt", b"not a pack".to_vec());
         bucket.put("loose/2026-12/2026-12-02_000000Z_ddd.json", b"{}".to_vec());
 
-        let (on_disk, in_bucket) = (list(&packed).unwrap(), list_remote(bucket).unwrap());
+        let (on_disk, in_bucket) = (list(&packed).unwrap(), list_remote(bucket, None).unwrap());
 
         let keys = |listed: &[StoredSubmission]| listed.iter().map(|stored| stored.key.clone()).collect::<Vec<_>>();
         assert_eq!(keys(&in_bucket), keys(&on_disk));
@@ -697,7 +801,7 @@ mod tests {
         let oldest = PackReader::open(&pack).unwrap().entries()[0].clone();
         pack[(oldest.offset + oldest.length / 2) as usize] ^= 1;
         bucket.put("packs/2026/12/01/00-x.pack", pack);
-        let listed = list_remote(bucket).unwrap();
+        let listed = list_remote(bucket, None).unwrap();
         let fetched = fetch(&listed).unwrap();
         let (id, _, _, error, _, traces) = read(&fetched.submission(2, &mut inflater));
         assert_eq!((id.as_str(), traces.len()), ("aaa", 0));
@@ -725,7 +829,7 @@ mod tests {
     fn a_pack_of_a_bucket_that_does_not_open_fails_the_listing() {
         let (bucket, _, _) = in_one_remote_pack();
         bucket.put("packs/2026/12/02/00-y.pack", b"not a pack".to_vec());
-        let error = list_remote(bucket).unwrap_err().to_string();
+        let error = list_remote(bucket, None).unwrap_err().to_string();
         assert!(error.contains("memory/packs/2026/12/02/00-y.pack"), "{error}");
     }
 
@@ -779,7 +883,7 @@ mod tests {
     #[test]
     #[ignore = "reads a real bucket: set TRACE_PACK_TEST_REMOTE to <rclone remote>:<bucket>"]
     fn provider_gives_the_newest_submissions_of_the_archive_in_batches() {
-        let listed = list_remote(Arc::new(provider())).unwrap();
+        let listed = list_remote(Arc::new(provider()), None).unwrap();
         // Each once, newest first.
         assert!(listed.windows(2).all(|pair| pair[0].key > pair[1].key));
 
@@ -796,6 +900,71 @@ mod tests {
             }
         }
         assert!(read > 3, "{read} submissions in three batches: neighbouring frames come together");
+    }
+
+    #[test]
+    fn a_kept_index_is_not_asked_for_again_until_its_pack_is_written_again() {
+        let scratch = Scratchpad::new("kept-indexes");
+        let indexes = scratch.0.join("indexes");
+        let files = submissions();
+        let (older, _) = pack_of(&files[..2], &options());
+        let (newer, _) = pack_of(&files[2..], &options());
+        let bucket = Arc::new(MemoryBucket::new());
+        bucket.put("packs/2026/11/08/18-x.pack", older);
+        bucket.put("packs/2026/12/01/00-y.pack", newer);
+        // Something else in the directory, which is not the listing's to remove.
+        scratch.write("indexes/notes.txt", b"mine");
+        let keys = |listed: &[StoredSubmission]| listed.iter().map(|stored| stored.key.clone()).collect::<Vec<_>>();
+        let kept = || {
+            let names = std::fs::read_dir(&indexes)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<String> = names.filter(|name| name.ends_with(".packindex")).collect();
+            names.sort();
+            names
+        };
+
+        let first = list_remote(bucket.clone(), Some(&indexes)).unwrap();
+        let asked = bucket.downloads().len();
+        assert_eq!((keys(&first).len(), kept().len()), (3, 2));
+
+        // Listed again: nothing is asked of the bucket but its listing.
+        let again = list_remote(bucket.clone(), Some(&indexes)).unwrap();
+        assert_eq!((keys(&again), bucket.downloads().len()), (keys(&first), asked));
+        // And what is listed reads as before.
+        let mut inflater = Inflater::new();
+        assert_eq!(
+            read(&fetch(&again[..1]).unwrap().submission(0, &mut inflater)),
+            read(&fetch(&first[..1]).unwrap().submission(0, &mut inflater))
+        );
+        let asked = bucket.downloads().len();
+
+        // The older pack without its older submission, under its key: its index is read again,
+        // the other pack's is not, and the index it had is gone.
+        let before = kept();
+        let (rewritten, _) = pack_of(&files[1..2], &options());
+        bucket.put("packs/2026/11/08/18-x.pack", rewritten.clone());
+        let now = list_remote(bucket.clone(), Some(&indexes)).unwrap();
+        assert_eq!(keys(&now), keys(&first)[..2]);
+        assert_eq!(bucket.downloads().len() - asked, 3);
+        let after = kept();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after.iter().filter(|name| before.contains(name)).count(), 1);
+
+        // A kept index that is damaged is read again, not believed.
+        let asked = bucket.downloads().len();
+        for name in &after {
+            std::fs::write(indexes.join(name), b"not an index").unwrap();
+        }
+        assert_eq!(keys(&list_remote(bucket.clone(), Some(&indexes)).unwrap()), keys(&now));
+        assert_eq!(bucket.downloads().len() - asked, 6);
+
+        // A bucket that lists the older pack only: the newer one's index is not kept either.
+        let smaller = Arc::new(MemoryBucket::new());
+        smaller.put("packs/2026/11/08/18-x.pack", rewritten);
+        assert_eq!(list_remote(smaller.clone(), Some(&indexes)).unwrap().len(), 1);
+        assert_eq!((kept().len(), smaller.downloads().len()), (1, 0));
+        assert!(scratch.0.join("indexes/notes.txt").exists());
     }
 
     #[test]
@@ -822,7 +991,7 @@ mod tests {
         changed[0].1 = file(&export_string(&trace(8.5)));
         let (pack, _) = pack_of(&changed, &options());
         bucket.put("packs/2026/12/01/00-x.pack", pack);
-        let now = fingerprints(&list_remote(bucket).unwrap());
+        let now = fingerprints(&list_remote(bucket, None).unwrap());
         assert_eq!(now[..2], known[..2]);
         assert_ne!(now[2], known[2]);
     }
