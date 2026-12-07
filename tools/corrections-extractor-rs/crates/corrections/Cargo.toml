@@ -11,6 +11,7 @@ name = "corrections-extractor-rs"
 path = "src/main.rs"
 
 [dependencies]
+corrections-observe.workspace = true
 trace-data.workspace = true
 trace-pack.workspace = true
 spill.workspace = true
@@ -24,6 +25,7 @@ serde_json.workspace = true
 regex.workspace = true
 
 [dev-dependencies]
+corrections-observe = { workspace = true, features = ["test-support"] }
 # Tests write sessions as JSON literals; their key order must survive into the encoded CBOR.
 serde_json = { workspace = true, features = ["preserve_order"] }
 libdeflater.workspace = true

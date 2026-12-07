@@ -111,6 +111,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 name = "corrections"
 version = "0.1.0"
 dependencies = [
+ "corrections-observe",
  "indexmap",
  "libdeflater",
  "libmimalloc-sys",
@@ -123,6 +124,21 @@ dependencies = [
  "spill",
  "trace-data",
  "trace-pack",
+]
+
+[[package]]
+name = "corrections-observe"
+version = "0.1.0"
+dependencies = [
+ "indexmap",
+ "libdeflater",
+ "regex",
+ "rustc-hash",
+ "ryu-js",
+ "serde",
+ "serde_json",
+ "spill",
+ "trace-data",
 ]
 
 [[package]]

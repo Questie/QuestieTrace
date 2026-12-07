@@ -1,22 +1,17 @@
 //! Extracts Questie DB corrections and translations from QuestieTrace submissions. A port of
 //! `tools/corrections-extractor`; see DESIGN.md.
+//!
+//! What is observed in a submission is the `corrections-observe` crate; its modules are named
+//! here as if they were this crate's.
+
+pub use corrections_observe::{aggregate, guid, item_link, js, memory, observation, observe, observers, probes, resources};
 
 pub mod accumulator;
-pub mod aggregate;
 pub mod finalize;
-pub mod guid;
-pub mod item_link;
-pub mod js;
 pub mod lua;
-pub mod memory;
-pub mod observation;
-pub mod observe;
-pub mod observers;
 pub mod pipeline;
-pub mod probes;
-pub mod resources;
 pub mod run;
 pub mod spilled;
 
 #[cfg(test)]
-pub(crate) mod test_support;
+pub(crate) use corrections_observe::test_support;

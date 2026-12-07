@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/trace-data", "crates/corrections", "crates/relations", "crates/trace-pack", "crates/trace-compactor", "crates/spill"]
+members = ["crates/trace-data", "crates/corrections-observe", "crates/corrections", "crates/relations", "crates/trace-pack", "crates/trace-compactor", "crates/spill"]
 
 [workspace.package]
 edition = "2021"
@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 trace-data = { path = "crates/trace-data" }
 trace-pack = { path = "crates/trace-pack" }
+corrections-observe = { path = "crates/corrections-observe" }
 spill = { path = "crates/spill" }
 indexmap = { version = "2", features = ["serde"] }
 anyhow = "1"

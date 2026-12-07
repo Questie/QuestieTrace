@@ -126,7 +126,7 @@ impl FactionRecord {
 }
 
 /// Tests write records as literals; entries are inserted in the order given.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl<const N: usize> From<[(f64, f64); N]> for FactionRecord {
     fn from(entries: [(f64, f64); N]) -> Self {
         let mut record = FactionRecord::default();
