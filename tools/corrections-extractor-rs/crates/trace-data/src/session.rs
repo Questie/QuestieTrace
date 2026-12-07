@@ -80,6 +80,18 @@ impl<'v, 'a> Session<'v, 'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct SessionKey(u64, u64);
 
+impl SessionKey {
+    /// The key as two numbers, for a tool that writes it down: [`Self::from_parts`] reads them.
+    pub fn to_parts(self) -> (u64, u64) {
+        (self.0, self.1)
+    }
+
+    /// The key [`Self::to_parts`] gave these numbers for.
+    pub fn from_parts((started_at, precise): (u64, u64)) -> Self {
+        SessionKey(started_at, precise)
+    }
+}
+
 /// One recorded event: `{ t, tp, e, a }`, with its name and times already read.
 #[derive(Clone, Copy)]
 pub struct Event<'v, 'a> {

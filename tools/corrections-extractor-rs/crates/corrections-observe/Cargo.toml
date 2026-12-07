@@ -21,7 +21,19 @@ serde_json.workspace = true
 regex.workspace = true
 libdeflater = { workspace = true, optional = true }
 
+[build-dependencies]
+# The observer version (build/observer_version.rs) reads the code it hashes.
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+sha2.workspace = true
+
 [dev-dependencies]
 # Tests write sessions as JSON literals; their key order must survive into the encoded CBOR.
 serde_json = { workspace = true, features = ["preserve_order"] }
 libdeflater.workspace = true
+# tests/observer_version.rs tests the build script's rules.
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+sha2.workspace = true

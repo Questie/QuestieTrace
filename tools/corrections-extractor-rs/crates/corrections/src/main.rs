@@ -22,9 +22,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "\
-Usage: corrections-extractor-rs [--trace-data DIR | --remote REMOTE:BUCKET] [--output DIR]
-                                [--sample PERCENT] [--threads N] [--rclone-config FILE]
-                                [--spill-dir DIR] [--spill-segment-mib N]
+Usage: corrections-extractor-rs [--trace-data DIR | --remote REMOTE:BUCKET | --offline]
+                                [--store DIR] [--output DIR] [--sample PERCENT] [--threads N]
+                                [--rclone-config FILE] [--spill-dir DIR] [--spill-segment-mib N]
+
+A run observes the submissions of the archive that it has not observed before, keeps what it
+observed in the store, and makes its output of the store.
 
   --trace-data DIR   trace-data checkout, or a directory that holds packs/
                      (default: $TRACE_DATA_DIR)
@@ -36,6 +39,11 @@ Usage: corrections-extractor-rs [--trace-data DIR | --remote REMOTE:BUCKET] [--o
   --rclone-config FILE
                      the rclone configuration that holds the remote's key (default:
                      $RCLONE_CONFIG, or where rclone keeps it). rclone itself is not needed
+  --offline          read no archive: make the output again of what the store holds, as the
+                     archive was last listed. For a change to a merge or a writer
+  --store DIR        the observation store: where what is observed is kept between runs
+                     (default: $TRACE_STORE_DIR, or observation-store). About 13 GB for the whole
+                     archive. A change to what is observed starts it anew
   --output DIR       where the modules go (default: output, or output/sample-<PERCENT>)
   --sample PERCENT   only this percentage of submissions, the same ones every run
                      (default: $EXTRACT_SAMPLE)
@@ -52,7 +60,9 @@ Usage: corrections-extractor-rs [--trace-data DIR | --remote REMOTE:BUCKET] [--o
                      few times as much (default: 256)";
 
 struct Args {
-    archive: Archive,
+    /// None with --offline.
+    archive: Option<Archive>,
+    store: PathBuf,
     output: PathBuf,
     sample_percent: Option<f64>,
     threads: Option<usize>,
@@ -106,6 +116,8 @@ fn parse_args() -> Result<Args, String> {
     };
     let mut threads = None;
     let mut stats = false;
+    let mut offline = false;
+    let mut store = None;
     let mut spill_dir = None;
     let mut segment_mib = None;
     let mut args = std::env::args().skip(1);
@@ -122,6 +134,8 @@ fn parse_args() -> Result<Args, String> {
                 threads = Some(raw.parse().map_err(|_| format!("--threads must be a whole number (got \"{raw}\")"))?);
             }
             "--stats" => stats = true,
+            "--offline" => offline = true,
+            "--store" => store = Some(PathBuf::from(value()?)),
             "--spill-dir" => spill_dir = Some(PathBuf::from(value()?)),
             "--spill-segment-mib" => {
                 let raw = value()?;
@@ -138,7 +152,15 @@ fn parse_args() -> Result<Args, String> {
         from_environment("TRACE_DATA_DIR").map(PathBuf::from),
         from_environment("TRACE_REMOTE").map(|remote| remote.to_string_lossy().into_owned()),
     );
-    let archive = archive_of((trace_data, remote), environment, rclone_config)?;
+    // Without the archive nothing of it is opened: not even its key is looked for.
+    let archive = if offline {
+        None
+    } else {
+        Some(archive_of((trace_data, remote), environment, rclone_config)?)
+    };
+    let store = store
+        .or_else(|| from_environment("TRACE_STORE_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("observation-store"));
     // A sample gets its own output, so it never replaces the full one.
     let output = output.unwrap_or_else(|| match sample_percent {
         Some(percent) => PathBuf::from("output").join(format!("sample-{percent}")),
@@ -146,6 +168,7 @@ fn parse_args() -> Result<Args, String> {
     });
     Ok(Args {
         archive,
+        store,
         output,
         sample_percent,
         threads,
@@ -186,6 +209,7 @@ fn main() -> ExitCode {
     let started = Instant::now();
     let options = Options {
         archive: args.archive,
+        store: args.store,
         output: args.output.clone(),
         sample_percent: args.sample_percent,
         threads,

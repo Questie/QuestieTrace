@@ -29,7 +29,8 @@ fi
 
 echo "Running the Rust extractor on a $percent% sample..."
 cargo build --release --quiet --manifest-path "$rust_dir/Cargo.toml"
-"$rust_dir/target/release/corrections-extractor-rs" --trace-data "$TRACE_DATA_DIR" --sample "$percent" --output "$work/rust" >"$work/rust.log" 2>&1 ||
+# A store of its own, which starts empty: the run observes every submission of the sample.
+"$rust_dir/target/release/corrections-extractor-rs" --trace-data "$TRACE_DATA_DIR" --sample "$percent" --output "$work/rust" --store "$work/rust-store" >"$work/rust.log" 2>&1 ||
   { cat "$work/rust.log"; exit 1; }
 
 # The timestamp lines are the only expected difference.

@@ -2,7 +2,8 @@
 name = "corrections"
 version = "0.1.0"
 edition.workspace = true
-rust-version.workspace = true
+# File::try_lock (1.89), which keeps two runs out of one observation store.
+rust-version = "1.89"
 publish.workspace = true
 description = "Extracts Questie DB corrections and translations from QuestieTrace submissions"
 
@@ -23,6 +24,9 @@ ryu-js.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
+# The observation store: one SQLite file per observer version, its entries compressed.
+rusqlite.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 corrections-observe = { workspace = true, features = ["test-support"] }

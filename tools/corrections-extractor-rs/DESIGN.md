@@ -22,7 +22,7 @@ The port keeps the observable behaviour and changes how it is computed:
 |---|---|
 | Decodes every session into JS objects | Decodes lazily: a function stream when first read, and then only the stream entries read (a binary search over time probes a few); event arguments when first read |
 | Worker threads, results posted to the main thread | Worker threads claim submissions one at a time; one thread folds them in order, the workers at most a few submissions per thread ahead |
-| Incremental DuckDB/parquet store between runs | None: every run is a full scan of a local checkout |
+| Incremental DuckDB/parquet store between runs | An observation store too: one SQLite file per observer version, an entry per submission (`corrections/src/store.rs`). An entry holds every session of its submission, so it depends on nothing else, and which copy of a session a run uses is decided when the store is replayed |
 | Observations as JSON values with string keys | Typed observations per field |
 | Scalar observations summarized on the main thread | Pre-merged per session and value on the worker that observed them |
 | Raw custom-merge observations on disk | On disk too, for the run only: one log per field, keyed by entity, merged one segment of entities at a time (`corrections/src/spilled.rs`, `crates/spill`). At about 50 KB per submission they outgrew memory |
@@ -61,18 +61,28 @@ scripts/
 
 ## Pipeline
 
-1. **List** `submissions/<yyyy-mm>/*.json` as keys `<yyyy-mm>/<file>.json`, apply the sample
-   (`--sample` / `EXTRACT_SAMPLE`: first 4 bytes of SHA-256(key) as a fraction below the
-   percentage) and sort newest first. The position in that order is the submission's rank.
-2. **Observe** on worker threads, one submission at a time. Each submission: read the
-   envelope, decode every export, and per session compute its key and, for Forever sessions,
-   the staged observations of every observer (scalar ones already merged per value). Sessions
-   whose key a folded submission used are skipped without observing.
-3. **Fold** in rank order on one thread, as results arrive. Of each session key only the first
-   copy met is used (newest submission, then export order); sessions without a key are always
-   used. Scalar fields go into per-value summaries; custom-merge fields keep every observation.
+1. **List** the archive: `submissions/<yyyy-mm>/*.json` of a checkout, or the index of every
+   pack, as keys `<yyyy-mm>/<file>.json`, each with a fingerprint of what it holds. The listing
+   is kept in the store. Then apply the sample (`--sample` / `EXTRACT_SAMPLE`: first 4 bytes of
+   SHA-256(key) as a fraction below the percentage) and sort newest first.
+2. **Observe** what the store has no entry for, on worker threads, a batch of neighbouring
+   submissions at a time. Each submission: read the envelope, decode every export, and per
+   session compute its key and, for Forever sessions, the staged observations of every observer
+   (scalar ones already merged per value). Every session is observed, also one a newer
+   submission exports again: what is observed in a submission depends on nothing else, which is
+   what lets it be kept (`corrections-observe/src/submission.rs`). The result goes into the
+   store, in any order.
+3. **Replay** the store: read the entries of the listed submissions newest first and **fold**
+   them in that order on one thread. Of each session key only the first copy met is used (newest
+   submission, then export order); sessions without a key are always used. Scalar fields go into
+   per-value summaries; custom-merge fields keep every observation.
 4. **Finalize** merges facts per field, builds records and writes the Lua modules, then
    `meta.json` last (it marks a complete run).
+
+`--offline` is steps 3 and 4 over the listing the store kept. A store entry is used while its
+submission is listed with the fingerprint the entry was observed from, and the store's file is
+that of the observer version: a hash of `corrections-observe` and `trace-data`, the code that
+decides what is observed, without tests and comments (`corrections-observe/build/`).
 
 ## Behaviour that must match the TypeScript tool exactly
 

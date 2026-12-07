@@ -117,6 +117,7 @@ dependencies = [
  "libmimalloc-sys",
  "mimalloc",
  "regex",
+ "rusqlite",
  "rustc-hash",
  "ryu-js",
  "serde",
@@ -124,6 +125,7 @@ dependencies = [
  "spill",
  "trace-data",
  "trace-pack",
+ "zstd",
 ]
 
 [[package]]
@@ -132,12 +134,16 @@ version = "0.1.0"
 dependencies = [
  "indexmap",
  "libdeflater",
+ "proc-macro2",
+ "quote",
  "regex",
  "rustc-hash",
  "ryu-js",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "spill",
+ "syn 2.0.119",
  "trace-data",
 ]
 

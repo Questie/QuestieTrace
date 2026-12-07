@@ -16,7 +16,9 @@ trap 'rm -rf "$work"' EXIT
 
 # One line per run: elapsed seconds, user, sys, peak RSS in MB.
 measure() {
-  /usr/bin/time -f "%e %U %S %M" -o "$work/time" "$1" --trace-data "$TRACE_DATA_DIR" --sample "$percent" --output "$work/out" >/dev/null 2>&1
+  # An empty store each time: the run observes every submission of the sample.
+  rm -rf "$work/store"
+  /usr/bin/time -f "%e %U %S %M" -o "$work/time" "$1" --trace-data "$TRACE_DATA_DIR" --sample "$percent" --output "$work/out" --store "$work/store" >/dev/null 2>&1
   read -r elapsed user sys rss <"$work/time"
   printf '%-9s %7.1f s elapsed %8.0f s user %6.0f s sys %7.0f MB peak\n' "$2" "$elapsed" "$user" "$sys" "$((rss / 1024))"
   echo "$elapsed $((rss / 1024))" >>"$work/$2"

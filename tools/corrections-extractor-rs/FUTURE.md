@@ -7,27 +7,25 @@ The numbers are from the archive of December 1, 2026: 606k submissions, 3.1M epi
 archive grows by about 22k submissions a day (about 59 GiB of JSON, 15 GiB of packs), so anything that grows with
 it will come back.
 
-## Incremental runs (both tools)
+## Incremental relations runs
 
-**What it fixes.** Every run decodes every submission: the extractor took 83 minutes on the full archive, relations'
-ingest 52 of its 67. Decoding is nearly all of it, and it grows with the archive, run after run.
+**What it fixes.** Every relations run decodes every submission: ingest took 63 of the pipeline's 81 minutes on
+December 5, 2026. Decoding is nearly all of it, and it grows with the archive, run after run.
 
-**The idea.** Decode only what is new, and keep what the earlier runs got out of the rest.
-- Extractor: its observations already go to one log per field, keyed by entity, in fold order
-  (`src/spilled.rs`). Keep those logs per day of submissions instead of per run, and a run decodes only new days,
-  then merges every day's logs. The TypeScript tool did this with its DuckDB store.
-- Relations: keep ingest's session copies (or the episode store) per day, and rebuild only the characters whose
-  sessions changed.
+**The idea.** What the corrections extractor does since December 2026 (`crates/corrections/src/store.rs`): keep, per
+submission, what was got out of it, and decode only the submissions that are new. Ingest's first step is the same
+shape: every submission is decoded and its sessions distilled, and only the distilled values leave the worker. Keep
+those per submission, under the submission's name and fingerprint and a version of the distilling code.
 
-**What makes it hard.**
-- A submission can export a session again; the newest copy wins (the extractor's fold skips older copies, ingest
-  merges them). Stored days must let a newer copy replace an older one: the log records would need the session's
-  key.
-- A change to an observer, the codec or the decoding makes every stored day stale: the stores need a version, and
-  a full rebuild when it changes.
-- Two runs must never write the same store at once.
+**What makes it easy now.**
+- A stored value must depend on its submission alone. Ingest's distilled sessions do: copies of a session across
+  submissions are merged afterwards.
+- The store, the fingerprints (`trace_pack::source`) and the way to hash a crate into a version
+  (`corrections-observe/build/observer_version.rs`) exist. The store takes bytes; the distilled values have a codec
+  (`crates/spill`).
+- Reading in batches (`trace_pack::source::fetch`) then lets relations read the bucket too.
 
-**When.** Once a full run takes too long to run whenever it is needed: about a doubling from today.
+**When.** When the relations pipeline is next worked on.
 
 ## cooccurrence holds every character's history
 

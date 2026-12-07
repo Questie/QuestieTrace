@@ -27,11 +27,12 @@ git show --stat --format= <sha> -- tools/corrections-extractor
   - session filtering (`src/extract/observe.ts`);
   - the run's own messages (`src/cli.ts`);
   - the tests of all of the above.
-- **Skip** TypeScript-only infrastructure; the Rust extractor has none of it:
+- **Skip** TypeScript-only infrastructure; the Rust extractor has its own, built differently:
   - the observation store (`src/store/`): Parquet/DuckDB, the observer-version hash, store
     backups, and the unit-token column of ADR 0005 (until audits are decided, PLAN.md
-    decision 2);
-  - the bucket source (rclone, batches, prefetch) and offline mode;
+    decision 2). Rust's is `crates/corrections/src/store.rs`;
+  - the bucket source (rclone, batches, prefetch) and offline mode. Rust's are
+    `trace_pack::remote` and `--offline`;
   - timing logs;
   - nothing else of the layout: Rust has the same split, a field's observer and value type in
     `crates/corrections-observe/src/observers/` and its merge in `crates/corrections/src/merge/`.
@@ -129,7 +130,9 @@ TypeScript idioms keep coming back:
 - **Which side a change is on matters.** Nothing in `corrections` can change what is observed:
   the compiler holds that line, because `corrections-observe` does not depend on it. Put code
   that only a merge uses in `corrections`, or it sits on the observing side for no reason. A
-  helper both sides use stays in `corrections-observe`, public.
+  helper both sides use stays in `corrections-observe`, public. A change to `corrections-observe`
+  or `trace-data` gives the observation store another version, and the next run observes every
+  submission again; a change to `corrections` does not.
 - **Files a new field touches.** A new staged field also touches `observe.rs` (`StagedSession`,
   `StagedLookups`), `accumulator.rs`, `memory.rs` (`--stats`) and `finalize.rs`.
 - **Tests.** Port each commit's `.test.ts` changes and keep their expectations, rewritten

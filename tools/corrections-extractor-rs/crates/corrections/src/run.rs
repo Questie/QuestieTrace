@@ -1,37 +1,46 @@
-//! A full extraction run over an archive: a trace-data checkout, a directory of packs, or the
-//! packs of the archive bucket. Ports the parts of `extract-corrections.ts` that remain without
-//! the incremental store.
+//! A run of the extraction, in two steps with the observation store between them.
 //!
-//! Submissions are read newest first, a batch at a time (neighbouring frames of a pack in one
-//! read), decoded and observed on worker threads, and folded in order on this thread, so of each
-//! session only the first copy met (the newest, so the most complete) is used. Exports are
-//! cumulative: one session shows up in many submissions. Nothing read from a bucket is written to
-//! disk: a worker downloads its batch, observes it and lets it go.
+//! 1. **Observe** what the store lacks. The archive is listed, and each of its submissions that
+//!    has no entry in the store is read, decoded and observed on worker threads, a batch at a
+//!    time (neighbouring frames of a pack in one read), and its observations are kept. What is
+//!    observed in a submission depends on that submission alone, so this step takes them in any
+//!    order, and a run that stops goes on where it was. Nothing read from a bucket is written to
+//!    disk: only what was observed is.
+//! 2. **Replay** the store. The stored submissions are folded newest first, so of each session
+//!    only the first copy met (the newest, so the most complete) is used: exports are cumulative,
+//!    and one session shows up in many submissions. Then the fold is merged and written out.
+//!
+//! A run without the archive (`--offline`) is the second step alone, over the archive as it was
+//! last listed. A change to a merge or a writer needs no more than that. A change to what is
+//! observed gives the store another version, which starts empty (`corrections_observe`).
 
 use crate::accumulator::Accumulator;
 use crate::finalize::{finalize, Bundle, ItemMissingFromCsv};
 use crate::lua::iso_timestamp;
-use crate::observe::{observe_session, StagedSession};
 use crate::pipeline::process_in_order;
+use crate::store::{self, Reader, Store};
+use corrections_observe::submission::{observe_submission, ObservedSubmission};
+use corrections_observe::OBSERVER_VERSION;
 use serde::Serialize;
 use std::collections::HashSet;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use trace_data::source::in_sample;
-use trace_data::submission::Submission;
 use trace_data::{Arena, Inflater, SessionKey};
-use trace_pack::source::{self, Archive, StoredSubmission};
+use trace_pack::source::{self, Archive, Fingerprint, StoredSubmission};
 
 pub struct Options {
-    /// Where the submissions are read from.
-    pub archive: Archive,
+    /// Where the submissions are read from. None for a run without the archive: its output is
+    /// made of what the store holds of the archive as it was last listed.
+    pub archive: Option<Archive>,
+    /// The observation store: the directory in which what is observed is kept between runs.
+    pub store: PathBuf,
     pub output: PathBuf,
     /// Only this percentage of submissions, the same ones every run.
     pub sample_percent: Option<f64>,
-    /// Worker threads decoding and observing submissions.
+    /// Worker threads reading and observing submissions, and reading the store.
     pub threads: usize,
     /// Log approximately how much memory the fold holds per field.
     pub stats: bool,
@@ -76,95 +85,138 @@ pub struct PartialFile {
     pub dropped_exports: Vec<String>,
 }
 
-/// One submission after observing, before folding.
-struct ObservedSubmission {
-    key: String,
-    export_count: usize,
-    dropped_exports: Vec<String>,
-    error: Option<String>,
-    sessions: Vec<ObservedSession>,
-}
-
-struct ObservedSession {
-    key: Option<SessionKey>,
-    /// A copy of a session already used: not observed.
-    duplicate: bool,
-    /// None for sessions that are not observed (not Forever) or duplicates.
-    staged: Option<StagedSession>,
-}
-
-/// Why a batch of submissions could not be observed. Either ends the run.
+/// Why a batch of submissions could not be observed. Each ends the run.
 enum BatchFailure {
     /// The batch could not be downloaded, with the reason.
     Download(String),
     /// Observing the submission with this key panicked.
     Observing(String),
+    /// What was observed could not be made into an entry of the store.
+    Store(String),
 }
 
-/// Reads a batch of the listing and observes each of its submissions, in order.
+/// One submission of the archive, with what tells that it is still the same one.
+struct Listed {
+    file: StoredSubmission,
+    fingerprint: Option<Fingerprint>,
+}
+
+/// What was observed in one submission, as it goes into the store.
+struct Entry {
+    name: String,
+    fingerprint: Option<Fingerprint>,
+    /// The submission could not be read: a run with the archive reads it again.
+    unreadable: bool,
+    packed: Vec<u8>,
+}
+
+/// Reads a batch of the listing and observes each of its submissions.
 fn observe_batch(
     batch: &[StoredSubmission],
+    fingerprints: &[Option<Fingerprint>],
     inflater: &mut Inflater,
     arena: &mut Arena,
-    used: &RwLock<HashSet<SessionKey>>,
-) -> Result<Vec<ObservedSubmission>, BatchFailure> {
+) -> Result<Vec<Entry>, BatchFailure> {
     let fetched = source::fetch(batch).map_err(|error| BatchFailure::Download(error.to_string()))?;
-    let mut observed = Vec::with_capacity(batch.len());
+    let mut entries = Vec::with_capacity(batch.len());
     for (index, file) in batch.iter().enumerate() {
         // Caught here to name the submission: the batch holds many. The run ends either way.
-        let submission = catch_unwind(AssertUnwindSafe(|| {
-            observe_submission(&file.key, fetched.submission(index, inflater), inflater, arena, used)
-        }));
-        observed.push(submission.map_err(|_| BatchFailure::Observing(file.key.clone()))?);
+        let observed = catch_unwind(AssertUnwindSafe(|| observe_submission(fetched.submission(index, inflater), inflater, arena)));
+        let observed = observed.map_err(|_| BatchFailure::Observing(file.key.clone()))?;
+        entries.push(Entry {
+            name: file.key.clone(),
+            fingerprint: fingerprints[index],
+            unreadable: observed.error.is_some(),
+            packed: store::pack(&observed).map_err(BatchFailure::Store)?,
+        });
     }
-    Ok(observed)
+    Ok(entries)
 }
 
-/// Decodes and observes one submission, read from the file `key` names. Sessions in `used` were
-/// folded from newer submissions: their copies here are duplicates and not observed.
-fn observe_submission(key: &str, submission: Submission, inflater: &mut Inflater, arena: &mut Arena, used: &RwLock<HashSet<SessionKey>>) -> ObservedSubmission {
-    // A character is counted once per contributor (see observers/quest/characters.rs).
-    let contributor_id = (!submission.contributor_id.is_empty()).then(|| submission.contributor_id.clone());
-    let decoded = submission.decode(arena);
-    // Only the first copy of a session in a submission is used.
-    let mut seen = HashSet::new();
-    let mut sessions = Vec::new();
-    for trace in &decoded.traces {
-        for session in trace.sessions() {
-            let key = session.key();
-            let duplicate = key.is_some_and(|k| !seen.insert(k) || used.read().expect("no thread panics holding the lock").contains(&k));
-            let staged = if duplicate {
-                None
-            } else {
-                observe_session(&session).map(|staged| StagedSession {
-                    contributor_id: contributor_id.clone(),
-                    ..staged
-                })
-            };
-            sessions.push(ObservedSession { key, duplicate, staged });
-        }
-    }
-    let observed = ObservedSubmission {
-        key: key.to_owned(),
-        export_count: decoded.traces.len(),
-        dropped_exports: decoded.dropped_exports,
-        error: decoded.error,
-        sessions,
-    };
-    // The next submission inflates into this one's buffers and decodes into this arena.
-    submission.recycle(inflater);
-    arena.reset();
-    if arena.allocated_bytes() > ARENA_KEPT_BYTES {
-        *arena = Arena::new();
-    }
-    observed
+/// Submissions each worker may be past the thread that takes its results: enough that a large
+/// submission rarely holds the others up, few enough that results do not pile up.
+const AHEAD_PER_THREAD: usize = 4;
+
+/// How many batches the workers together may be ahead: [`AHEAD_PER_THREAD`] submissions each, in
+/// batches of the listing's mean size, and no less than a batch for each worker.
+fn batches_ahead(threads: usize, batches: usize, submissions: usize) -> usize {
+    (threads * AHEAD_PER_THREAD * batches).div_ceil(submissions.max(1)).max(threads)
 }
 
-/// The most arena memory a worker keeps between submissions. A reset arena keeps its largest
-/// block, which only grows, so without a cap every worker would hold on to the largest
-/// submission it ever decoded (5% sample: +2 GB). Per submission the arena takes a median
-/// 10 MB, p90 37 MB; caps of 0, 16, 32 and 64 MB ran equally fast, 16 MB used the least memory.
-const ARENA_KEPT_BYTES: usize = 16 << 20;
+const PROGRESS_EVERY: usize = 2000;
+
+/// Whether `done`, which was `before`, is worth a line of progress.
+fn progress_due(before: usize, done: usize, of: usize) -> bool {
+    done / PROGRESS_EVERY > before / PROGRESS_EVERY || done == of
+}
+
+/// Step 1: observes the submissions of `listed` that the store has no entry for, or is to read
+/// again, and keeps what was observed.
+fn observe_new(options: &Options, archive: &Archive, store: &mut Store, listed: &[Listed], log: &dyn Fn(&str)) -> Result<(), String> {
+    let (observed, again) = (store.observed()?, store.to_read_again()?);
+    let new: Vec<&Listed> = listed
+        .iter()
+        .filter(|listed| !observed.contains(&listed.file.key) || again.contains(&listed.file.key))
+        .collect();
+    log(&format!(
+        "{} submission(s) already observed, {} to observe",
+        listed.len() - new.len(),
+        new.len()
+    ));
+    if new.is_empty() {
+        return Ok(());
+    }
+    let files: Vec<StoredSubmission> = new.iter().map(|listed| listed.file.clone()).collect();
+    let fingerprints: Vec<Option<Fingerprint>> = new.iter().map(|listed| listed.fingerprint).collect();
+
+    let started = Instant::now();
+    let threads = options.threads.max(1);
+    let batches = source::batches(&files);
+    let mut failure = None;
+    let mut done = 0;
+    let observing = process_in_order(
+        &batches,
+        threads,
+        batches_ahead(threads, batches.len(), files.len()),
+        || (Inflater::new(), Arena::new()),
+        |(inflater, arena), batch| observe_batch(&files[batch.clone()], &fingerprints[batch.clone()], inflater, arena),
+        |_, entries| {
+            let kept = entries.and_then(|entries| {
+                let before = done;
+                done += entries.len();
+                let kept = entries
+                    .iter()
+                    .try_for_each(|entry| store.put(&entry.name, entry.fingerprint, entry.unreadable, &entry.packed));
+                if progress_due(before, done, files.len()) {
+                    log(&format!("[{done}/{}] submissions observed", files.len()));
+                }
+                kept.map_err(BatchFailure::Store)
+            });
+            match kept {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(error) => {
+                    failure = Some(error);
+                    ControlFlow::Break(())
+                }
+            }
+        },
+    );
+    // What was observed until here is kept: the next run goes on from it.
+    store.commit()?;
+    // An observer error aborts the run, keeping the previous output (as the TS tool does).
+    let failed_observing = |key: &str| format!("Observing {key} failed (see the panic above); keeping the previous output");
+    match (observing, failure) {
+        (_, Some(BatchFailure::Observing(key))) => return Err(failed_observing(&key)),
+        // What the batch holds would be missing from an output that looks complete.
+        (_, Some(BatchFailure::Download(error))) => return Err(format!("Reading {archive} failed: {error}; keeping the previous output")),
+        (_, Some(BatchFailure::Store(error))) => return Err(format!("{error}; keeping the previous output")),
+        // A panic outside any one submission, in a batch that starts at this one.
+        (Err(index), None) => return Err(failed_observing(&files[batches[index].start].key)),
+        (Ok(()), None) => {}
+    }
+    log(&format!("Observed {} submission(s) in {:.1}s", files.len(), started.elapsed().as_secs_f64()));
+    Ok(())
+}
 
 /// What the fold tallies besides the accumulator.
 #[derive(Default)]
@@ -176,27 +228,23 @@ struct Tally {
     duplicates: usize,
 }
 
-fn fold(submission: ObservedSubmission, acc: &mut Accumulator, tally: &mut Tally, used: &RwLock<HashSet<SessionKey>>) -> spill::Result<()> {
+/// Folds what was observed in the submission `name`. `used` holds the sessions folded from
+/// newer submissions: a copy of one of them is skipped.
+fn fold(name: &str, submission: ObservedSubmission, acc: &mut Accumulator, tally: &mut Tally, used: &mut HashSet<SessionKey>) -> spill::Result<()> {
     if let Some(error) = submission.error {
-        tally.skipped_files.push(SkippedFile { name: submission.key, error });
+        tally.skipped_files.push(SkippedFile { name: name.to_owned(), error });
         return Ok(());
     }
     tally.submission_count += 1;
     tally.export_count += submission.export_count;
     if !submission.dropped_exports.is_empty() {
         tally.partial_files.push(PartialFile {
-            name: submission.key,
+            name: name.to_owned(),
             dropped_exports: submission.dropped_exports,
         });
     }
     for session in submission.sessions {
-        // A copy marked while observing, or one whose key a submission folded meanwhile used:
-        // the observing thread could not know yet.
-        if session.duplicate
-            || session
-                .key
-                .is_some_and(|key| !used.write().expect("no thread panics holding the lock").insert(key))
-        {
+        if session.repeated || session.key.is_some_and(|key| !used.insert(key)) {
             tally.duplicates += 1;
             continue;
         }
@@ -207,33 +255,81 @@ fn fold(submission: ObservedSubmission, acc: &mut Accumulator, tally: &mut Tally
     Ok(())
 }
 
-/// Submissions each worker may observe past the fold: enough that a large submission rarely
-/// holds the others up, few enough that observed results do not pile up.
-const AHEAD_PER_THREAD: usize = 4;
+/// How many stored submissions a worker reads at a time for the fold.
+const REPLAY_CHUNK: usize = 16;
 
-/// How many batches the workers together may be past the fold: [`AHEAD_PER_THREAD`] submissions
-/// each, in batches of the listing's mean size, and no less than a batch for each worker.
-fn batches_ahead(threads: usize, batches: usize, submissions: usize) -> usize {
-    (threads * AHEAD_PER_THREAD * batches).div_ceil(submissions.max(1)).max(threads)
+/// Reads the stored observations of the submissions `names`, in order.
+fn read_stored(reader: &Result<Reader, String>, names: &[String]) -> Result<Vec<ObservedSubmission>, String> {
+    let reader = reader.as_ref().map_err(Clone::clone)?;
+    names
+        .iter()
+        .map(|name| reader.get(name)?.ok_or_else(|| format!("The observation store has no entry for {name}")))
+        .collect()
 }
-const PROGRESS_EVERY: usize = 2000;
 
 /// Runs the extraction and writes every output file; meta.json last, as the mark of a complete run.
 pub fn run(options: &Options, log: &dyn Fn(&str)) -> Result<Meta, String> {
-    let mut files = options.archive.list().map_err(|e| match &options.archive {
-        Archive::Directory(directory) => format!("{} has no readable submissions directory: {e}", directory.display()),
-        Archive::Bucket(_) => format!("The packs of {} could not be listed: {e}", options.archive),
-    })?;
-    if let Some(percent) = options.sample_percent {
-        files.retain(|file| in_sample(&file.key, percent));
-    }
-    if files.is_empty() {
-        return Err("The source lists no submissions; keeping the previous output".into());
-    }
-    log(&format!("{} submission(s) to read", files.len()));
+    run_as(options, OBSERVER_VERSION, log)
+}
+
+/// [`run`] as the observer `version`, whose observations the store keeps apart.
+fn run_as(options: &Options, version: &str, log: &dyn Fn(&str)) -> Result<Meta, String> {
+    let mut store = Store::open(&options.store, version)?;
+    log(&format!("Observation store: {}", store.path().display()));
+    let sampled = |name: &str| options.sample_percent.is_none_or(|percent| in_sample(name, percent));
+    // The submissions the output is made of, newest first.
+    let names: Vec<String> = match &options.archive {
+        Some(archive) => {
+            let files = archive.list().map_err(|e| match archive {
+                Archive::Directory(directory) => format!("{} has no readable submissions directory: {e}", directory.display()),
+                Archive::Bucket(_) => format!("The packs of {archive} could not be listed: {e}"),
+            })?;
+            // An empty listing is far likelier a broken source than an emptied archive: the store
+            // keeps what it has.
+            if files.is_empty() {
+                return Err("The source lists no submissions; keeping the previous output".into());
+            }
+            let listed: Vec<Listed> = files
+                .into_iter()
+                .map(|file| Listed {
+                    fingerprint: file.fingerprint(),
+                    file,
+                })
+                .collect();
+            store.record_listing(listed.iter().map(|listed| (listed.file.key.as_str(), listed.fingerprint)))?;
+            let listed: Vec<Listed> = listed.into_iter().filter(|listed| sampled(&listed.file.key)).collect();
+            if listed.is_empty() {
+                return Err("The source lists no submissions; keeping the previous output".into());
+            }
+            log(&format!("{} submission(s) to read", listed.len()));
+            observe_new(options, archive, &mut store, &listed, log)?;
+            listed.into_iter().map(|listed| listed.file.key).collect()
+        }
+        None => {
+            let listed = store.listed()?;
+            if listed.is_empty() {
+                return Err(format!(
+                    "The observation store {} holds no listing of the archive: run once with the archive; keeping the previous output",
+                    store.path().display()
+                ));
+            }
+            let names: Vec<String> = listed.into_iter().filter(|name| sampled(name)).collect();
+            let observed = store.observed()?;
+            let lacking = names.iter().filter(|name| !observed.contains(*name)).count();
+            if names.is_empty() || lacking > 0 {
+                return Err(format!(
+                    "The observation store {} lacks {lacking} of the {} submission(s) to replay: the last run with the archive read a smaller sample, or did not finish. Run with the archive; keeping the previous output",
+                    store.path().display(),
+                    names.len()
+                ));
+            }
+            log(&format!("{} submission(s) to replay, as the archive was last listed", names.len()));
+            names
+        }
+    };
 
     let spill = SpillDir::create(&options.spill_dir)?;
-    let written = extract(options, &files, &spill.path, log).and_then(|(bundle, meta)| {
+    let written = replay(options, store.path(), &names, &spill.path, log).and_then(|(bundle, meta)| {
         write_outputs(&options.output, &bundle, &meta).map_err(|e| format!("Writing {} failed: {e}", options.output.display()))?;
         Ok(meta)
     });
@@ -241,44 +337,59 @@ pub fn run(options: &Options, log: &dyn Fn(&str)) -> Result<Meta, String> {
     if let Err(error) = spill.remove() {
         log(&format!("WARNING: {error}. Remove it before the next run."));
     }
+    // A run with the archive that got this far has no more use for what older versions observed.
+    if written.is_ok() && options.archive.is_some() {
+        match store.remove_old_versions() {
+            Ok(versions) => versions
+                .iter()
+                .for_each(|version| log(&format!("Removed the observations of observer version {version}"))),
+            Err(error) => log(&format!("WARNING: {error}")),
+        }
+    }
     written
 }
 
-/// Observes every submission and folds it, then merges and renders the output. The fold's
-/// observations go to logs in `spill_dir`.
-fn extract(options: &Options, files: &[StoredSubmission], spill_dir: &Path, log: &dyn Fn(&str)) -> Result<(Bundle, Meta), String> {
+/// Step 2: folds the stored observations of the submissions `names`, newest first, then merges
+/// and renders the output. The fold's observations go to logs in `spill_dir`.
+fn replay(options: &Options, store: &Path, names: &[String], spill_dir: &Path, log: &dyn Fn(&str)) -> Result<(Bundle, Meta), String> {
     let spill_failed = |error: spill::Error| format!("The observations in {} could not be written or read back: {error:#}", spill_dir.display());
     let mut acc = Accumulator::create(spill_dir, options.segment_bytes).map_err(spill_failed)?;
     let mut tally = Tally::default();
-    let used = RwLock::new(HashSet::new());
-    let started = std::time::Instant::now();
+    let mut used = HashSet::new();
+    let started = Instant::now();
     let mut folding = std::time::Duration::ZERO;
     let mut fold_error = None;
-    let mut batch_failure = None;
+    let mut read_error = None;
     let mut done = 0;
     let threads = options.threads.max(1);
-    let batches = source::batches(files);
-    let observed = process_in_order(
-        &batches,
+    let chunks: Vec<Range<usize>> = (0..names.len())
+        .step_by(REPLAY_CHUNK)
+        .map(|start| start..(start + REPLAY_CHUNK).min(names.len()))
+        .collect();
+    let replayed = process_in_order(
+        &chunks,
         threads,
-        batches_ahead(threads, batches.len(), files.len()),
-        || (Inflater::new(), Arena::new()),
-        |(inflater, arena), batch| observe_batch(&files[batch.clone()], inflater, arena, &used),
-        |_, observed| {
-            let observed = match observed {
-                Ok(observed) => observed,
-                Err(failure) => {
-                    batch_failure = Some(failure);
+        batches_ahead(threads, chunks.len(), names.len()),
+        || Reader::open(store),
+        |reader, chunk| read_stored(reader, &names[chunk.clone()]),
+        |index, stored| {
+            let stored = match stored {
+                Ok(stored) => stored,
+                Err(error) => {
+                    read_error = Some(error);
                     return ControlFlow::Break(());
                 }
             };
-            let fold_started = std::time::Instant::now();
+            let fold_started = Instant::now();
             let before = done;
-            done += observed.len();
-            let folded = observed.into_iter().try_for_each(|submission| fold(submission, &mut acc, &mut tally, &used));
+            done += stored.len();
+            let folded = names[chunks[index].clone()]
+                .iter()
+                .zip(stored)
+                .try_for_each(|(name, submission)| fold(name, submission, &mut acc, &mut tally, &mut used));
             folding += fold_started.elapsed();
-            if done / PROGRESS_EVERY > before / PROGRESS_EVERY || done == files.len() {
-                log(&format!("[{done}/{}] submissions observed", files.len()));
+            if progress_due(before, done, names.len()) {
+                log(&format!("[{done}/{}] submissions replayed", names.len()));
             }
             match folded {
                 Ok(()) => ControlFlow::Continue(()),
@@ -290,21 +401,20 @@ fn extract(options: &Options, files: &[StoredSubmission], spill_dir: &Path, log:
             }
         },
     );
-    // An observer error aborts the run, keeping the previous output (as the TS tool does).
-    let failed_observing = |key: &str| format!("Observing {key} failed (see the panic above); keeping the previous output");
-    match (observed, batch_failure) {
-        (_, Some(BatchFailure::Observing(key))) => return Err(failed_observing(&key)),
-        // What the batch holds would be missing from an output that looks complete.
-        (_, Some(BatchFailure::Download(error))) => return Err(format!("Reading {} failed: {error}; keeping the previous output", options.archive)),
-        // A panic outside any one submission, in a batch that starts at this one.
-        (Err(index), None) => return Err(failed_observing(&files[batches[index].start].key)),
-        (Ok(()), None) => {}
+    if let Some(error) = read_error {
+        return Err(format!("{error}; keeping the previous output"));
+    }
+    if let Err(index) = replayed {
+        return Err(format!(
+            "Replaying {} failed (see the panic above); keeping the previous output",
+            names[chunks[index].start]
+        ));
     }
     if let Some(error) = fold_error {
         return Err(spill_failed(error));
     }
     log(&format!("Folding took {:.1}s of that", folding.as_secs_f64()));
-    log(&format!("Observed and folded in {:.1}s", started.elapsed().as_secs_f64()));
+    log(&format!("Replayed in {:.1}s", started.elapsed().as_secs_f64()));
     if tally.submission_count == 0 {
         return Err("No submission could be loaded; keeping the previous output".into());
     }
@@ -325,7 +435,7 @@ fn extract(options: &Options, files: &[StoredSubmission], spill_dir: &Path, log:
 
     let millis = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default();
     let generated_at = iso_timestamp(millis);
-    let finalize_started = std::time::Instant::now();
+    let finalize_started = Instant::now();
     let session_count = acc.session_count();
     let bundle = finalize(acc, tally.submission_count, &generated_at).map_err(spill_failed)?;
     log(&format!("Finalized in {:.1}s", finalize_started.elapsed().as_secs_f64()));
@@ -500,9 +610,12 @@ mod tests {
             self
         }
 
+        /// A run with a store of its own, which starts empty: everything is observed.
         fn run(&self, output: &Path, threads: usize) -> Result<Meta, String> {
+            let store = TempDir::new("store");
             let options = Options {
-                archive: Archive::Directory(self.dir.0.clone()),
+                archive: Some(Archive::Directory(self.dir.0.clone())),
+                store: store.0.clone(),
                 output: output.to_owned(),
                 sample_percent: None,
                 threads,
@@ -574,8 +687,9 @@ mod tests {
         let (from_checkout, from_packs) = (TempDir::new("from-checkout"), TempDir::new("from-packs"));
         let meta = checkout.run(&from_checkout.0, 2).unwrap();
         let options = |archive: Archive, output: &TempDir| Options {
-            archive,
-            output: output.0.clone(),
+            archive: Some(archive),
+            store: output.0.join("store"),
+            output: output.0.join("output"),
             sample_percent: None,
             threads: 2,
             stats: false,
@@ -594,7 +708,7 @@ mod tests {
             (meta.session_count, meta.submission_count, meta.export_count, meta.duplicate_sessions_skipped)
         );
         assert_eq!(packed_meta.skipped_files.len(), 1);
-        let (expected, written) = (output_files(&from_checkout.0), output_files(&from_packs.0));
+        let (expected, written) = (output_files(&from_checkout.0), output_files(&from_packs.0.join("output")));
         assert!(expected.len() > 2, "{:?}", expected.keys());
         assert_eq!(written, expected);
 
@@ -606,7 +720,7 @@ mod tests {
         let from_bucket = TempDir::new("from-bucket");
         let bucket_meta = run(&options(Archive::Bucket(bucket), &from_bucket), &|_| {}).unwrap();
         assert_eq!(bucket_meta.skipped_files.len(), 1);
-        assert_eq!(output_files(&from_bucket.0), expected);
+        assert_eq!(output_files(&from_bucket.0.join("output")), expected);
     }
 
     /// Two packs in a bucket. The older holds one submission. The newer holds two, and its newer
@@ -614,11 +728,11 @@ mod tests {
     fn bucket_of_two_packs() -> Arc<MemoryBucket> {
         let packs = [
             (
-                "packs/2026/10/01/00-x.pack",
+                OLDER_PACK,
                 vec![("2026-10/2026-10-01_000000Z_s0.json", vec![titled_session(50.0, 96661, "Oldest")])],
             ),
             (
-                "packs/2026/10/03/00-y.pack",
+                NEWER_PACK,
                 vec![
                     ("2026-10/2026-10-02_000000Z_s1.json", vec![titled_session(100.0, 96659, "Old Title")]),
                     (
@@ -628,22 +742,40 @@ mod tests {
                 ],
             ),
         ];
-        let (mut scratch, options) = (Scratch::new(), PackOptions::default());
         let bucket = Arc::new(MemoryBucket::new());
         for (pack, submissions) in packs {
-            let mut writer = PackWriter::new();
-            for (key, sessions) in submissions {
-                let file = json!({ "id": key, "export_string": export_string(&sessions) }).to_string();
-                writer.add(build_frame(key, file.as_bytes(), &options, &mut scratch).unwrap());
-            }
-            bucket.put(pack, writer.finish(options.level).unwrap());
+            let exports: Vec<(&str, String)> = submissions.iter().map(|(key, sessions)| (*key, export_string(sessions))).collect();
+            bucket.put(pack, pack_of(&exports));
         }
         bucket
     }
 
+    const OLDER_PACK: &str = "packs/2026/10/01/00-x.pack";
+    const NEWER_PACK: &str = "packs/2026/10/03/00-y.pack";
+
+    /// A pack of submissions, each given by its key and its export string, oldest first.
+    fn pack_of(submissions: &[(&str, String)]) -> Vec<u8> {
+        let (mut scratch, options, mut writer) = (Scratch::new(), PackOptions::default(), PackWriter::new());
+        for (key, export_string) in submissions {
+            let file = json!({ "id": key, "export_string": export_string }).to_string();
+            writer.add(build_frame(key, file.as_bytes(), &options, &mut scratch).unwrap());
+        }
+        writer.finish(options.level).unwrap()
+    }
+
+    /// The output of a run of `bucket` that has observed nothing of it before.
+    fn observed_anew(bucket: &Arc<MemoryBucket>) -> std::collections::BTreeMap<String, String> {
+        let directory = TempDir::new("bucket-anew");
+        let options = bucket_run(bucket, &directory, 2);
+        run(&options, &|_| {}).unwrap();
+        output_files(&options.output)
+    }
+
+    /// A run of `bucket` with its store and its output in `directory`.
     fn bucket_run(bucket: &Arc<MemoryBucket>, directory: &TempDir, threads: usize) -> Options {
         Options {
-            archive: Archive::Bucket(bucket.clone()),
+            archive: Some(Archive::Bucket(bucket.clone())),
+            store: directory.0.join("store"),
             output: directory.0.join("output"),
             sample_percent: None,
             threads,
@@ -670,20 +802,30 @@ mod tests {
         assert_eq!((meta.submission_count, meta.session_count, meta.duplicate_sessions_skipped), (3, 3, 1));
     }
 
+    /// How many downloads listing `bucket` takes.
+    fn downloads_to_list(bucket: &Arc<MemoryBucket>) -> usize {
+        let before = bucket.downloads().len();
+        source::list_remote(bucket.clone()).unwrap();
+        bucket.downloads().len() - before
+    }
+
     #[test]
-    fn a_download_that_fails_ends_the_run_and_keeps_the_previous_output() {
+    fn a_download_that_fails_ends_the_run_and_keeps_the_previous_output_and_what_was_observed() {
         let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-run"));
         // One thread: the batches are read one after the other.
         let options = bucket_run(&bucket, &directory, 1);
         run(&options, &|_| {}).unwrap();
         let before = output_files(&options.output);
-        let downloads_before = bucket.downloads().len();
-        source::list_remote(bucket.clone()).unwrap();
-        let for_the_listing = bucket.downloads().len() - downloads_before;
+        let for_the_listing = downloads_to_list(&bucket);
 
-        // The listing answers, and then no batch, or only the first: its submissions are
-        // folded by the time the second fails.
+        // A store that has observed nothing yet, as after a change to an observer. The listing
+        // answers, and then no batch, or only the first.
         for batches_that_arrive in [0, 1] {
+            let observed_nothing = TempDir::new("bucket-run-store");
+            let options = Options {
+                store: observed_nothing.0.clone(),
+                ..bucket_run(&bucket, &directory, 1)
+            };
             bucket.fail_after(Some(for_the_listing + batches_that_arrive));
             let error = run(&options, &|_| {}).unwrap_err();
             assert!(
@@ -691,6 +833,17 @@ mod tests {
                 "{error}"
             );
             assert_eq!(output_files(&options.output), before, "{batches_that_arrive} batch(es) arrived");
+
+            // The batch that arrived is not asked for again: the next run reads the other.
+            bucket.fail_after(None);
+            let downloads = bucket.downloads().len();
+            run(&options, &|_| {}).unwrap();
+            assert_eq!(
+                bucket.downloads().len() - downloads,
+                for_the_listing + 2 - batches_that_arrive,
+                "{batches_that_arrive} batch(es) arrived"
+            );
+            assert_eq!(output_files(&options.output), before);
         }
 
         // Nor does a bucket that cannot be listed read as an empty one.
@@ -698,6 +851,163 @@ mod tests {
         let error = run(&options, &|_| {}).unwrap_err();
         assert!(error.starts_with("The packs of bucket memory could not be listed: "), "{error}");
         assert_eq!(output_files(&options.output), before);
+    }
+
+    #[test]
+    fn a_second_run_reads_no_submission_again_and_one_without_the_archive_reads_nothing() {
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-again"));
+        let options = bucket_run(&bucket, &directory, 2);
+        let first = run(&options, &|_| {}).unwrap();
+        let before = output_files(&options.output);
+        let counts = |meta: &Meta| (meta.submission_count, meta.session_count, meta.export_count, meta.duplicate_sessions_skipped);
+
+        // With the archive: it is listed, and that is all.
+        let downloads = bucket.downloads().len();
+        let second = run(&options, &|_| {}).unwrap();
+        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket));
+        assert_eq!((counts(&second), output_files(&options.output)), (counts(&first), before.clone()));
+
+        // Without it: the bucket is not asked at all, and may be gone.
+        bucket.fail_after(Some(0));
+        let offline = Options {
+            archive: None,
+            ..bucket_run(&bucket, &directory, 2)
+        };
+        let third = run(&offline, &|_| {}).unwrap();
+        assert_eq!((counts(&third), output_files(&options.output)), (counts(&first), before));
+    }
+
+    #[test]
+    fn a_pack_added_to_the_archive_is_the_only_one_read() {
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-added"));
+        let options = bucket_run(&bucket, &directory, 2);
+        run(&options, &|_| {}).unwrap();
+
+        // A newer submission that exports a stored session again, and a session of its own.
+        let newest = export_string(&[titled_session(100.0, 96659, "Newest Title"), titled_session(300.0, 96662, "Another")]);
+        bucket.put("packs/2026/10/05/00-z.pack", pack_of(&[("2026-10/2026-10-05_000000Z_s3.json", newest)]));
+        let downloads = bucket.downloads().len();
+        run(&options, &|_| {}).unwrap();
+
+        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket) + 1);
+        let quests = read(&options.output.join("foreverQuestTraces.lua"));
+        // The copy stored before is the older one now.
+        assert!(
+            quests.contains("Newest Title") && quests.contains("Another") && !quests.contains("New Title"),
+            "{quests}"
+        );
+        assert_eq!(output_files(&options.output), observed_anew(&bucket));
+    }
+
+    /// The compactor takes a removed submission out of its pack, under the pack's key.
+    #[test]
+    fn a_submission_removed_from_the_archive_leaves_the_output_and_nothing_is_read_for_it() {
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-removed"));
+        let options = bucket_run(&bucket, &directory, 2);
+        run(&options, &|_| {}).unwrap();
+
+        // The newer pack without its newer submission, which held the newest copy of a session.
+        let older_copy = export_string(&[titled_session(100.0, 96659, "Old Title")]);
+        bucket.put(NEWER_PACK, pack_of(&[("2026-10/2026-10-02_000000Z_s1.json", older_copy)]));
+        let downloads = bucket.downloads().len();
+        let meta = run(&options, &|_| {}).unwrap();
+
+        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket));
+        let quests = read(&options.output.join("foreverQuestTraces.lua"));
+        // The copy that was the older one is the session's only one now.
+        assert!(
+            quests.contains("Old Title") && !quests.contains("New Title") && !quests.contains("Other"),
+            "{quests}"
+        );
+        assert_eq!((meta.submission_count, meta.duplicate_sessions_skipped), (2, 0));
+        assert_eq!(output_files(&options.output), observed_anew(&bucket));
+    }
+
+    #[test]
+    fn a_submission_that_is_another_one_under_its_name_is_read_again() {
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-changed"));
+        let options = bucket_run(&bucket, &directory, 2);
+        run(&options, &|_| {}).unwrap();
+
+        // The newer pack again, its older submission with other content.
+        let changed = export_string(&[titled_session(150.0, 96663, "Changed")]);
+        let unchanged = export_string(&[titled_session(100.0, 96659, "New Title"), titled_session(200.0, 96660, "Other")]);
+        let submissions = [
+            ("2026-10/2026-10-02_000000Z_s1.json", changed),
+            ("2026-10/2026-10-03_000000Z_s2.json", unchanged),
+        ];
+        bucket.put(NEWER_PACK, pack_of(&submissions));
+        let downloads = bucket.downloads().len();
+        run(&options, &|_| {}).unwrap();
+
+        // Its frame alone: the submission beside it is the one that was observed.
+        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket) + 1);
+        assert!(read(&options.output.join("foreverQuestTraces.lua")).contains("Changed"));
+        assert_eq!(output_files(&options.output), observed_anew(&bucket));
+    }
+
+    #[test]
+    fn a_submission_that_could_not_be_read_is_read_again_with_the_archive_and_reported_without_it() {
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-broken"));
+        let broken = "2026-10/2026-10-04_000000Z_broken.json";
+        bucket.put(
+            "packs/2026/10/04/00-b.pack",
+            pack_of(&[(broken, "!QuestieTrace:1!abc$def!End:QuestieTrace:1!".to_owned())]),
+        );
+        let options = bucket_run(&bucket, &directory, 2);
+        let skipped = |meta: Meta| meta.skipped_files.into_iter().map(|file| file.name).collect::<Vec<_>>();
+        assert_eq!(skipped(run(&options, &|_| {}).unwrap()), [broken]);
+
+        // Its pack is asked for again: the cause may have been the download.
+        let downloads = bucket.downloads().len();
+        assert_eq!(skipped(run(&options, &|_| {}).unwrap()), [broken]);
+        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket) + 1);
+
+        // Without the archive it is reported as it was.
+        let offline = Options {
+            archive: None,
+            ..bucket_run(&bucket, &directory, 2)
+        };
+        assert_eq!(skipped(run(&offline, &|_| {}).unwrap()), [broken]);
+    }
+
+    #[test]
+    fn a_run_without_the_archive_refuses_a_store_that_lacks_what_it_is_to_replay() {
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-lacking"));
+        let offline = Options {
+            archive: None,
+            ..bucket_run(&bucket, &directory, 1)
+        };
+        // Nothing was ever listed.
+        let error = run(&offline, &|_| {}).unwrap_err();
+        assert!(error.contains("holds no listing of the archive"), "{error}");
+
+        // A run with the archive that stopped after its first batch: two of three submissions.
+        bucket.fail_after(Some(downloads_to_list(&bucket) + 1));
+        run(&bucket_run(&bucket, &directory, 1), &|_| {}).unwrap_err();
+        let error = run(&offline, &|_| {}).unwrap_err();
+        assert!(error.contains("lacks 1 of the 3 submission(s) to replay"), "{error}");
+        assert!(!directory.0.join("output").exists());
+    }
+
+    #[test]
+    fn another_observer_version_observes_everything_again_and_keeps_the_last_ones_store() {
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-versions"));
+        let options = bucket_run(&bucket, &directory, 2);
+        let versions = ["00000000000000aa", "00000000000000bb"];
+        run_as(&options, versions[0], &|_| {}).unwrap();
+        let before = output_files(&options.output);
+
+        let downloads = bucket.downloads().len();
+        run_as(&options, versions[1], &|_| {}).unwrap();
+        // Both batches again.
+        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket) + 2);
+        assert_eq!(output_files(&options.output), before);
+
+        // Back on the first version, nothing is read: its store was kept.
+        let downloads = bucket.downloads().len();
+        run_as(&options, versions[0], &|_| {}).unwrap();
+        assert_eq!(bucket.downloads().len() - downloads, downloads_to_list(&bucket));
     }
 
     #[test]
@@ -788,7 +1098,7 @@ mod tests {
             let file = StoredSubmission::file(key.to_owned(), checkout.dir.0.join("submissions").join(key));
             let mut inflater = Inflater::new();
             let submission = file.read(&mut inflater);
-            let observed = observe_submission(key, submission, &mut inflater, &mut Arena::new(), &RwLock::new(HashSet::new()));
+            let observed = observe_submission(submission, &mut inflater, &mut Arena::new());
             observed
                 .sessions
                 .into_iter()

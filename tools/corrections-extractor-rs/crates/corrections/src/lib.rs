@@ -14,6 +14,7 @@ pub mod merge;
 pub mod pipeline;
 pub mod run;
 pub mod spilled;
+pub mod store;
 
 #[cfg(test)]
 pub(crate) use corrections_observe::test_support;

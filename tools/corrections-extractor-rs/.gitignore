@@ -5,3 +5,5 @@ target/
 # November 2026, several GB where they are still around.
 /data/
 /relations-output*/
+# What the corrections extractor observed, kept between runs (--store).
+/observation-store/
