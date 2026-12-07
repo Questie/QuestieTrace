@@ -297,7 +297,7 @@ fn run_as(options: &Options, version: &str, log: &dyn Fn(&str)) -> Result<Meta, 
                     file,
                 })
                 .collect();
-            store.record_listing(listed.iter().map(|listed| (listed.file.key.as_str(), listed.fingerprint)))?;
+            store.record_listing(&archive.to_string(), listed.iter().map(|listed| (listed.file.key.as_str(), listed.fingerprint)))?;
             let listed: Vec<Listed> = listed.into_iter().filter(|listed| sampled(&listed.file.key)).collect();
             if listed.is_empty() {
                 return Err("The source lists no submissions; keeping the previous output".into());
@@ -308,12 +308,12 @@ fn run_as(options: &Options, version: &str, log: &dyn Fn(&str)) -> Result<Meta, 
         }
         None => {
             let listed = store.listed()?;
-            if listed.is_empty() {
+            let Some(listing) = store.last_listing()?.filter(|_| !listed.is_empty()) else {
                 return Err(format!(
                     "The observation store {} holds no listing of the archive: run once with the archive; keeping the previous output",
                     store.path().display()
                 ));
-            }
+            };
             let names: Vec<String> = listed.into_iter().filter(|name| sampled(name)).collect();
             let observed = store.observed()?;
             let lacking = names.iter().filter(|name| !observed.contains(*name)).count();
@@ -324,7 +324,12 @@ fn run_as(options: &Options, version: &str, log: &dyn Fn(&str)) -> Result<Meta, 
                     names.len()
                 ));
             }
-            log(&format!("{} submission(s) to replay, as the archive was last listed", names.len()));
+            log(&format!(
+                "{} submission(s) to replay, as {} was listed at {}",
+                names.len(),
+                listing.archive,
+                iso_timestamp(listing.at_unix_millis)
+            ));
             names
         }
     };
@@ -338,12 +343,23 @@ fn run_as(options: &Options, version: &str, log: &dyn Fn(&str)) -> Result<Meta, 
     if let Err(error) = spill.remove() {
         log(&format!("WARNING: {error}. Remove it before the next run."));
     }
-    // A run with the archive that got this far has no more use for what older versions observed.
-    if written.is_ok() && options.archive.is_some() {
-        match store.remove_old_versions() {
-            Ok(versions) => versions
-                .iter()
-                .for_each(|version| log(&format!("Removed the observations of observer version {version}"))),
+    // What other observer versions observed goes once it is of no more use. Not after a run
+    // that failed: what it leaves is as it was.
+    if written.is_ok() {
+        let days = store::KEPT_UNUSED.as_secs() / 86_400;
+        match store.remove_unused() {
+            Ok(others) => {
+                for file in &others.removed {
+                    log(&format!("Removed {file} from the observation store: no run used it for {days} days"));
+                }
+                if others.kept > 0 {
+                    log(&format!(
+                        "The observation store keeps what {} other observer version(s) observed, {} MB: the one used last, and any a run used in the last {days} days",
+                        others.kept,
+                        others.kept_bytes / 1_000_000
+                    ));
+                }
+            }
             Err(error) => log(&format!("WARNING: {error}")),
         }
     }
@@ -614,7 +630,12 @@ mod tests {
         /// A run with a store of its own, which starts empty: everything is observed.
         fn run(&self, output: &Path, threads: usize) -> Result<Meta, String> {
             let store = TempDir::new("store");
-            let options = Options {
+            run(&self.run_keeping(&store, output, threads), &|_| {})
+        }
+
+        /// A run of this checkout that keeps what it observes in `store`.
+        fn run_keeping(&self, store: &TempDir, output: &Path, threads: usize) -> Options {
+            Options {
                 archive: Some(Archive::Directory(self.dir.0.clone())),
                 store: store.0.clone(),
                 output: output.to_owned(),
@@ -623,9 +644,25 @@ mod tests {
                 stats: false,
                 spill_dir: self.dir.0.join("spill"),
                 segment_bytes: crate::spilled::SEGMENT_BYTES,
-            };
-            run(&options, &|_| {})
+            }
         }
+
+        /// The file of the submission `key`.
+        fn path(&self, key: &str) -> PathBuf {
+            self.dir.0.join("submissions").join(key)
+        }
+    }
+
+    /// Runs, and gives what the run logged with its result.
+    fn run_logged(options: &Options) -> (Result<Meta, String>, Vec<String>) {
+        let lines = std::cell::RefCell::new(Vec::new());
+        let result = run(options, &|line| lines.borrow_mut().push(line.to_owned()));
+        (result, lines.into_inner())
+    }
+
+    /// Sets when `path` was last written.
+    fn set_written(path: &Path, time: SystemTime) {
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
     }
 
     fn read(path: &Path) -> String {
@@ -803,9 +840,22 @@ mod tests {
         assert_eq!((meta.submission_count, meta.session_count, meta.duplicate_sessions_skipped), (3, 3, 1));
     }
 
-    /// How many downloads it takes to read the index of a pack that no run has kept: its
-    /// header, its trailer and the index.
-    const INDEX_READS: usize = 3;
+    /// How many of the downloads after the first `before` read submissions, and which packs
+    /// the others, which read a pack's index, were of.
+    fn reads_since(bucket: &Arc<MemoryBucket>, before: usize) -> (usize, Vec<String>) {
+        let (mut submissions, mut indexes) = (0, std::collections::BTreeSet::new());
+        for (pack, range) in &bucket.downloads()[before..] {
+            let bytes = bucket.object(pack).expect("a pack that was downloaded");
+            let frames = trace_pack::pack::PackReader::open(&bytes).unwrap();
+            let holds = |entry: &trace_pack::pack::Entry| range.start <= entry.offset && entry.offset + entry.length <= range.end;
+            if frames.entries().iter().any(holds) {
+                submissions += 1;
+            } else {
+                indexes.insert(pack.clone());
+            }
+        }
+        (submissions, indexes.into_iter().collect())
+    }
 
     /// How many downloads listing `bucket` takes a run that kept no index of it.
     fn downloads_to_list(bucket: &Arc<MemoryBucket>) -> usize {
@@ -879,8 +929,14 @@ mod tests {
             archive: None,
             ..bucket_run(&bucket, &directory, 2)
         };
-        let third = run(&offline, &|_| {}).unwrap();
-        assert_eq!((counts(&third), output_files(&options.output)), (counts(&first), before));
+        let (third, log) = run_logged(&offline);
+        assert_eq!((counts(&third.unwrap()), output_files(&options.output)), (counts(&first), before));
+        // It says which archive it replays, and as of when.
+        let replayed = log.iter().find(|line| line.contains("to replay")).expect("what it replays");
+        assert!(
+            replayed.starts_with("3 submission(s) to replay, as bucket memory was listed at 20"),
+            "{replayed}"
+        );
     }
 
     #[test]
@@ -896,7 +952,7 @@ mod tests {
         run(&options, &|_| {}).unwrap();
 
         // The new pack's index and its one batch.
-        assert_eq!(bucket.downloads().len() - downloads, INDEX_READS + 1);
+        assert_eq!(reads_since(&bucket, downloads), (1, vec!["packs/2026/10/05/00-z.pack".to_owned()]));
         let quests = read(&options.output.join("foreverQuestTraces.lua"));
         // The copy stored before is the older one now.
         assert!(
@@ -920,7 +976,7 @@ mod tests {
         let meta = run(&options, &|_| {}).unwrap();
 
         // The index of the pack that was written again, and no submission.
-        assert_eq!(bucket.downloads().len() - downloads, INDEX_READS);
+        assert_eq!(reads_since(&bucket, downloads), (0, vec![NEWER_PACK.to_owned()]));
         let quests = read(&options.output.join("foreverQuestTraces.lua"));
         // The copy that was the older one is the session's only one now.
         assert!(
@@ -928,6 +984,16 @@ mod tests {
             "{quests}"
         );
         assert_eq!((meta.submission_count, meta.duplicate_sessions_skipped), (2, 0));
+        assert_eq!(output_files(&options.output), observed_anew(&bucket));
+
+        // Nor does a run without the archive replay it: the store still holds what was observed
+        // in it, and the listing no longer names it.
+        std::fs::remove_dir_all(&options.output).unwrap();
+        let offline = Options {
+            archive: None,
+            ..bucket_run(&bucket, &directory, 2)
+        };
+        run(&offline, &|_| {}).unwrap();
         assert_eq!(output_files(&options.output), observed_anew(&bucket));
     }
 
@@ -949,7 +1015,11 @@ mod tests {
         run(&options, &|_| {}).unwrap();
 
         // Its pack's index, and its frame alone: the one beside it is the one that was observed.
-        assert_eq!(bucket.downloads().len() - downloads, INDEX_READS + 1);
+        assert_eq!(reads_since(&bucket, downloads), (1, vec![NEWER_PACK.to_owned()]));
+        let (_, frame) = bucket.downloads().pop().expect("the frame");
+        let pack = bucket.object(NEWER_PACK).unwrap();
+        let entries = trace_pack::pack::PackReader::open(&pack).unwrap().entries().to_vec();
+        assert_eq!(frame, entries[0].offset..entries[0].offset + entries[0].length);
         assert!(read(&options.output.join("foreverQuestTraces.lua")).contains("Changed"));
         assert_eq!(output_files(&options.output), observed_anew(&bucket));
     }
@@ -966,10 +1036,10 @@ mod tests {
         let skipped = |meta: Meta| meta.skipped_files.into_iter().map(|file| file.name).collect::<Vec<_>>();
         assert_eq!(skipped(run(&options, &|_| {}).unwrap()), [broken]);
 
-        // Its pack is asked for again: the cause may have been the download.
+        // It is asked for again, and nothing else: the cause may be gone.
         let downloads = bucket.downloads().len();
         assert_eq!(skipped(run(&options, &|_| {}).unwrap()), [broken]);
-        assert_eq!(bucket.downloads().len() - downloads, 1);
+        assert_eq!(reads_since(&bucket, downloads), (1, vec![]));
 
         // Without the archive it is reported as it was.
         let offline = Options {
@@ -977,6 +1047,131 @@ mod tests {
             ..bucket_run(&bucket, &directory, 2)
         };
         assert_eq!(skipped(run(&offline, &|_| {}).unwrap()), [broken]);
+    }
+
+    /// A pack that was damaged where it is kept, and is whole again, lists the same submissions
+    /// with the same fingerprints: only reading them again tells.
+    #[test]
+    fn a_submission_of_a_pack_that_was_damaged_and_is_whole_again_is_read() {
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-damaged"));
+        let options = bucket_run(&bucket, &directory, 2);
+        let whole = bucket.object(NEWER_PACK).unwrap();
+        // A byte of its older submission's frame is another one.
+        let frame = trace_pack::pack::PackReader::open(&whole).unwrap().entries()[0].clone();
+        let mut damaged = whole.clone();
+        damaged[(frame.offset + frame.length / 2) as usize] ^= 0xff;
+        bucket.put(NEWER_PACK, damaged);
+        let skipped = |meta: Meta| meta.skipped_files.into_iter().map(|file| file.name).collect::<Vec<_>>();
+        assert_eq!(skipped(run(&options, &|_| {}).unwrap()), [frame.name.as_str()]);
+
+        bucket.put(NEWER_PACK, whole);
+        let downloads = bucket.downloads().len();
+        assert_eq!(skipped(run(&options, &|_| {}).unwrap()), Vec::<String>::new());
+        // Its pack's index, and its frame alone.
+        assert_eq!(reads_since(&bucket, downloads), (1, vec![NEWER_PACK.to_owned()]));
+        assert_eq!(output_files(&options.output), observed_anew(&bucket));
+    }
+
+    /// A file's fingerprint is its size and when it was written, which do not tell whether a
+    /// reading of it that failed would fail again.
+    #[test]
+    fn a_file_that_could_not_be_read_is_read_again_by_the_next_run() {
+        let checkout = Checkout::new();
+        let (store, output) = (TempDir::new("store"), TempDir::new("output"));
+        let options = checkout.run_keeping(&store, &output.0, 2);
+        let (misread, other) = ("2026-10/2026-10-02_000000Z_misread.json", "2026-10/2026-10-01_000000Z_other.json");
+        checkout
+            .submission(misread, &export_string(&[titled_session(100.0, 96659, "Read At Last")]))
+            .submission(other, &export_string(&[titled_session(200.0, 96660, "Other")]));
+        let (whole, written) = (
+            std::fs::read(checkout.path(misread)).unwrap(),
+            std::fs::metadata(checkout.path(misread)).unwrap().modified().unwrap(),
+        );
+        let skipped = |meta: Meta| meta.skipped_files.into_iter().map(|file| file.name).collect::<Vec<_>>();
+
+        // As a reading that fails gives it: nothing of it, in a file of its size and time.
+        std::fs::write(checkout.path(misread), vec![b' '; whole.len()]).unwrap();
+        set_written(&checkout.path(misread), written);
+        assert_eq!(skipped(run(&options, &|_| {}).unwrap()), [misread]);
+
+        // It reads now, and neither its size nor its time say so.
+        std::fs::write(checkout.path(misread), &whole).unwrap();
+        set_written(&checkout.path(misread), written);
+        let (meta, log) = run_logged(&options);
+        assert_eq!(skipped(meta.unwrap()), Vec::<String>::new());
+        assert!(log.contains(&"1 submission(s) already observed, 1 to observe".to_owned()), "{log:?}");
+        assert!(read(&output.0.join("foreverQuestTraces.lua")).contains("Read At Last"));
+    }
+
+    #[test]
+    fn a_checkout_run_again_observes_only_the_files_that_were_written_since() {
+        let checkout = Checkout::new();
+        let (store, output) = (TempDir::new("store"), TempDir::new("output"));
+        let options = checkout.run_keeping(&store, &output.0, 2);
+        let (older, newer) = ("2026-10/2026-10-01_000000Z_s1.json", "2026-10/2026-10-02_000000Z_s2.json");
+        checkout
+            .submission(older, &export_string(&[titled_session(100.0, 96659, "Title")]))
+            .submission(newer, &export_string(&[titled_session(200.0, 96660, "Other")]));
+        let observed = || {
+            let (meta, log) = run_logged(&options);
+            meta.unwrap();
+            log.into_iter().find(|line| line.ends_with("to observe")).expect("what the run was to observe")
+        };
+        assert_eq!(observed(), "0 submission(s) already observed, 2 to observe");
+        assert_eq!(observed(), "2 submission(s) already observed, 0 to observe");
+
+        // One of them written again. File times are coarse on some disks: a minute later.
+        let written = std::fs::metadata(checkout.path(older)).unwrap().modified().unwrap();
+        checkout.submission(older, &export_string(&[titled_session(100.0, 96659, "Title Now")]));
+        set_written(&checkout.path(older), written + std::time::Duration::from_secs(60));
+        assert_eq!(observed(), "1 submission(s) already observed, 1 to observe");
+        let quests = read(&output.0.join("foreverQuestTraces.lua"));
+        assert!(quests.contains("Title Now") && quests.contains("Other"), "{quests}");
+    }
+
+    /// Eight submissions, each in a pack of its own, so that each is a download of its own.
+    #[test]
+    fn a_sample_is_observed_alone_and_the_rest_by_the_run_that_asks_for_all() {
+        let (bucket, directory) = (Arc::new(MemoryBucket::new()), TempDir::new("bucket-sample"));
+        let keys: Vec<String> = (1..=8).map(|day| format!("2026-10/2026-10-{day:02}_000000Z_s{day}.json")).collect();
+        for (day, key) in (1..=8).zip(&keys) {
+            let export = export_string(&[titled_session(100.0 * f64::from(day), 96660 + i64::from(day), &format!("Title {day}"))]);
+            bucket.put(&format!("packs/2026/10/{day:02}/00-p.pack"), pack_of(&[(key, export)]));
+        }
+        let sampled = keys.iter().filter(|key| in_sample(key, 50.0)).count();
+        assert!((1..8).contains(&sampled), "half of them is neither none nor all: {sampled}");
+        let all = bucket_run(&bucket, &directory, 2);
+        let half = Options {
+            sample_percent: Some(50.0),
+            ..bucket_run(&bucket, &directory, 2)
+        };
+        let without_the_archive = |sample_percent| Options {
+            archive: None,
+            sample_percent,
+            ..bucket_run(&bucket, &directory, 2)
+        };
+
+        // Only the sample is read.
+        let downloads = bucket.downloads().len();
+        let meta = run(&half, &|_| {}).unwrap();
+        assert_eq!((meta.submission_count, reads_since(&bucket, downloads).0), (sampled, sampled));
+        let of_the_sample = output_files(&half.output);
+
+        // Without the archive the same sample replays, and the whole listing does not.
+        let error = run(&without_the_archive(None), &|_| {}).unwrap_err();
+        assert!(error.contains(&format!("lacks {} of the 8 submission(s) to replay", 8 - sampled)), "{error}");
+        run(&without_the_archive(Some(50.0)), &|_| {}).unwrap();
+        assert_eq!(output_files(&half.output), of_the_sample);
+
+        // All of it: what the sample left out is read, and nothing else.
+        let downloads = bucket.downloads().len();
+        let meta = run(&all, &|_| {}).unwrap();
+        assert_eq!((meta.submission_count, reads_since(&bucket, downloads)), (8, (8 - sampled, vec![])));
+        assert_eq!(output_files(&all.output), observed_anew(&bucket));
+
+        // The sample again, of a store that holds more than it.
+        run(&without_the_archive(Some(50.0)), &|_| {}).unwrap();
+        assert_eq!(output_files(&half.output), of_the_sample);
     }
 
     #[test]
@@ -998,6 +1193,19 @@ mod tests {
         assert!(!directory.0.join("output").exists());
     }
 
+    /// The files of the store of observer `version` in `store`.
+    fn store_files(store: &Path, version: &str) -> Vec<PathBuf> {
+        let files = std::fs::read_dir(store).unwrap().map(|entry| entry.unwrap().path());
+        files.filter(|path| path.file_name().unwrap().to_string_lossy().contains(version)).collect()
+    }
+
+    /// Makes the store of observer `version` one that a run last used `days` ago.
+    fn last_used(store: &Path, version: &str, days: u64) {
+        for file in store_files(store, version) {
+            set_written(&file, SystemTime::now() - std::time::Duration::from_secs(days * 86_400));
+        }
+    }
+
     #[test]
     fn another_observer_version_observes_everything_again_and_keeps_the_last_ones_store() {
         let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-versions"));
@@ -1005,6 +1213,8 @@ mod tests {
         let versions = ["00000000000000aa", "00000000000000bb"];
         run_as(&options, versions[0], &|_| {}).unwrap();
         let before = output_files(&options.output);
+        // Months on a change to an observer do not cost the store to go back to.
+        last_used(&options.store, versions[0], 90);
 
         let downloads = bucket.downloads().len();
         run_as(&options, versions[1], &|_| {}).unwrap();
@@ -1016,6 +1226,57 @@ mod tests {
         let downloads = bucket.downloads().len();
         run_as(&options, versions[0], &|_| {}).unwrap();
         assert_eq!(bucket.downloads().len() - downloads, 0);
+    }
+
+    #[test]
+    fn a_run_that_wrote_its_output_removes_the_stores_of_no_more_use_and_says_what_it_keeps() {
+        let (bucket, directory) = (bucket_of_two_packs(), TempDir::new("bucket-tidy"));
+        let options = bucket_run(&bucket, &directory, 2);
+        let versions = ["00000000000000aa", "00000000000000bb", "00000000000000cc"];
+        run_as(&options, versions[0], &|_| {}).unwrap();
+        run_as(&options, versions[1], &|_| {}).unwrap();
+        last_used(&options.store, versions[0], 30);
+        last_used(&options.store, versions[1], 20);
+        let kept = |version: &str| {
+            store_files(&options.store, version)
+                .iter()
+                .any(|file| file.extension().is_some_and(|ending| ending == "sqlite3"))
+        };
+
+        // A run that cannot write its output leaves the store as it was.
+        std::fs::write(directory.0.join("a file"), b"in the way").unwrap();
+        let nowhere = Options {
+            output: directory.0.join("a file/output"),
+            ..bucket_run(&bucket, &directory, 2)
+        };
+        let error = run_as(&nowhere, versions[2], &|_| {}).unwrap_err();
+        assert!(error.starts_with("Writing "), "{error}");
+        assert!(kept(versions[0]) && kept(versions[1]));
+        // That run observed with the third version and used its store: the others are as old
+        // as they were.
+        last_used(&options.store, versions[0], 30);
+        last_used(&options.store, versions[1], 20);
+
+        let log = std::cell::RefCell::new(Vec::new());
+        run_as(&options, versions[2], &|line| log.borrow_mut().push(line.to_owned())).unwrap();
+        let log = log.into_inner();
+        // The one used last before this run stays, the older one goes, and the run says both.
+        assert!(!kept(versions[0]) && kept(versions[1]));
+        let said = |start: &str, end: &str| log.iter().any(|line| line.starts_with(start) && line.ends_with(end));
+        assert!(
+            said(
+                "Removed observations-",
+                "00000000000000aa.sqlite3 from the observation store: no run used it for 14 days"
+            ),
+            "{log:?}"
+        );
+        assert!(
+            said(
+                "The observation store keeps what 1 other observer version(s) observed, ",
+                " in the last 14 days"
+            ),
+            "{log:?}"
+        );
     }
 
     #[test]

@@ -81,8 +81,12 @@ scripts/
 
 `--offline` is steps 3 and 4 over the listing the store kept. A store entry is used while its
 submission is listed with the fingerprint the entry was observed from, and the store's file is
-that of the observer version: a hash of `corrections-observe` and `trace-data`, the code that
-decides what is observed, without tests and comments (`corrections-observe/build/`).
+that of the observer version: a hash of `corrections-observe`, `trace-data` and `spill`, the
+code that decides what is observed and how it is written, as tokens without tests and comments
+(`corrections-observe/build/`). It does not see the toolchain or the dependencies from
+crates.io. Reading the packs is not part of it either: what a frame reads as is compared with
+the checksums the pack's index lists for it, which are its fingerprint, and a frame that reads
+as something else is a submission that could not be read (`trace-pack/src/source.rs`).
 
 ## Behaviour that must match the TypeScript tool exactly
 
