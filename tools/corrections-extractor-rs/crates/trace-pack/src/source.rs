@@ -36,13 +36,18 @@ pub struct StoredSubmission {
 #[derive(Clone, Debug)]
 enum Location {
     File(PathBuf),
-    /// One frame of a pack.
+    /// One frame of a pack, and the fingerprint of what it holds.
     Frame {
         pack: Arc<Pack>,
         offset: u64,
         length: u64,
+        content: Fingerprint,
     },
 }
+
+/// What a submission holds, in 32 bytes: it changes when the submission does. See
+/// [`StoredSubmission::fingerprint`].
+pub type Fingerprint = [u8; 32];
 
 /// One pack, on disk or in a bucket.
 enum Pack {
@@ -168,12 +173,13 @@ fn submissions_of(packs: Vec<(u64, Pack)>) -> io::Result<Vec<StoredSubmission>> 
             Ok(entries
                 .into_iter()
                 .map(|entry| StoredSubmission {
-                    key: entry.name,
                     location: Location::Frame {
                         pack: pack.clone(),
                         offset: entry.offset,
                         length: entry.length,
+                        content: content_of(&entry),
                     },
+                    key: entry.name,
                 })
                 .collect::<Vec<_>>())
         })
@@ -184,6 +190,22 @@ fn submissions_of(packs: Vec<(u64, Pack)>) -> io::Result<Vec<StoredSubmission>> 
     let mut submissions: Vec<StoredSubmission> = listed.into_iter().flatten().filter(|stored| seen.insert(stored.key.clone())).collect();
     submissions.sort_by(|a, b| b.key.cmp(&a.key));
     Ok(submissions)
+}
+
+/// The fingerprint of a pack's submission, from its index entry: the ids a reader takes from
+/// the file, and the checksum of each export as a reader gets it. Where the frame lies and how
+/// it is encoded are not part of it: a pack written again holds the same submissions.
+fn content_of(entry: &pack::Entry) -> Fingerprint {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for text in [&entry.submission_id, &entry.contributor_id, &entry.received_at] {
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text.as_bytes());
+    }
+    for (_, export) in &entry.exports {
+        hash.update(export);
+    }
+    hash.finalize().into()
 }
 
 /// Links are followed, so that packs on several disks can be read as one directory. A link
@@ -226,7 +248,7 @@ fn batches_of(listing: &[StoredSubmission], most_bytes: u64) -> Vec<Range<usize>
     let mut open: Option<(usize, &Arc<Pack>, Range<u64>)> = None;
     for (index, stored) in listing.iter().enumerate() {
         let frame = match &stored.location {
-            Location::Frame { pack, offset, length } => Some((pack, *offset..*offset + *length)),
+            Location::Frame { pack, offset, length, .. } => Some((pack, *offset..*offset + *length)),
             Location::File(_) => None,
         };
         if let (Some((_, pack, span)), Some((frame_pack, frame))) = (&mut open, &frame) {
@@ -258,7 +280,7 @@ fn batches_of(listing: &[StoredSubmission], most_bytes: u64) -> Vec<Range<usize>
 /// pack, every submission of the batch, as they are read together.
 pub fn fetch(batch: &[StoredSubmission]) -> io::Result<Fetched<'_>> {
     let frames = batch.iter().map(|stored| match &stored.location {
-        Location::Frame { pack, offset, length } => Some((pack, *offset..*offset + *length)),
+        Location::Frame { pack, offset, length, .. } => Some((pack, *offset..*offset + *length)),
         Location::File(_) => None,
     });
     let frames: Vec<(&Arc<Pack>, Range<u64>)> = frames.flatten().collect();
@@ -302,7 +324,7 @@ pub struct Fetched<'b> {
 impl Fetched<'_> {
     /// The frame of the batch's submission `index`, with its pack's name for messages.
     fn frame(&self, index: usize) -> Option<(String, Result<&[u8], String>)> {
-        let Location::Frame { pack, offset, length } = &self.batch[index].location else {
+        let Location::Frame { pack, offset, length, .. } = &self.batch[index].location else {
             return None;
         };
         let (start, bytes) = self.frames.as_ref().expect("a batch of frames was read");
@@ -352,6 +374,26 @@ impl StoredSubmission {
     /// The id in the submission's name: what a reader falls back on when the file names none.
     pub fn id_in_name(&self) -> String {
         submission_id_from_path(Path::new(&self.key))
+    }
+
+    /// What tells a tool that the submission is still the one it read before, without reading
+    /// it. For one in a pack it is taken from the pack's index, and stays the same when the
+    /// pack is written again or lies elsewhere. For a file it is its size and the time it was
+    /// last written. None for a file that cannot be looked at.
+    pub fn fingerprint(&self) -> Option<Fingerprint> {
+        use sha2::{Digest, Sha256};
+        match &self.location {
+            Location::Frame { content, .. } => Some(*content),
+            Location::File(path) => {
+                let file = std::fs::metadata(path).ok()?;
+                let written = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+                let mut hash = Sha256::new();
+                hash.update(b"file");
+                hash.update(file.len().to_le_bytes());
+                hash.update(written.as_nanos().to_le_bytes());
+                Some(hash.finalize().into())
+            }
+        }
     }
 
     /// The submission's file: read, or for one in a pack written back ([`Record::to_file`]).
@@ -632,6 +674,7 @@ mod tests {
                 pack: pack.clone(),
                 offset,
                 length: 100,
+                content: [0; 32],
             },
         };
         let (one, other) = (Arc::new(Pack::Local("one.pack".into())), Arc::new(Pack::Local("other.pack".into())));
@@ -699,6 +742,7 @@ mod tests {
                 pack: pack.clone(),
                 offset: *offset,
                 length: 0,
+                content: [0; 32],
             },
         };
         let downloads = bucket.downloads().len();
@@ -752,6 +796,57 @@ mod tests {
             }
         }
         assert!(read > 3, "{read} submissions in three batches: neighbouring frames come together");
+    }
+
+    #[test]
+    fn a_submission_keeps_its_fingerprint_wherever_its_pack_is_and_loses_it_when_it_changes() {
+        let scratch = Scratchpad::new("fingerprints");
+        let (_, packed) = both(&scratch);
+        let (bucket, _, in_one_pack) = in_one_remote_pack();
+        let fingerprints = |listed: &[StoredSubmission]| {
+            listed
+                .iter()
+                .map(|stored| (stored.key.clone(), stored.fingerprint().expect("a frame has one")))
+                .collect::<Vec<_>>()
+        };
+
+        // Two packs on disk, one pack in a bucket: the same submissions.
+        let known = fingerprints(&list(&packed).unwrap());
+        assert_eq!(fingerprints(&in_one_pack), known);
+        // Each is its own.
+        let distinct: HashSet<&Fingerprint> = known.iter().map(|(_, fingerprint)| fingerprint).collect();
+        assert_eq!(distinct.len(), 3);
+
+        // The oldest submission with another export under its name.
+        let mut changed = submissions();
+        changed[0].1 = file(&export_string(&trace(8.5)));
+        let (pack, _) = pack_of(&changed, &options());
+        bucket.put("packs/2026/12/01/00-x.pack", pack);
+        let now = fingerprints(&list_remote(bucket).unwrap());
+        assert_eq!(now[..2], known[..2]);
+        assert_ne!(now[2], known[2]);
+    }
+
+    #[test]
+    fn a_file_keeps_its_fingerprint_until_it_is_written_again() {
+        let scratch = Scratchpad::new("file-fingerprints");
+        let (checkout, _) = both(&scratch);
+        let fingerprints = || list(&checkout).unwrap().iter().map(StoredSubmission::fingerprint).collect::<Vec<_>>();
+        let before = fingerprints();
+        assert!(before.iter().all(Option::is_some));
+        assert_eq!(fingerprints(), before);
+
+        // The oldest one, longer by a byte.
+        let (name, mut bytes) = submissions().swap_remove(0);
+        bytes.push(b'\n');
+        scratch.write(&format!("checkout/submissions/{name}"), &bytes);
+        let after = fingerprints();
+        assert_eq!(after[..2], before[..2]);
+        assert_ne!(after[2], before[2]);
+
+        // A file that is gone has none.
+        let gone = StoredSubmission::file(name.to_owned(), scratch.0.join("nowhere.json"));
+        assert_eq!(gone.fingerprint(), None);
     }
 
     #[test]
