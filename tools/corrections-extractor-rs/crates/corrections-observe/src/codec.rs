@@ -335,7 +335,6 @@ mod tests {
         let bytes = written.to_bytes();
         let read = ObservedSubmission::from_bytes(&bytes).unwrap();
 
-        // Every bit as written: a quest level of -0 observed at a time that is no number.
         assert_eq!(read.to_bytes(), bytes);
         assert_eq!((read.export_count, &read.dropped_exports, &read.error), (2, &written.dropped_exports, &None));
         let sessions: Vec<_> = read
@@ -353,6 +352,12 @@ mod tests {
             (title.entity_id, title.value.as_str(), title.count, title.latest_t),
             (96659, "The Title", 2, 4.0)
         );
+        // A level of -0 observed at a time that is no number: neither is the 0 it compares equal
+        // to, nor a time, once read back.
+        let level = &staged.quest_level.groups[0];
+        assert!(level.value.0 == 0.0 && level.value.0.is_sign_negative(), "{:?}", level.value);
+        let times = [level.first_t, level.max_t, level.latest_t];
+        assert!(times.iter().all(|t| t.is_nan()), "{times:?}");
         assert_eq!(staged.objectives_text.groups[0].value, ["Kill", "", "Ü"]);
         assert_eq!(staged.objectives[0].value[0].name, "Mob");
         assert_eq!((staged.npc_spawns[0].value.x, staged.npc_spawns[0].value.token), (45.5, SpawnToken::Target));
