@@ -10,6 +10,7 @@ The trace archive is moving from one JSON file per submission to **packs**: many
 | `corrections-extractor-rs` | `corrections` | The corrections extractor; reads a checkout or packs | [README](README.md) |
 | `relations` and `scripts/relations.sh` | `relations` | The quest relations pipeline; reads a checkout or packs | [README](crates/relations/README.md) |
 | `trace-pack build`, `verify`, `list` | `trace-pack` | Builds packs from a checkout, checks packs against it, prints a pack's index | [FORMAT.md](crates/trace-pack/FORMAT.md) |
+| `trace-pack unpack` | `trace-pack` | Writes submissions back as JSON files: chosen by id, a sample, or all | [below](#extract-submissions), and `trace-pack` without arguments |
 
 Build them all with `cargo build --release` in this directory. The binaries are in `target/release/`.
 
@@ -71,6 +72,21 @@ BIN=target/release/trace-compactor OUT=PACKS ALSO_PACKED=OTHER_PACKS RCLONE_CONF
 target/release/corrections-extractor-rs --trace-data PACKS --output OUT
 QUESTIEDB_DIR=QUESTIEDB TRACE_DATA_DIR=PACKS scripts/relations.sh
 ```
+
+## Extract submissions
+
+`trace-pack unpack` writes submissions back as JSON files, `OUT/submissions/<yyyy-mm>/<file>.json`, for a tool that reads files only. Each reads as the submission does from its pack, `tp` rounded where the pack rounded it. To extract a few by their submission id:
+
+```sh
+target/release/trace-pack unpack --trace-data PACKS --out OUT --id ID --id ID
+target/release/trace-pack unpack --trace-data PACKS --out OUT --ids FILE   # one id per line
+```
+
+- The id is the one the extractors read: the file's `id`, else the one in its name. In the archive the two are the same (all 667,424 submissions on 2026-12-07), so a file is named `<time received>_<id>.json`.
+- Only the indexes of the packs are read to find them, which takes about a second for the whole archive, and only the frames of the chosen submissions are decompressed.
+- An id that is in no pack is an error that names it, and nothing is written.
+- A run can be repeated into the same `OUT` to add to it. A file that is there with the same bytes is left as it is, and one with other bytes is an error: a file is never replaced.
+- `--sample PERCENT` writes the extractors' `EXTRACT_SAMPLE` of that size instead, and `--only PREFIX` the submissions whose key starts with it. Without any of these, it writes every submission.
 
 ## Check packs
 

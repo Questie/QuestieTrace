@@ -4,6 +4,7 @@ pub mod pack;
 pub mod record;
 pub mod remote;
 pub mod source;
+pub mod unpack;
 pub mod values;
 pub mod verify;
 pub mod wire;

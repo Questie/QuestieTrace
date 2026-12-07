@@ -15,6 +15,7 @@ use crate::pack::{self, record_of};
 use crate::record::Record;
 use crate::remote::{ReadBucket, PACKS};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -41,6 +42,8 @@ enum Location {
         pack: Arc<Pack>,
         offset: u64,
         length: u64,
+        /// The submission's id, as the pack's index gives it.
+        submission_id: String,
     },
 }
 
@@ -173,6 +176,7 @@ fn submissions_of(packs: Vec<(u64, Pack)>) -> io::Result<Vec<StoredSubmission>> 
                         pack: pack.clone(),
                         offset: entry.offset,
                         length: entry.length,
+                        submission_id: entry.submission_id,
                     },
                 })
                 .collect::<Vec<_>>())
@@ -226,7 +230,7 @@ fn batches_of(listing: &[StoredSubmission], most_bytes: u64) -> Vec<Range<usize>
     let mut open: Option<(usize, &Arc<Pack>, Range<u64>)> = None;
     for (index, stored) in listing.iter().enumerate() {
         let frame = match &stored.location {
-            Location::Frame { pack, offset, length } => Some((pack, *offset..*offset + *length)),
+            Location::Frame { pack, offset, length, .. } => Some((pack, *offset..*offset + *length)),
             Location::File(_) => None,
         };
         if let (Some((_, pack, span)), Some((frame_pack, frame))) = (&mut open, &frame) {
@@ -258,7 +262,7 @@ fn batches_of(listing: &[StoredSubmission], most_bytes: u64) -> Vec<Range<usize>
 /// pack, every submission of the batch, as they are read together.
 pub fn fetch(batch: &[StoredSubmission]) -> io::Result<Fetched<'_>> {
     let frames = batch.iter().map(|stored| match &stored.location {
-        Location::Frame { pack, offset, length } => Some((pack, *offset..*offset + *length)),
+        Location::Frame { pack, offset, length, .. } => Some((pack, *offset..*offset + *length)),
         Location::File(_) => None,
     });
     let frames: Vec<(&Arc<Pack>, Range<u64>)> = frames.flatten().collect();
@@ -302,7 +306,7 @@ pub struct Fetched<'b> {
 impl Fetched<'_> {
     /// The frame of the batch's submission `index`, with its pack's name for messages.
     fn frame(&self, index: usize) -> Option<(String, Result<&[u8], String>)> {
-        let Location::Frame { pack, offset, length } = &self.batch[index].location else {
+        let Location::Frame { pack, offset, length, .. } = &self.batch[index].location else {
             return None;
         };
         let (start, bytes) = self.frames.as_ref().expect("a batch of frames was read");
@@ -354,6 +358,17 @@ impl StoredSubmission {
         submission_id_from_path(Path::new(&self.key))
     }
 
+    /// The submission's id, known without reading the submission. For one in a pack it is the
+    /// id its index gives, which is read as the extractors read it: the file's `id`, else the
+    /// id in its name. For a file it is the id in its name, which is what trace-data names its
+    /// files by: the `id` in the file is only known by reading it.
+    pub fn submission_id(&self) -> Cow<'_, str> {
+        match &self.location {
+            Location::Frame { submission_id, .. } => Cow::Borrowed(submission_id),
+            Location::File(_) => Cow::Owned(self.id_in_name()),
+        }
+    }
+
     /// The submission's file: read, or for one in a pack written back ([`Record::to_file`]).
     pub fn file_bytes(&self) -> Result<Vec<u8>, String> {
         let fetched = fetch(std::slice::from_ref(self)).map_err(|error| error.to_string())?;
@@ -381,7 +396,7 @@ impl StoredSubmission {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pack::tests::{export_string, file, options, pack_of, read, trace};
     use crate::pack::PackReader;
@@ -389,17 +404,17 @@ mod tests {
     use crate::remote::MemoryBucket;
 
     /// A directory under the system's temporary one, removed when the test ends.
-    struct Scratchpad(PathBuf);
+    pub(crate) struct Scratchpad(pub(crate) PathBuf);
 
     impl Scratchpad {
-        fn new(test: &str) -> Self {
+        pub(crate) fn new(test: &str) -> Self {
             let path = std::env::temp_dir().join(format!("trace-pack-source-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
             Scratchpad(path)
         }
 
-        fn write(&self, relative: &str, bytes: &[u8]) -> PathBuf {
+        pub(crate) fn write(&self, relative: &str, bytes: &[u8]) -> PathBuf {
             let path = self.0.join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, bytes).unwrap();
@@ -632,6 +647,7 @@ mod tests {
                 pack: pack.clone(),
                 offset,
                 length: 100,
+                submission_id: offset.to_string(),
             },
         };
         let (one, other) = (Arc::new(Pack::Local("one.pack".into())), Arc::new(Pack::Local("other.pack".into())));
@@ -699,6 +715,7 @@ mod tests {
                 pack: pack.clone(),
                 offset: *offset,
                 length: 0,
+                submission_id: listed[0].submission_id().into_owned(),
             },
         };
         let downloads = bucket.downloads().len();
