@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use trace_data::source::{in_sample, list_submissions, SubmissionFile};
@@ -22,6 +22,7 @@ usage:
                     [--exact] [--exact-tp | --tp-schema N,N,...]
   trace-pack verify --trace-data DIR --packs DIR [--only PREFIX] [--exact-tp | --tp-schema N,N,...]
   trace-pack list   PACK
+  trace-pack list   --trace-data DIR
   trace-pack unpack --trace-data DIR --out DIR [--only PREFIX] [--sample PERCENT]
                     [--id ID]... [--ids FILE]
 
@@ -37,7 +38,11 @@ build   writes DIR/packs/YYYY/MM/DD/HH-1.pack, one per hour received. It never
 verify  compares every submission in the packs under DIR with its file, and requires every
         submission of the checkout (or of --only) to be in exactly one pack.
         --exact-tp, --tp-schema ...  what the packs were built with; tp rounded elsewhere fails
-list    prints a pack's index.
+list    prints a pack's index. With --trace-data, every submission of DIR (packs/ or a
+        checkout) once, in key order, one line each: key, submission id, contributor id and
+        when it was received, separated by tabs. Only the packs' indexes are read. For a
+        checkout the id is the one in the file's name, and the last two are empty: files
+        are not opened.
 unpack  writes the submissions of DIR (packs/ or a checkout, as the extractors' TRACE_DATA_DIR)
         to OUT/submissions/<key>, a checkout the TypeScript extractor can read. Each file reads
         as the submission does from its pack: tp rounded where the pack rounded it. It never
@@ -57,7 +62,10 @@ fn main() -> Result<()> {
     match arguments.first().map(String::as_str) {
         Some("build") => build(&Arguments::parse(&arguments[1..])?),
         Some("verify") => verify(&Arguments::parse(&arguments[1..])?),
-        Some("list") => list(arguments.get(1).context(USAGE)?.as_ref()),
+        Some("list") => match arguments.get(1).map(String::as_str) {
+            Some("--trace-data") => list_all(&Arguments::parse(&arguments[1..])?),
+            pack => list(pack.context(USAGE)?.as_ref()),
+        },
         Some("unpack") => unpack(&Arguments::parse(&arguments[1..])?),
         _ => bail!(USAGE),
     }
@@ -375,6 +383,19 @@ fn list(path: &Path) -> Result<()> {
             encodings.join(",")
         );
     }
+    Ok(())
+}
+
+fn list_all(arguments: &Arguments) -> Result<()> {
+    let from = arguments.trace_data.as_deref().context(USAGE)?;
+    let mut listing = trace_pack::source::list(from).with_context(|| format!("listing {}", from.display()))?;
+    listing.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    for stored in &listing {
+        let (contributor_id, received_at) = (stored.contributor_id().unwrap_or_default(), stored.received_at().unwrap_or_default());
+        writeln!(out, "{}\t{}\t{contributor_id}\t{received_at}", stored.key, stored.submission_id())?;
+    }
+    out.flush()?;
     Ok(())
 }
 

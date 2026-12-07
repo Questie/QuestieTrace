@@ -9,7 +9,7 @@ The trace archive is moving from one JSON file per submission to **packs**: many
 | `trace-compactor run` | `trace-compactor` | The hourly compactor on the server: packs the archive bucket's `loose/` and answers removal requests | [README](crates/trace-compactor/README.md) |
 | `corrections-extractor-rs` | `corrections` | The corrections extractor; reads a checkout or packs | [README](README.md) |
 | `relations` and `scripts/relations.sh` | `relations` | The quest relations pipeline; reads a checkout or packs | [README](crates/relations/README.md) |
-| `trace-pack build`, `verify`, `list` | `trace-pack` | Builds packs from a checkout, checks packs against it, prints a pack's index | [FORMAT.md](crates/trace-pack/FORMAT.md) |
+| `trace-pack build`, `verify`, `list` | `trace-pack` | Builds packs from a checkout, checks packs against it, prints a pack's index or what the indexes say of every submission | [FORMAT.md](crates/trace-pack/FORMAT.md) |
 | `trace-pack unpack` | `trace-pack` | Writes submissions back as JSON files: chosen by id, a sample, or all | [below](#extract-submissions), and `trace-pack` without arguments |
 
 Build them all with `cargo build --release` in this directory. The binaries are in `target/release/`.
@@ -88,6 +88,14 @@ target/release/trace-pack unpack --trace-data PACKS --out OUT --ids FILE   # one
 - A run can be repeated into the same `OUT` to add to it. A file that is there with the same bytes is left as it is, and one with other bytes is an error: a file is never replaced.
 - `--sample PERCENT` writes the extractors' `EXTRACT_SAMPLE` of that size instead, and `--only PREFIX` the submissions whose key starts with it. Without any of these, it writes every submission.
 
+To choose which to extract, list every submission with its ids and the time it was received:
+
+```sh
+target/release/trace-pack list --trace-data PACKS >index.tsv
+```
+
+One line per submission, in key order, without a header: key, submission id, contributor id and `received_at`, separated by tabs. A submission in two packs is listed once. Only the indexes are read: the archive's 667,424 lines take about 1.3 s. For a checkout the id is the one in the file name and the other two are empty, as its files are not opened.
+
 ## Check packs
 
 | Check | Command |
@@ -97,7 +105,7 @@ target/release/trace-pack unpack --trace-data PACKS --out OUT --ids FILE   # one
 | Each pack is the file it was written as: its MD5 is the name after the hour | `md5sum PACK`, against `HH-<md5>.pack` |
 | Nothing of the old bucket is missing | a run of `trace-compactor backfill` without `--only` packs nothing and reports nothing gone |
 
-`trace-pack list` reads the whole pack. Anything that only needs the names reads the index alone: the pack's last 24 bytes say where it is.
+`trace-pack list PACK` reads the whole pack. Anything that only needs the names reads the index alone: the pack's last 24 bytes say where it is.
 
 ## Upload packs
 
