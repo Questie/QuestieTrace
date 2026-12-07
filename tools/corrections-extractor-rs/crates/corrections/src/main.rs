@@ -42,7 +42,7 @@ observed in the store, and makes its output of the store.
   --offline          read no archive: make the output again of what the store holds, as the
                      archive was last listed. For a change to a merge or a writer
   --store DIR        the observation store: where what is observed is kept between runs
-                     (default: $TRACE_STORE_DIR, or observation-store). About 13 GB for the whole
+                     (default: $TRACE_STORE_DIR, or observation-store). About 14 GB for the whole
                      archive. A change to what is observed starts it anew
   --output DIR       where the modules go (default: output, or output/sample-<PERCENT>)
   --sample PERCENT   only this percentage of submissions, the same ones every run
