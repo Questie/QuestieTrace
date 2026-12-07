@@ -136,6 +136,24 @@ impl Record {
         }
     }
 
+    /// [`Self::submission`], and the SHA-256 of each export as it was read: what the pack's
+    /// index lists for the record. For a file kept whole it is that of the file.
+    pub fn read(&self, inflater: &mut Inflater) -> Result<(Submission, Vec<[u8; 32]>), String> {
+        use sha2::{Digest, Sha256};
+        let fallback_id = submission_id_from_path(Path::new(self.name()));
+        match self {
+            Record::File { bytes, .. } => Ok((Submission::from_json(bytes, fallback_id, inflater), vec![Sha256::digest(bytes).into()])),
+            Record::Exports { head, tail, exports, .. } => {
+                let exports: Vec<Vec<u8>> = exports.iter().map(|export| export.cbor().map(Cow::into_owned)).collect::<Result<_, _>>()?;
+                let digests = exports.iter().map(|cbor| Sha256::digest(cbor).into()).collect();
+                Ok((
+                    Submission::from_inflated(&[head.as_slice(), tail.as_slice()].concat(), fallback_id, exports),
+                    digests,
+                ))
+            }
+        }
+    }
+
     /// The submission for the extractors, as `Submission::read` gives it for the file.
     pub fn submission(&self, inflater: &mut Inflater) -> Result<Submission, String> {
         let fallback_id = submission_id_from_path(Path::new(self.name()));

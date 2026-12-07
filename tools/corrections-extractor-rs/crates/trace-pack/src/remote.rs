@@ -492,6 +492,11 @@ impl MemoryBucket {
         self.objects.lock().expect("no holder panics").insert(key.to_owned(), bytes);
     }
 
+    /// What is stored under `key`.
+    pub fn object(&self, key: &str) -> Option<Vec<u8>> {
+        self.objects.lock().expect("no holder panics").get(key).cloned()
+    }
+
     /// Every range downloaded so far, in order.
     pub fn downloads(&self) -> Vec<(String, Range<u64>)> {
         self.downloads.lock().expect("no holder panics").clone()

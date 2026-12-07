@@ -177,12 +177,18 @@ pub fn list_remote(bucket: Arc<dyn ReadBucket>, indexes: Option<&Path>) -> io::R
     let kept = match indexes {
         Some(directory) => {
             std::fs::create_dir_all(directory).map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", directory.display())))?;
-            // What is there and no listed pack's index: the index of a pack that is gone.
+            // What is there and no listed pack's index: the index of a pack that is gone. A
+            // bucket that lists no pack at all is likelier broken than emptied: nothing is
+            // removed for it.
             let listed: HashSet<PathBuf> = packs.iter().filter_map(|(_, pack)| kept_index_path(directory, pack)).collect();
             for entry in std::fs::read_dir(directory)? {
                 let path = entry?.path();
-                if path.extension().is_some_and(|extension| extension == KEPT_INDEX) && !listed.contains(&path) {
-                    std::fs::remove_file(&path)?;
+                if !listed.is_empty() && path.extension().is_some_and(|extension| extension == KEPT_INDEX) && !listed.contains(&path) {
+                    match std::fs::remove_file(&path) {
+                        // Another run that lists the same bucket removed it first.
+                        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                        _ => {}
+                    }
                 }
             }
             Some(directory)
@@ -256,8 +262,9 @@ fn read_index_keeping(pack: &Pack, length: u64, kept: Option<PathBuf>) -> Result
         kept.extend(range.end.to_le_bytes());
         kept.extend(bytes);
     }
-    // Written beside and renamed: a file with the extension is always a whole index.
-    let beside = path.with_extension(format!("{KEPT_INDEX}-{:?}", std::thread::current().id()));
+    // Written beside and renamed: a file with the extension is always a whole index. The name
+    // beside is this thread's of this process: another run may keep the same index at once.
+    let beside = path.with_extension(format!("{KEPT_INDEX}-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::write(&beside, kept)
         .and_then(|()| std::fs::rename(&beside, &path))
         .map_err(|error| format!("its index cannot be kept in {}: {error}", path.display()))?;
@@ -300,16 +307,39 @@ fn submissions_of(packs: Vec<(u64, Pack)>, indexes: Option<&Path>) -> io::Result
 /// the file, and the checksum of each export as a reader gets it. Where the frame lies and how
 /// it is encoded are not part of it: a pack written again holds the same submissions.
 fn content_of(entry: &pack::Entry) -> Fingerprint {
+    let ids = [&entry.submission_id, &entry.contributor_id, &entry.received_at];
+    fingerprint_of(ids, entry.exports.iter().map(|(_, export)| export))
+}
+
+/// The fingerprint of a submission with these ids (its own, its contributor's, when it was
+/// received) and these checksums of its exports.
+fn fingerprint_of<'d>(ids: [&String; 3], exports: impl Iterator<Item = &'d pack::Sha256Digest>) -> Fingerprint {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    for text in [&entry.submission_id, &entry.contributor_id, &entry.received_at] {
+    for text in ids {
         hash.update((text.len() as u64).to_le_bytes());
         hash.update(text.as_bytes());
     }
-    for (_, export) in &entry.exports {
+    for export in exports {
         hash.update(export);
     }
     hash.finalize().into()
+}
+
+/// The submission a frame holds, which must be the one the pack's index lists under `key` with
+/// the fingerprint `content`.
+///
+/// The fingerprint is what a tool keeps its work on a submission under, and the index wrote it
+/// when the pack was made. Comparing it with what is read now makes it the fingerprint of what
+/// the tool was given: a reader that came to decode a frame differently would otherwise go
+/// unnoticed, by the tool and by what it kept.
+fn read_frame(frame: &[u8], key: &str, content: &Fingerprint, inflater: &mut Inflater) -> Result<Submission, String> {
+    let (submission, exports) = record_of(frame, key)?.read(inflater)?;
+    let ids = [&submission.submission_id, &submission.contributor_id, &submission.received_at];
+    if fingerprint_of(ids, exports.iter()) != *content {
+        return Err(format!("{key}: what its frame reads as is not what the pack's index lists"));
+    }
+    Ok(submission)
 }
 
 /// Links are followed, so that packs on several disks can be read as one directory. A link
@@ -446,8 +476,8 @@ impl Fetched<'_> {
         let stored = &self.batch[index];
         match (&stored.location, self.frame(index)) {
             (Location::File(path), _) => Submission::read(path, inflater),
-            (_, Some((pack, frame))) => {
-                let read = frame.and_then(|frame| record_of(frame, &stored.key)?.submission(inflater));
+            (Location::Frame { content, .. }, Some((pack, frame))) => {
+                let read = frame.and_then(|frame| read_frame(frame, &stored.key, content, inflater));
                 read.unwrap_or_else(|message| Submission::unreadable(stored.id_in_name(), format!("unreadable in {pack}: {message}")))
             }
             (Location::Frame { .. }, None) => unreachable!("a frame has a frame"),
@@ -964,6 +994,10 @@ mod tests {
         smaller.put("packs/2026/11/08/18-x.pack", rewritten);
         assert_eq!(list_remote(smaller.clone(), Some(&indexes)).unwrap().len(), 1);
         assert_eq!((kept().len(), smaller.downloads().len()), (1, 0));
+
+        // A bucket that lists no pack at all is likelier broken than emptied: what is kept stays.
+        assert_eq!(list_remote(Arc::new(MemoryBucket::new()), Some(&indexes)).unwrap().len(), 0);
+        assert_eq!(kept().len(), 1);
         assert!(scratch.0.join("indexes/notes.txt").exists());
     }
 
@@ -991,9 +1025,110 @@ mod tests {
         changed[0].1 = file(&export_string(&trace(8.5)));
         let (pack, _) = pack_of(&changed, &options());
         bucket.put("packs/2026/12/01/00-x.pack", pack);
-        let now = fingerprints(&list_remote(bucket, None).unwrap());
+        let now = fingerprints(&list_remote(bucket.clone(), None).unwrap());
         assert_eq!(now[..2], known[..2]);
         assert_ne!(now[2], known[2]);
+
+        // The same exports sent by another contributor, received at another time: each is a
+        // part of what a tool reads of a submission.
+        for (was, is) in [("c0ffee", "decaf0"), ("2026-11-08T18:00:00Z", "2026-11-09T18:00:00Z")] {
+            let mut other = submissions();
+            other[0].1 = String::from_utf8(other[0].1.clone()).unwrap().replace(was, is).into_bytes();
+            let (pack, _) = pack_of(&other, &options());
+            bucket.put("packs/2026/12/01/00-x.pack", pack);
+            let now = fingerprints(&list_remote(bucket.clone(), None).unwrap());
+            assert_eq!(now[..2], known[..2], "{is}");
+            assert_ne!(now[2], known[2], "{is}");
+        }
+    }
+
+    /// The fingerprint is what a tool keeps its work under, so what is read has to be what it
+    /// is the fingerprint of.
+    #[test]
+    fn a_frame_that_does_not_read_as_what_the_index_lists_is_an_unreadable_submission() {
+        let (_, _, listed) = in_one_remote_pack();
+        let Location::Frame { pack, offset, length, content } = &listed[1].location else {
+            panic!("a frame")
+        };
+        let mut inflater = Inflater::new();
+        // As listed, it reads.
+        let fetched = fetch(&listed[1..2]).unwrap();
+        assert_eq!(read(&fetched.submission(0, &mut inflater)).5.len(), 1);
+
+        // The same frame under an index that lists something else for it.
+        let mut other = *content;
+        other[0] ^= 1;
+        let mislisted = StoredSubmission {
+            key: listed[1].key.clone(),
+            location: Location::Frame {
+                pack: pack.clone(),
+                offset: *offset,
+                length: *length,
+                content: other,
+            },
+        };
+        let fetched = fetch(std::slice::from_ref(&mislisted)).unwrap();
+        let (_, _, _, error, _, traces) = read(&fetched.submission(0, &mut inflater));
+        assert!(
+            error.as_ref().is_some_and(|error| error.contains("is not what the pack's index lists")),
+            "{error:?}"
+        );
+        assert!(traces.is_empty());
+    }
+
+    /// The check passes every frame the packer writes: an export in the value encoding, one
+    /// kept as it was inflated, several exports in one submission, and a file kept whole.
+    #[test]
+    fn every_kind_of_frame_reads_as_its_index_lists_it() {
+        use crate::pack::PackOptions;
+        use crate::record::Encoding::{Exact, Raw, Value};
+        let scratch = Scratchpad::new("kinds");
+        let two_exports = format!("{} {}", export_string(&trace(7.370141)), export_string(&trace(1.25)));
+        let files = vec![
+            ("2026-11/2026-11-08_180000Z_one.json", file(&export_string(&trace(7.370141)))),
+            ("2026-11/2026-11-08_190000Z_two.json", file(&two_exports)),
+            ("2026-11/2026-11-08_200000Z_whole.json", file("!QuestieTrace:1!broken!End:QuestieTrace:1!")),
+        ];
+        for (name, bytes) in &files {
+            scratch.write(&format!("checkout/submissions/{name}"), bytes);
+        }
+        let from_files = list(&scratch.0.join("checkout")).unwrap();
+        let mut inflater = Inflater::new();
+
+        for (value_encoding, kinds) in [
+            (true, [vec![Raw], vec![Value, Value], vec![Value]]),
+            (false, [vec![Raw], vec![Exact, Exact], vec![Exact]]),
+        ] {
+            let options = PackOptions { value_encoding, ..options() };
+            let (pack, _) = pack_of(&files, &options);
+            let directory = format!("packed-{value_encoding}");
+            scratch.write(&format!("{directory}/packs/2026/11/08/20-x.pack"), &pack);
+            let from_packs = list(&scratch.0.join(&directory)).unwrap();
+            // Newest first, each held as the test says.
+            let held: Vec<Vec<_>> = from_packs
+                .iter()
+                .map(|stored| {
+                    let reader = PackReader::open(&pack).unwrap();
+                    let entry = reader.entries().iter().find(|entry| entry.name == stored.key).unwrap();
+                    entry.exports.iter().map(|(encoding, _)| *encoding).collect()
+                })
+                .collect();
+            assert_eq!(held, kinds);
+
+            for (file, frame) in from_files.iter().zip(&from_packs) {
+                let (from_file, from_frame) = (read(&file.read(&mut inflater)), read(&frame.read(&mut inflater)));
+                // The same errors, of which none is the check's, and as many traces.
+                assert_eq!(
+                    (&from_frame.3, &from_frame.4, from_frame.5.len()),
+                    (&from_file.3, &from_file.4, from_file.5.len()),
+                    "{}",
+                    frame.key
+                );
+            }
+        }
+        // The two that inflate were read: one trace, and two.
+        let traces: Vec<usize> = from_files.iter().map(|file| read(&file.read(&mut inflater)).5.len()).collect();
+        assert_eq!(traces, [0, 2, 1]);
     }
 
     #[test]
@@ -1005,13 +1140,23 @@ mod tests {
         assert!(before.iter().all(Option::is_some));
         assert_eq!(fingerprints(), before);
 
-        // The oldest one, longer by a byte.
+        // The oldest one, written again as it was at another time: the others are untouched.
         let (name, mut bytes) = submissions().swap_remove(0);
+        let path = scratch.0.join(format!("checkout/submissions/{name}"));
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let set_written = |time: std::time::SystemTime| File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        set_written(written + std::time::Duration::from_secs(60));
+        let later = fingerprints();
+        assert_eq!(later[..2], before[..2]);
+        assert_ne!(later[2], before[2]);
+
+        // Longer by a byte, with the time it had at first.
         bytes.push(b'\n');
-        scratch.write(&format!("checkout/submissions/{name}"), &bytes);
-        let after = fingerprints();
-        assert_eq!(after[..2], before[..2]);
-        assert_ne!(after[2], before[2]);
+        std::fs::write(&path, &bytes).unwrap();
+        set_written(written);
+        let longer = fingerprints();
+        assert_ne!(longer[2], before[2]);
+        assert_ne!(longer[2], later[2]);
 
         // A file that is gone has none.
         let gone = StoredSubmission::file(name.to_owned(), scratch.0.join("nowhere.json"));
