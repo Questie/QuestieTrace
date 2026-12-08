@@ -252,9 +252,9 @@ fn reputation_reward_js(rewards: &reputation_reward::QuestReputationRewardValue)
 }
 
 /// index.ts `factionSplitQuestValues`: the quest fields whose Alliance and Horde values differ, as
-/// one record per quest and faction. The split of the givers is decided on every giver seen; the
-/// values exported leave out the ignored NPCs and objects (merge/ignored.rs), so a faction left
-/// with no giver has no value of that field.
+/// one record per quest and faction. The givers split when those seen or those exported differ;
+/// the values exported leave out the ignored NPCs and objects (merge/ignored.rs), so a faction
+/// left with no giver has no value of that field.
 #[derive(Default)]
 struct FactionSplits {
     alliance: IndexMap<i64, Record>,
@@ -273,8 +273,9 @@ impl FactionSplits {
         }
     }
 
-    /// Adds the starters or finishers (`field`) of the quests whose factions saw different ones,
-    /// and returns what was added: each faction's givers as exported, by quest.
+    /// Adds the starters or finishers (`field`) of the quests whose factions differ in those seen
+    /// or in those exported, and returns what was added: each faction's givers as exported, by
+    /// quest.
     fn add_givers<R: PartialEq>(
         &mut self,
         field: &str,
@@ -282,8 +283,9 @@ impl FactionSplits {
         js: impl Fn(&R) -> Js,
     ) -> Vec<(i64, FactionValues<R>)> {
         let mut split = Vec::new();
+        let differ = |givers: &FactionValues<R>| is_faction_split(givers, |a, b| a == b);
         for (quest_id, SeenAndExported { seen, exported }) in givers {
-            if is_faction_split(&seen, |a, b| a == b) {
+            if differ(&seen) || differ(&exported) {
                 self.add(field, quest_id, &exported, &js);
                 split.push((quest_id, exported));
             }
@@ -1828,6 +1830,25 @@ mod tests {
         let horde = "    local questFixesHorde = {\n        [94212] = {\n            [questKeys.finishedBy] = {{256386}},";
         assert!(dynamic.contains(horde), "{dynamic}");
         assert!(dynamic.contains("    local questFixesAlliance = {\n    }"), "{dynamic}");
+    }
+
+    #[test]
+    fn splits_the_finishers_by_faction_when_only_those_exported_without_the_ignored_one_differ() {
+        // The ignored NPC is each faction's strongest finisher: next to its 2,000 sessions, 5 are
+        // below MIN_GIVER_SHARE.
+        let many = |faction: Faction, finisher: i64, count: usize| (0..count).map(move |_| turn_in(faction, finisher, 2566.0, WRIT));
+        let sessions = many(Faction::Alliance, IGNORED_NPC, 2000)
+            .chain(many(Faction::Alliance, 256390, MIN_GIVER_SESSIONS))
+            .chain(many(Faction::Horde, IGNORED_NPC, 2000))
+            .chain(many(Faction::Horde, 256386, MIN_GIVER_SESSIONS));
+        let bundle = finalized(sessions.collect());
+
+        assert_exported_nowhere(&bundle, IGNORED_NPC);
+        assert!(!module(&bundle, "foreverQuestTraces.lua").contains("finishedBy"));
+        let dynamic = module(&bundle, "foreverQuestDynamicTraces.lua");
+        let horde = "    local questFixesHorde = {\n        [94212] = {\n            [questKeys.finishedBy] = {{256386}},";
+        let alliance = "    local questFixesAlliance = {\n        [94212] = {\n            [questKeys.finishedBy] = {{256390}},";
+        assert!(dynamic.contains(horde) && dynamic.contains(alliance), "{dynamic}");
     }
 
     #[test]
