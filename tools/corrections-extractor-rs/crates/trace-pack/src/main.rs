@@ -5,14 +5,15 @@
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use trace_data::source::{in_sample, list_submissions, SubmissionFile};
 use trace_pack::pack::{build_frame, check_against_file, FrameReport, PackOptions, PackReader, PackWriter, Scratch};
 use trace_pack::record::Encoding;
+use trace_pack::source::StoredSubmission;
 use trace_pack::values::{EncodeStats, TpPolicy};
 
 const USAGE: &str = "\
@@ -21,7 +22,9 @@ usage:
                     [--exact] [--exact-tp | --tp-schema N,N,...]
   trace-pack verify --trace-data DIR --packs DIR [--only PREFIX] [--exact-tp | --tp-schema N,N,...]
   trace-pack list   PACK
-  trace-pack unpack --trace-data DIR --out DIR [--sample PERCENT]
+  trace-pack list   --trace-data DIR
+  trace-pack unpack --trace-data DIR --out DIR [--only PREFIX] [--sample PERCENT]
+                    [--id ID]... [--ids FILE]
 
 build   writes DIR/packs/YYYY/MM/DD/HH-1.pack, one per hour received. It never
         replaces a pack that exists.
@@ -35,19 +38,34 @@ build   writes DIR/packs/YYYY/MM/DD/HH-1.pack, one per hour received. It never
 verify  compares every submission in the packs under DIR with its file, and requires every
         submission of the checkout (or of --only) to be in exactly one pack.
         --exact-tp, --tp-schema ...  what the packs were built with; tp rounded elsewhere fails
-list    prints a pack's index.
+list    prints a pack's index. With --trace-data, every submission of DIR (packs/ or a
+        checkout) once, in key order, one line each: key, submission id, contributor id and
+        when it was received, separated by tabs. Only the packs' indexes are read. For a
+        checkout the id is the one in the file's name, and the last two are empty: files
+        are not opened.
 unpack  writes the submissions of DIR (packs/ or a checkout, as the extractors' TRACE_DATA_DIR)
         to OUT/submissions/<key>, a checkout the TypeScript extractor can read. Each file reads
         as the submission does from its pack: tp rounded where the pack rounded it. It never
-        replaces a file.
-        --sample PERCENT only the submissions in the extractors' EXTRACT_SAMPLE of that size";
+        replaces a file: one that is there with the same bytes is left as it is, so a run can be
+        repeated into OUT to add to it, and one with other bytes is an error.
+        --only PREFIX    only submissions whose key starts with it
+        --sample PERCENT only the submissions in the extractors' EXTRACT_SAMPLE of that size
+        --id ID          only the submission with this id, as the extractors read it: the
+                         file's id, else the one in its name. In a checkout, the id in its
+                         name: that is all it lists. Give it again for more.
+        --ids FILE       only the submissions with the ids in FILE, one per line
+        An id that no submission has is an error, and nothing is written. --id and --ids
+        are not given with --only or --sample.";
 
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
         Some("build") => build(&Arguments::parse(&arguments[1..])?),
         Some("verify") => verify(&Arguments::parse(&arguments[1..])?),
-        Some("list") => list(arguments.get(1).context(USAGE)?.as_ref()),
+        Some("list") => match arguments.get(1).map(String::as_str) {
+            Some("--trace-data") => list_all(&Arguments::parse(&arguments[1..])?),
+            pack => list(pack.context(USAGE)?.as_ref()),
+        },
         Some("unpack") => unpack(&Arguments::parse(&arguments[1..])?),
         _ => bail!(USAGE),
     }
@@ -61,6 +79,8 @@ struct Arguments {
     only: Option<String>,
     limit: Option<usize>,
     sample: Option<f64>,
+    /// `--id` and `--ids`. None when neither is given; a file of no ids chooses no submission.
+    ids: Option<BTreeSet<String>>,
     options: PackOptions,
 }
 
@@ -82,6 +102,15 @@ impl Arguments {
                         bail!("--sample must be a percentage above 0 and at most 100");
                     }
                     parsed.sample = Some(percent);
+                }
+                "--id" => {
+                    parsed.ids.get_or_insert_default().insert(value()?.clone());
+                }
+                "--ids" => {
+                    let path = value()?;
+                    let listed = std::fs::read_to_string(path).with_context(|| format!("--ids {path}"))?;
+                    let ids = listed.lines().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned);
+                    parsed.ids.get_or_insert_default().extend(ids);
                 }
                 "--level" => parsed.options.level = value()?.parse().context("--level")?,
                 "--exact" => parsed.options.value_encoding = false,
@@ -357,33 +386,104 @@ fn list(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn list_all(arguments: &Arguments) -> Result<()> {
+    let from = arguments.trace_data.as_deref().context(USAGE)?;
+    let mut listing = trace_pack::source::list(from).with_context(|| format!("listing {}", from.display()))?;
+    listing.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    for stored in &listing {
+        let (contributor_id, received_at) = (stored.contributor_id().unwrap_or_default(), stored.received_at().unwrap_or_default());
+        writeln!(out, "{}\t{}\t{contributor_id}\t{received_at}", stored.key, stored.submission_id())?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 // ---- unpack ----
 
 fn unpack(arguments: &Arguments) -> Result<()> {
     let from = arguments.trace_data.as_deref().context(USAGE)?;
     let out = arguments.out.as_deref().context(USAGE)?.join("submissions");
-    let started = Instant::now();
-    let mut stored = trace_pack::source::list(from).with_context(|| format!("listing {}", from.display()))?;
-    if let Some(percent) = arguments.sample {
-        stored.retain(|submission| in_sample(&submission.key, percent));
+    if arguments.ids.is_some() && (arguments.only.is_some() || arguments.sample.is_some()) {
+        bail!("--id and --ids choose submissions on their own: not with --only or --sample");
     }
-    let bytes: Vec<u64> = stored
-        .par_iter()
-        .map(|submission| -> Result<u64> {
-            let file = submission.file_bytes().map_err(anyhow::Error::msg)?;
-            let path = out.join(&submission.key);
-            std::fs::create_dir_all(path.parent().context("a key names a file")?)?;
-            let mut written = File::create_new(&path).with_context(|| format!("writing {}", path.display()))?;
-            written.write_all(&file).with_context(|| format!("writing {}", path.display()))?;
-            Ok(file.len() as u64)
-        })
-        .collect::<Result<_>>()?;
+    let started = Instant::now();
+    let listing = trace_pack::source::list(from).with_context(|| format!("listing {}", from.display()))?;
+    let chosen = chosen(arguments, listing).with_context(|| format!("choosing the submissions of {}", from.display()))?;
+    let unpacked = trace_pack::unpack::write_files(&chosen, &out)?;
     println!(
-        "unpacked {} submissions ({:.1} GB) to {} in {:.0}s",
-        bytes.len(),
-        bytes.iter().sum::<u64>() as f64 / 1e9,
+        "{} submissions to {}: {} written ({:.1} MB), {} there already, in {:.0}s",
+        chosen.len(),
         out.display(),
+        unpacked.written,
+        unpacked.written_bytes as f64 / 1e6,
+        unpacked.already_there,
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// The submissions of `listing` that unpack's options choose.
+fn chosen(arguments: &Arguments, mut listing: Vec<StoredSubmission>) -> Result<Vec<StoredSubmission>> {
+    if let Some(ids) = &arguments.ids {
+        return trace_pack::unpack::with_ids(listing, ids);
+    }
+    if let Some(prefix) = &arguments.only {
+        listing.retain(|submission| submission.key.starts_with(prefix.as_str()));
+    }
+    if let Some(percent) = arguments.sample {
+        listing.retain(|submission| in_sample(&submission.key, percent));
+    }
+    Ok(listing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An ids file in a directory of its own, removed when the test ends.
+    struct IdsFile(PathBuf);
+
+    impl IdsFile {
+        fn new(test: &str, text: &str) -> Self {
+            let directory = std::env::temp_dir().join(format!("trace-pack-main-{test}-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("ids"), text).unwrap();
+            IdsFile(directory)
+        }
+
+        fn arguments(&self) -> Arguments {
+            Arguments::parse(&["--ids".to_owned(), self.0.join("ids").display().to_string()]).unwrap()
+        }
+    }
+
+    impl Drop for IdsFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Files of a checkout, which have the ids in their names; they are not read.
+    fn listing(ids: &[&str]) -> Vec<StoredSubmission> {
+        let key = |id: &str| format!("2026-11/2026-11-08_180000Z_{id}.json");
+        ids.iter().map(|id| StoredSubmission::file(key(id), PathBuf::from(key(id)))).collect()
+    }
+
+    #[test]
+    fn an_ids_file_has_one_id_on_each_line_whatever_ends_its_lines() {
+        let file = IdsFile::new("lines", "aaa\r\n\n  ccc \nccc\n");
+
+        let chosen = chosen(&file.arguments(), listing(&["ddd", "ccc", "bbb", "aaa"])).unwrap();
+
+        let keys: Vec<&str> = chosen.iter().map(|stored| stored.key.as_str()).collect();
+        assert_eq!(keys, ["2026-11/2026-11-08_180000Z_ccc.json", "2026-11/2026-11-08_180000Z_aaa.json"]);
+    }
+
+    /// Not every submission: of the archive, that is hundreds of gigabytes.
+    #[test]
+    fn an_ids_file_without_ids_chooses_no_submission() {
+        let file = IdsFile::new("empty", "\n");
+
+        assert!(chosen(&file.arguments(), listing(&["aaa"])).unwrap().is_empty());
+    }
 }

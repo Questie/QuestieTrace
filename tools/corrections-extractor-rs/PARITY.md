@@ -94,8 +94,9 @@ git rev-parse origin/master >"$ref/COMMIT"
 - **Node's default heap (4 GB) runs out** on the 1% sample: `NODE_OPTIONS` raises it, and 12
   workers keep the run within the machine's memory.
 - If master changed `package-lock.json`, run `npm ci` in `tools/corrections-extractor` first.
-- **The unpacked sample is fixed** once written (`unpack` never replaces a file), while the packs
-  keep growing. Unpack into a new folder to refresh it, and rebuild the reference with it.
+- **The unpacked sample is fixed** once written (`unpack` never replaces or removes a file), while
+  the packs keep growing. Unpack into a new folder to refresh it, and rebuild the reference with it:
+  a run into the same folder only adds the submissions that are new to the sample.
 
 ## 4. Port
 

@@ -15,6 +15,7 @@ use crate::pack::{self, record_of};
 use crate::record::Record;
 use crate::remote::{ReadBucket, PACKS};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -42,6 +43,10 @@ enum Location {
         offset: u64,
         length: u64,
         content: Fingerprint,
+        /// The submission's ids and when it was received, as the pack's index gives them.
+        submission_id: String,
+        contributor_id: String,
+        received_at: String,
     },
 }
 
@@ -289,6 +294,9 @@ fn submissions_of(packs: Vec<(u64, Pack)>, indexes: Option<&Path>) -> io::Result
                         offset: entry.offset,
                         length: entry.length,
                         content: content_of(&entry),
+                        submission_id: entry.submission_id,
+                        contributor_id: entry.contributor_id,
+                        received_at: entry.received_at,
                     },
                     key: entry.name,
                 })
@@ -530,6 +538,35 @@ impl StoredSubmission {
         }
     }
 
+    /// The submission's id, known without reading the submission. For one in a pack it is the
+    /// id its index gives, which is read as the extractors read it: the file's `id`, else the
+    /// id in its name. For a file it is the id in its name, which is what trace-data names its
+    /// files by: the `id` in the file is only known by reading it.
+    pub fn submission_id(&self) -> Cow<'_, str> {
+        match &self.location {
+            Location::Frame { submission_id, .. } => Cow::Borrowed(submission_id),
+            Location::File(_) => Cow::Owned(self.id_in_name()),
+        }
+    }
+
+    /// The pseudonymous id of whoever sent the submission, as its pack's index gives it. None
+    /// for a file: only reading it would tell.
+    pub fn contributor_id(&self) -> Option<&str> {
+        match &self.location {
+            Location::Frame { contributor_id, .. } => Some(contributor_id),
+            Location::File(_) => None,
+        }
+    }
+
+    /// When trace-data received the submission (ISO 8601), as its pack's index gives it. None
+    /// for a file: only reading it would tell.
+    pub fn received_at(&self) -> Option<&str> {
+        match &self.location {
+            Location::Frame { received_at, .. } => Some(received_at),
+            Location::File(_) => None,
+        }
+    }
+
     /// The submission's file: read, or for one in a pack written back ([`Record::to_file`]).
     pub fn file_bytes(&self) -> Result<Vec<u8>, String> {
         let fetched = fetch(std::slice::from_ref(self)).map_err(|error| error.to_string())?;
@@ -557,7 +594,7 @@ impl StoredSubmission {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pack::tests::{export_string, file, options, pack_of, read, trace};
     use crate::pack::PackReader;
@@ -565,17 +602,17 @@ mod tests {
     use crate::remote::MemoryBucket;
 
     /// A directory under the system's temporary one, removed when the test ends.
-    struct Scratchpad(PathBuf);
+    pub(crate) struct Scratchpad(pub(crate) PathBuf);
 
     impl Scratchpad {
-        fn new(test: &str) -> Self {
+        pub(crate) fn new(test: &str) -> Self {
             let path = std::env::temp_dir().join(format!("trace-pack-source-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
             Scratchpad(path)
         }
 
-        fn write(&self, relative: &str, bytes: &[u8]) -> PathBuf {
+        pub(crate) fn write(&self, relative: &str, bytes: &[u8]) -> PathBuf {
             let path = self.0.join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, bytes).unwrap();
@@ -676,6 +713,42 @@ mod tests {
         let listed = list(&scratch.0).unwrap();
 
         assert_eq!(listed.iter().map(|stored| stored.key.as_str()).collect::<Vec<_>>(), [files[1].0, files[0].0]);
+    }
+
+    /// What `trace-pack list --trace-data` prints: each key with the ids of its own index entry,
+    /// whichever pack it is in, and once when it is in two.
+    #[test]
+    fn each_submission_has_the_ids_and_time_of_its_own_index_entry() {
+        let scratch = Scratchpad::new("index-ids");
+        let sent = |id: &str, contributor: &str, received_at: &str| {
+            let export = export_string(&trace(1.25));
+            let file = format!(r#"{{"id": "{id}", "contributor_id": "{contributor}", "received_at": "{received_at}", "export_string": "{export}"}}"#);
+            file.into_bytes()
+        };
+        let files = [
+            ("2026-11/2026-11-08_180000Z_aaa.json", sent("aaa", "first", "2026-11-08T18:00:00.1Z")),
+            ("2026-11/2026-11-08_190000Z_bbb.json", sent("bbb", "second", "2026-11-08T19:00:00.2Z")),
+            ("2026-11/2026-11-08_200000Z_ccc.json", sent("ccc", "first", "2026-11-08T20:00:00.3Z")),
+        ];
+        let (one, _) = pack_of(&files[..2], &options());
+        let (other, _) = pack_of(&files[1..], &options());
+        scratch.write("packs/a.pack", &one);
+        scratch.write("packs/b.pack", &other);
+
+        let listed = list(&scratch.0).unwrap();
+
+        let fields: Vec<_> = listed
+            .iter()
+            .map(|stored| (stored.key.as_str(), stored.submission_id(), stored.contributor_id(), stored.received_at()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (files[2].0, "ccc".into(), Some("first"), Some("2026-11-08T20:00:00.3Z")),
+                (files[1].0, "bbb".into(), Some("second"), Some("2026-11-08T19:00:00.2Z")),
+                (files[0].0, "aaa".into(), Some("first"), Some("2026-11-08T18:00:00.1Z")),
+            ]
+        );
     }
 
     /// Packs on two disks, read as one: a directory of links. One that leads nowhere, as when
@@ -809,6 +882,9 @@ mod tests {
                 offset,
                 length: 100,
                 content: [0; 32],
+                submission_id: offset.to_string(),
+                contributor_id: String::new(),
+                received_at: String::new(),
             },
         };
         let (one, other) = (Arc::new(Pack::Local("one.pack".into())), Arc::new(Pack::Local("other.pack".into())));
@@ -867,18 +943,11 @@ mod tests {
     #[test]
     fn a_frame_of_no_bytes_is_an_unreadable_submission_in_a_bucket_too() {
         let (bucket, _, listed) = in_one_remote_pack();
-        let Location::Frame { pack, offset, .. } = &listed[0].location else {
+        let mut empty = listed[0].clone();
+        let Location::Frame { length, .. } = &mut empty.location else {
             panic!("a frame")
         };
-        let empty = StoredSubmission {
-            key: listed[0].key.clone(),
-            location: Location::Frame {
-                pack: pack.clone(),
-                offset: *offset,
-                length: 0,
-                content: [0; 32],
-            },
-        };
+        *length = 0;
         let downloads = bucket.downloads().len();
 
         let fetched = fetch(std::slice::from_ref(&empty)).unwrap();
@@ -1047,26 +1116,17 @@ mod tests {
     #[test]
     fn a_frame_that_does_not_read_as_what_the_index_lists_is_an_unreadable_submission() {
         let (_, _, listed) = in_one_remote_pack();
-        let Location::Frame { pack, offset, length, content } = &listed[1].location else {
-            panic!("a frame")
-        };
         let mut inflater = Inflater::new();
         // As listed, it reads.
         let fetched = fetch(&listed[1..2]).unwrap();
         assert_eq!(read(&fetched.submission(0, &mut inflater)).5.len(), 1);
 
         // The same frame under an index that lists something else for it.
-        let mut other = *content;
-        other[0] ^= 1;
-        let mislisted = StoredSubmission {
-            key: listed[1].key.clone(),
-            location: Location::Frame {
-                pack: pack.clone(),
-                offset: *offset,
-                length: *length,
-                content: other,
-            },
+        let mut mislisted = listed[1].clone();
+        let Location::Frame { content, .. } = &mut mislisted.location else {
+            panic!("a frame")
         };
+        content[0] ^= 1;
         let fetched = fetch(std::slice::from_ref(&mislisted)).unwrap();
         let (_, _, _, error, _, traces) = read(&fetched.submission(0, &mut inflater));
         assert!(
