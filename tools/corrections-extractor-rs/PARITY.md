@@ -39,8 +39,7 @@ git show --stat --format= <sha> -- tools/corrections-extractor
   - the tests of all of the above.
 - **Skip** TypeScript-only infrastructure; the Rust extractor has its own, built differently:
   - the observation store (`src/store/`): Parquet/DuckDB, the observer-version hash, store
-    backups, and the unit-token column of ADR 0005 (until audits are decided, PLAN.md
-    decision 2). Rust's is `crates/corrections/src/store.rs`;
+    backups, and the unit-token column of ADR 0005 (until audits are decided, FUTURE.md). Rust's is `crates/corrections/src/store.rs`;
   - the bucket source (rclone, batches, prefetch) and offline mode. Rust's are
     `trace_pack::remote` and `--offline`;
   - timing logs;
@@ -67,9 +66,9 @@ git worktree add --detach <scratch>/rebase-try HEAD
 git -C <scratch>/rebase-try rebase --rebase-merges origin/master
 new=$(git -C <scratch>/rebase-try rev-parse HEAD)
 # Both diffs must be empty. <own paths> are the paths only the branch changes
-# (tools/corrections-extractor-rs, PLAN.md, RELATIONS.md on PR #137).
-git diff --stat origin/master "$new" -- . ':!tools/corrections-extractor-rs' ':!PLAN.md' ':!RELATIONS.md'
-git diff --stat HEAD "$new" -- tools/corrections-extractor-rs PLAN.md RELATIONS.md
+# (tools/corrections-extractor-rs, RELATIONS.md on PR #137).
+git diff --stat origin/master "$new" -- . ':!tools/corrections-extractor-rs' ':!RELATIONS.md'
+git diff --stat HEAD "$new" -- tools/corrections-extractor-rs RELATIONS.md
 git reset --keep "$new"      # refuses if it would lose local changes
 git worktree remove <scratch>/rebase-try
 ```
@@ -185,7 +184,7 @@ TypeScript idioms keep coming back:
 
 ## 7. Finish
 
-- Update the parity point above, and "Where we start" in `PLAN.md`.
+- Update the parity point above.
 - Have a fresh reviewer subagent compare the ported commits with the TypeScript diffs, for edge
   cases the sample does not exercise.
 - Report:

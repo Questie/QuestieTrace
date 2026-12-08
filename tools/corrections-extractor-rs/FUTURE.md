@@ -1,7 +1,8 @@
 # Future improvements
 
-What the memory work of December 2026 (branch `perf/bounded-memory`) pointed to but did not do. Each item
-says what it fixes, measured where we have numbers, what it would cost, and when it becomes worth doing.
+What the memory work of December 2026 (branch `perf/bounded-memory`) pointed to but did not do, and what the plan
+the Rust tools were built by left open when the Rust extractor became the primary one. Each item says what it
+fixes, measured where we have numbers, what it would cost, and when it becomes worth doing.
 
 The numbers are from the archive of December 1, 2026: 606k submissions, 3.1M episodes, 193k characters. The
 archive grows by about 22k submissions a day (about 59 GiB of JSON, 15 GiB of packs), so anything that grows with
@@ -70,6 +71,81 @@ would change the output without a test noticing.
   disk and time. Worth it only if the spill's I/O shows up in run time.
 - **One entity is never split.** A merge holds all of one entity's observations: a very busy NPC's spawns must fit in
   memory. Not a problem yet; if it becomes one, cluster spawns as they come.
+
+## The layer that imitates JavaScript
+
+**What it fixes.** `crates/corrections` was ported to write byte for byte what the TypeScript tool writes, down to
+error texts, so it carries a layer that imitates JavaScript. Since the Rust extractor is the primary one
+([ADR 0007](../../docs/adr/0007-rust-extractor-is-primary.md)), an output may differ from the TypeScript tool's where
+the difference is understood, and the layer can go. Counted in November 2026:
+- `js.rs` (196 lines, in `corrections-observe`): `js::number` (JS `Number()` on strings, 16 call sites), `js::trim`
+  and `js::is_whitespace` (11), `js::round` (`Math.round`, 6), `js::to_fixed_4` (spawn dedupe keys, 2), V8's `hypot`
+  (1), and `min`, `max`, `sign`, `string`, `format_number`, `is_integer`;
+- the `Js` value model the Lua writer builds its output from (`lua.rs`, 74 uses);
+- error texts in `trace-data`: zlib's through the C zlib (`flate2`), the only reason that dependency exists, and the
+  UTF-16 quoting of bad characters in print decoding.
+
+**The idea**, one item per commit, most valuable first:
+- Replace the `Js` model in `lua.rs` with typed records written straight to Lua.
+- `js::number` becomes explicit parsing of what the data holds (digits, a sign, a decimal point), with the cases
+  that differ handled on purpose.
+- `js::round` becomes `f64::round`: identical for positive values, and coordinates are positive.
+- `js::to_fixed_4` spawn keys become integer keys (coordinates in ten-thousandths).
+- V8's `hypot` becomes `f64::hypot`. It may move a last bit; the comparison shows whether any decision flips.
+- Error texts in plain Rust words; drop `flate2` and the UTF-16 error path from `trace-data`.
+- `js::trim`: one JS-whitespace helper shared with relations (`crate::text` today) only where names are compared,
+  plain `trim` elsewhere.
+- Helpers that `corrections` and `relations` both have get one home only when they are the same responsibility:
+  number text for the outputs, the race and class masks.
+
+**Not part of it.** `trace-data`'s table-shape rules (when a Lua table is an array, key order) are how the data is
+read by both pipelines, and relations' parity rests on them. The arena, lazy decoding and the other speed work stay
+as they are ([HISTORY.md](HISTORY.md)).
+
+**What it costs.** Each item is checked against the output before it: the same values, or a difference that is
+understood and counted in the commit message. `scripts/parity.sh` compares bytes; it would first have to compare
+values (Lua modules line by line with timestamps masked, JSON by value, `meta.json`'s skipped and partial files by
+name and count, not by reason text). An item in `corrections` is checked on the whole archive with `--offline`. One
+in `corrections-observe` or `trace-data` gives the store another version, so the whole archive is read again.
+
+**When.** It was the next step of the plan the Rust tools were built by, and byte parity kept it out until now. It
+has no date: nothing in it changes what the output means.
+
+## Audits of what was observed
+
+**What it fixes.** The TypeScript tool keeps every observation in Parquet and writes `views.sql`, so "which sessions
+saw this spawn, and through which unit token" is one DuckDB query
+([docs/data-flow.md](../../docs/data-flow.md#querying-observations), ADR 0005). The Rust store holds bytes only the
+tool reads, and the unit token of each `startedBy` and `finishedBy` observation (TypeScript `62cad93`) is not
+observed at all.
+
+**The idea.** One of:
+- write the observations a run made as JSON lines, which DuckDB reads directly (`read_json`), one file per run and
+  no new dependency, and port the useful `views.sql` queries;
+- write Parquet as the TypeScript store does (the `arrow` and `parquet` crates are large);
+- no audit output.
+
+The first was the recommendation when this was last discussed (November 2026). Observing the unit token changes
+what is observed: the store gets another version.
+
+**When.** Before the habit of auditing is lost: the first time a wrong value in the output has to be traced back to
+its sessions. [RUST_TODO.md](RUST_TODO.md) has the smaller version of it, a command that prints what was observed
+for one quest or NPC.
+
+## One home for the extraction rules
+
+**What it fixes.** Two more copies of the rules are alive: the deprecated TypeScript extractor in
+`tools/corrections-extractor`, and an older copy of it in the Exporters repository, whose dump also spawns the
+TypeScript relations pipeline.
+
+**The idea.**
+- Exporters: point its dump at the Rust binaries, which read the same environment variables, or move the Rust tools
+  there.
+- `tools/corrections-extractor`: delete it once the first release was built from the Rust output. The DB2 exports
+  the Rust tool compiles in (`src/extract/resources/`, `src/extract/merge/resources/`) have to move first, and
+  `scripts/parity.sh` goes with it.
+
+**When.** Exporters early: its copy drifts further with every rule that changes here.
 
 ## Smaller things
 
