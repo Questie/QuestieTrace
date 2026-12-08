@@ -9,7 +9,9 @@ use crate::accumulator::{Accumulator, LookupAccumulator};
 use crate::aggregate::Num;
 use crate::js::format_number;
 use crate::lua::{write_corrections, write_dynamic_corrections, write_lookup, write_quest_xp, Header, Js, LookupTable, Record};
-use crate::merge::ignored::{is_ignored_giver, without_ignored_entities, without_ignored_ids, without_ignored_objectives, IGNORED_NPC_IDS, IGNORED_OBJECT_IDS};
+use crate::merge::ignored::{
+    is_ignored_giver, without_ignored_entities, without_ignored_ids, without_ignored_objectives, Giver, IGNORED_NPC_IDS, IGNORED_OBJECT_IDS,
+};
 use crate::merge::item::drops;
 use crate::merge::npc::{friendly_to_faction, level, rank, spawns as npc_spawns};
 use crate::merge::object::spawns as object_spawns;
@@ -22,8 +24,6 @@ use crate::merge::resources::item_name_for;
 use crate::merge::scalars::ScalarSummary;
 use crate::observation::{Confidence, Observation};
 use crate::observe::{MaxIds, MAX_IDS};
-use crate::observers::quest::finished_by::FinishedByFinisher;
-use crate::observers::quest::started_by::StartedByStarter;
 use crate::observers::quest::trigger_end::QuestTriggerEndValue;
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -211,18 +211,28 @@ fn unzip<A, B>(merged: IndexMap<i64, (A, B)>) -> (IndexMap<i64, A>, IndexMap<i64
     merged.into_iter().map(|(id, (a, b))| ((id, a), (id, b))).unzip()
 }
 
-/// index.ts `mergeStarters`: `started_by::merge` without the observations of ignored NPCs and
-/// objects (merge/ignored.rs).
-fn merge_starters(observations: &[Observation<StartedByStarter>]) -> Option<started_by::StartedByValue> {
-    let kept: Vec<Observation<StartedByStarter>> = observations.iter().filter(|obs| !is_ignored_giver(&obs.value)).cloned().collect();
-    started_by::merge(&kept)
+/// index.ts `withoutIgnoredGivers`: a merge of a quest's starters or finishers without the
+/// observations of ignored NPCs and objects (merge/ignored.rs).
+fn without_ignored_givers<T: Giver + Clone, R>(observations: &[Observation<T>], merge: impl Fn(&[Observation<T>]) -> R) -> R {
+    let kept: Vec<Observation<T>> = observations.iter().filter(|obs| !is_ignored_giver(&obs.value)).cloned().collect();
+    merge(&kept)
 }
 
-/// index.ts `mergeFinishers`: `finished_by::merge` without the observations of ignored NPCs and
-/// objects (merge/ignored.rs).
-fn merge_finishers(observations: &[Observation<FinishedByFinisher>]) -> Option<finished_by::FinishedByValue> {
-    let kept: Vec<Observation<FinishedByFinisher>> = observations.iter().filter(|obs| !is_ignored_giver(&obs.value)).cloned().collect();
-    finished_by::merge(&kept)
+/// What a merge of a quest's starters or finishers gives for all of them (`seen`) and without
+/// the ignored NPCs and objects (`exported`).
+struct SeenAndExported<R> {
+    seen: R,
+    exported: R,
+}
+
+/// index.ts `seenAndExported`: a merge of a quest's starters or finishers as seen, which decides
+/// its faction splits and turn-in points, and without the ignored NPCs and objects, which is
+/// exported.
+fn seen_and_exported<T: Giver + Clone, R>(observations: &[Observation<T>], merge: impl Fn(&[Observation<T>]) -> R) -> SeenAndExported<R> {
+    SeenAndExported {
+        seen: merge(observations),
+        exported: without_ignored_givers(observations, &merge),
+    }
 }
 
 fn started_by_js(value: &started_by::StartedByValue) -> Js {
@@ -242,7 +252,9 @@ fn reputation_reward_js(rewards: &reputation_reward::QuestReputationRewardValue)
 }
 
 /// index.ts `factionSplitQuestValues`: the quest fields whose Alliance and Horde values differ, as
-/// one record per quest and faction.
+/// one record per quest and faction. The split of the givers is decided on every giver seen; the
+/// values exported leave out the ignored NPCs and objects (merge/ignored.rs), so a faction left
+/// with no giver has no value of that field.
 #[derive(Default)]
 struct FactionSplits {
     alliance: IndexMap<i64, Record>,
@@ -250,28 +262,42 @@ struct FactionSplits {
 }
 
 impl FactionSplits {
-    /// Adds `field` to the records of the quests whose factions decided on values that do not
-    /// `print_alike`, and returns those values: (quest, Alliance's, Horde's).
-    fn add<R>(
+    /// Sets `field` on the quest's record of each faction that has a value of it. Both factions
+    /// get a record of the quest, which stays empty for one with no value of any field.
+    fn add<R>(&mut self, field: &str, quest_id: i64, values: &FactionValues<R>, js: impl Fn(&R) -> Js) {
+        for (records, value) in [(&mut self.alliance, &values.alliance), (&mut self.horde, &values.horde)] {
+            let record = records.entry(quest_id).or_default();
+            if let Some(value) = value {
+                record.push((field.to_owned(), js(value)));
+            }
+        }
+    }
+
+    /// Adds the starters or finishers (`field`) of the quests whose factions saw different ones,
+    /// and returns what was added: each faction's givers as exported, by quest.
+    fn add_givers<R: PartialEq>(
         &mut self,
         field: &str,
-        values: IndexMap<i64, FactionValues<R>>,
-        print_alike: impl Fn(&R, &R) -> bool,
+        givers: IndexMap<i64, SeenAndExported<FactionValues<R>>>,
         js: impl Fn(&R) -> Js,
-    ) -> Vec<(i64, R, R)> {
+    ) -> Vec<(i64, FactionValues<R>)> {
         let mut split = Vec::new();
-        for (quest_id, values) in values {
-            if !is_faction_split(&values, &print_alike) {
-                continue;
+        for (quest_id, SeenAndExported { seen, exported }) in givers {
+            if is_faction_split(&seen, |a, b| a == b) {
+                self.add(field, quest_id, &exported, &js);
+                split.push((quest_id, exported));
             }
-            let (Some(alliance), Some(horde)) = (values.alliance, values.horde) else {
-                continue;
-            };
-            self.alliance.entry(quest_id).or_default().push((field.to_owned(), js(&alliance)));
-            self.horde.entry(quest_id).or_default().push((field.to_owned(), js(&horde)));
-            split.push((quest_id, alliance, horde));
         }
         split
+    }
+
+    /// Adds `field` for the quests whose factions decided on values that do not `print_alike`.
+    fn add_others<R>(&mut self, field: &str, values: IndexMap<i64, FactionValues<R>>, print_alike: impl Fn(&R, &R) -> bool, js: impl Fn(&R) -> Js) {
+        for (quest_id, values) in values {
+            if is_faction_split(&values, &print_alike) {
+                self.add(field, quest_id, &values, &js);
+            }
+        }
     }
 }
 
@@ -280,8 +306,8 @@ impl FactionSplits {
 /// faction's sessions accept. Each side becomes the ascending union of all.
 fn with_faction_givers(
     mut relations: IndexMap<i64, (Option<Relation>, Option<Relation>)>,
-    split_starters: &[(i64, started_by::StartedByValue, started_by::StartedByValue)],
-    split_finishers: &[(i64, finished_by::FinishedByValue, finished_by::FinishedByValue)],
+    split_starters: &[(i64, FactionValues<started_by::StartedByValue>)],
+    split_finishers: &[(i64, FactionValues<finished_by::FinishedByValue>)],
 ) -> IndexMap<i64, (Option<Relation>, Option<Relation>)> {
     fn union(side: &mut Option<Relation>, givers: impl IntoIterator<Item = (Vec<i64>, Vec<i64>)>) {
         let mut creatures: Vec<i64> = side.iter().flat_map(|relation| relation.creatures.iter().copied()).collect();
@@ -301,13 +327,15 @@ fn with_faction_givers(
         }
         *side = Some(Relation { creatures, objects });
     }
-    for (quest_id, alliance, horde) in split_starters {
+    for (quest_id, givers) in split_starters {
         let (starts, _) = relations.entry(*quest_id).or_insert((None, None));
-        union(starts, [alliance, horde].map(|value| (value.creatures.clone(), value.objects.clone())));
+        let factions = [&givers.alliance, &givers.horde].into_iter().flatten();
+        union(starts, factions.map(|value| (value.creatures.clone(), value.objects.clone())));
     }
-    for (quest_id, alliance, horde) in split_finishers {
+    for (quest_id, givers) in split_finishers {
         let (_, ends) = relations.entry(*quest_id).or_insert((None, None));
-        union(ends, [alliance, horde].map(|value| (value.creatures.clone(), value.objects.clone())));
+        let factions = [&givers.alliance, &givers.horde].into_iter().flatten();
+        union(ends, factions.map(|value| (value.creatures.clone(), value.objects.clone())));
     }
     relations
 }
@@ -457,16 +485,19 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             .merge(|observations| (observations[0].entity_id > max.quest).then(|| SessionFactions::new(observations)))?,
     );
     let by_faction = |id: i64| (id > max.quest).then(|| session_factions.get(&id));
-    let (finished_by, finished_by_factions) = unzip(acc.finished_by.finish()?.merge(|observations| {
+    let (finished_by_both, finished_by_factions) = unzip(acc.finished_by.finish()?.merge(|observations| {
         let id = observations[0].entity_id;
-        let factions = by_faction(id).map(|factions| givers_by_faction(observations, factions, merge_finishers));
-        (merge_finishers(observations), factions)
+        let of_factions = |factions| seen_and_exported(observations, |givers| givers_by_faction(givers, factions, finished_by::merge));
+        (seen_and_exported(observations, finished_by::merge), by_faction(id).map(of_factions))
     })?);
-    let finished_by = only_defined(finished_by);
+    // The turn-in points are placed on the finishers as seen, though the ignored ones are left
+    // out of the export.
+    let seen_finished_by = only_defined(finished_by_both.iter().map(|(&id, both)| (id, both.seen.clone())).collect());
+    let finished_by = only_defined(finished_by_both.into_iter().map(|(id, both)| (id, both.exported)).collect());
     // Quest turn-in POIs are spawns of the quest's single finisher: they join its spawn
     // observations, after those (TS `store.groups([key, extraKey])`), in fold order.
     let (mut npc_spawns, mut object_spawns) = (acc.npc_spawns, acc.object_spawns);
-    acc.turn_in_poi.finish()?.for_each(|poi| match turn_in_poi_spawn(&poi, &finished_by) {
+    acc.turn_in_poi.finish()?.for_each(|poi| match turn_in_poi_spawn(&poi, &seen_finished_by) {
         Some(TurnInSpawn::Npc(spawn)) => npc_spawns.add([spawn]),
         Some(TurnInSpawn::Object(spawn)) => object_spawns.add([spawn]),
         None => Ok(()),
@@ -486,8 +517,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
 
     let (started_by, started_by_factions) = unzip(acc.started_by.finish()?.merge(|observations| {
         let id = observations[0].entity_id;
-        let factions = by_faction(id).map(|factions| givers_by_faction(observations, factions, merge_starters));
-        (merge_starters(observations), factions)
+        let of_factions = |factions| seen_and_exported(observations, |givers| givers_by_faction(givers, factions, started_by::merge));
+        (without_ignored_givers(observations, started_by::merge), by_faction(id).map(of_factions))
     })?);
     let started_by = only_defined(started_by);
     let friendly_to_faction = acc.npc_friendly_to_faction.finish()?.merge(friendly_to_faction::merge)?;
@@ -624,9 +655,9 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     // this order of fields. The static quest corrections leave them out, but the NPCs and objects
     // keep both factions' relations.
     let mut faction_splits = FactionSplits::default();
-    let split_finishers = faction_splits.add("finishedBy", only_defined(finished_by_factions), |a, b| a == b, finished_by_js);
-    let split_starters = faction_splits.add("startedBy", only_defined(started_by_factions), |a, b| a == b, started_by_js);
-    faction_splits.add(
+    let split_finishers = faction_splits.add_givers("finishedBy", only_defined(finished_by_factions), finished_by_js);
+    let split_starters = faction_splits.add_givers("startedBy", only_defined(started_by_factions), started_by_js);
+    faction_splits.add_others(
         "reputationReward",
         only_defined(reputation_reward_factions),
         reputation_reward::print_alike,
@@ -744,13 +775,11 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     let static_quests: Vec<(i64, Record)> = exported_quests
         .into_iter()
         .filter_map(|(id, record)| {
-            let kept: Record = match faction_splits.alliance.get(&id) {
-                Some(split) => record
-                    .into_iter()
-                    .filter(|(field, _)| !split.iter().any(|(split_field, _)| split_field == field))
-                    .collect(),
-                None => record,
-            };
+            // A faction left with no giver has no value of the field, so a field is split when
+            // either faction has it.
+            let splits = [faction_splits.alliance.get(&id), faction_splits.horde.get(&id)];
+            let is_split = |field: &str| splits.iter().flatten().any(|split| split.iter().any(|(split_field, _)| split_field == field));
+            let kept: Record = record.into_iter().filter(|(field, _)| !is_split(field)).collect();
             (!kept.is_empty()).then_some((id, kept))
         })
         .collect();
@@ -1787,6 +1816,101 @@ mod tests {
 
         assert_exported_nowhere(&bundle, IGNORED_NPC);
         assert!(module(&bundle, "foreverNpcTraces.lua").contains("[256386] = {"));
+    }
+
+    #[test]
+    fn still_splits_the_finishers_by_faction_when_the_alliances_is_ignored() {
+        let bundle = writ_turned_in((IGNORED_NPC, 2566.0), (256386, 2566.0), WRIT);
+
+        assert_exported_nowhere(&bundle, IGNORED_NPC);
+        assert!(!module(&bundle, "foreverQuestTraces.lua").contains("256386"));
+        let dynamic = module(&bundle, "foreverQuestDynamicTraces.lua");
+        let horde = "    local questFixesHorde = {\n        [94212] = {\n            [questKeys.finishedBy] = {{256386}},";
+        assert!(dynamic.contains(horde), "{dynamic}");
+        assert!(dynamic.contains("    local questFixesAlliance = {\n    }"), "{dynamic}");
+    }
+
+    #[test]
+    fn still_splits_the_starters_by_faction_when_the_alliances_is_ignored() {
+        let starter_sessions = |faction: Faction, starter: i64| {
+            (0..MIN_GIVER_SESSIONS).map(move |_| StagedSession {
+                quest_factions: vec![obs(WRIT, faction)],
+                started_by: vec![obs(WRIT, StartedByStarter::Creature(starter))],
+                ..StagedSession::default()
+            })
+        };
+        let sessions = starter_sessions(Faction::Alliance, IGNORED_NPC).chain(starter_sessions(Faction::Horde, 256386));
+        let bundle = finalized(sessions.collect());
+
+        assert_exported_nowhere(&bundle, IGNORED_NPC);
+        assert!(!module(&bundle, "foreverQuestTraces.lua").contains("256386"));
+        let dynamic = module(&bundle, "foreverQuestDynamicTraces.lua");
+        let horde = "    local questFixesHorde = {\n        [94212] = {\n            [questKeys.startedBy] = {{256386}},";
+        assert!(dynamic.contains(horde), "{dynamic}");
+    }
+
+    // describe("finishers that are ignored")
+
+    /// `count` sessions that turned in the writ at `finisher` and showed its turn-in point.
+    fn finisher_sessions(finisher: FinishedByFinisher, count: usize) -> Vec<StagedSession> {
+        let turn_in_point = TurnInPoiValue {
+            zone_id: 12.0,
+            x: 43.79,
+            y: 65.9,
+        };
+        (0..count)
+            .map(|_| StagedSession {
+                finished_by: vec![obs(WRIT, finisher)],
+                turn_in_poi: vec![obs(WRIT, turn_in_point)],
+                ..StagedSession::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn exports_nothing_for_a_quest_whose_only_finisher_is_an_ignored_npc() {
+        let bundle = finalized(finisher_sessions(FinishedByFinisher::Creature(IGNORED_NPC), MIN_GIVER_SESSIONS));
+
+        assert_exported_nowhere(&bundle, IGNORED_NPC);
+    }
+
+    #[test]
+    fn exports_nothing_for_a_quest_whose_only_finisher_is_an_ignored_object() {
+        let bundle = finalized(finisher_sessions(FinishedByFinisher::Object(IGNORED_OBJECT), MIN_GIVER_SESSIONS));
+
+        assert_exported_nowhere(&bundle, IGNORED_OBJECT);
+    }
+
+    #[test]
+    fn exports_a_finisher_the_ignored_ones_many_sessions_would_have_left_out() {
+        // 5 of 2,000 sessions is below MIN_GIVER_SHARE of the strongest giver, which the ignored
+        // one would be.
+        let mut sessions = finisher_sessions(FinishedByFinisher::Creature(IGNORED_NPC), 2000);
+        sessions.extend(finisher_sessions(FinishedByFinisher::Creature(256386), MIN_GIVER_SESSIONS));
+        let quests = module(&finalized(sessions), "foreverQuestTraces.lua").to_owned();
+
+        assert!(quests.contains("[questKeys.finishedBy_add] = {{256386}},"), "{quests}");
+    }
+
+    // describe("turn-in points of a quest with an ignored finisher")
+
+    #[test]
+    fn places_the_turn_in_point_at_the_single_finisher() {
+        let bundle = finalized(finisher_sessions(FinishedByFinisher::Creature(256386), MIN_GIVER_SESSIONS));
+        let npcs = module(&bundle, "foreverNpcTraces.lua");
+
+        assert!(npcs.contains("[npcKeys.spawns] = {[12]={{43.79,65.9}}}"), "{npcs}");
+    }
+
+    #[test]
+    fn does_not_place_it_at_the_finisher_left_once_the_ignored_one_is_removed_as_there_were_two() {
+        let mut sessions = finisher_sessions(FinishedByFinisher::Creature(IGNORED_NPC), MIN_GIVER_SESSIONS);
+        sessions.extend(finisher_sessions(FinishedByFinisher::Creature(256386), MIN_GIVER_SESSIONS));
+        let bundle = finalized(sessions);
+        let npcs = module(&bundle, "foreverNpcTraces.lua");
+
+        assert!(!npcs.contains("npcKeys.spawns"), "{npcs}");
+        assert!(npcs.contains("[256386] = {"), "{npcs}");
     }
 
     #[test]
