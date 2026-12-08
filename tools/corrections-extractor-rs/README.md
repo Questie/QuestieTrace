@@ -1,6 +1,6 @@
 # corrections-extractor-rs
 
-The corrections extractor. It reads the submissions of the trace archive, from the archive bucket, a directory of packs or a local [trace-data](https://github.com/Questie/trace-data) checkout, and writes Questie's correction and translation modules, which [the extractor's README](../corrections-extractor/README.md#output) describes. It keeps what it observed in each submission, so a run reads only the submissions that are new. It was ported from the TypeScript tool in `tools/corrections-extractor`, which is deprecated. See [DESIGN.md](DESIGN.md) for how it is built.
+The corrections extractor. It reads the submissions of the trace archive, from the archive bucket, a directory of packs or a local [trace-data](https://github.com/Questie/trace-data) checkout, and writes Questie's correction and translation modules, which [OUTPUT.md](OUTPUT.md) describes with the rules behind them. It keeps what it observed in each submission, so a run reads only the submissions that are new. See [DESIGN.md](DESIGN.md) for how it is built.
 
 Every tool for packs, the backfill and the compactor among them, is listed with its command in [PACKS.md](PACKS.md).
 
@@ -66,7 +66,7 @@ cargo run --release -- --trace-data ../../../trace-data    # a trace-data JSON c
 | `--offline` | | Read no archive: make the output again of what the store holds, as the archive was last listed |
 | `--store DIR` | `$TRACE_STORE_DIR`, or `observation-store` | The observation store: where what is observed is kept between runs |
 | `--output DIR` | `output`, or `output/sample-<PERCENT>` | Where the modules go |
-| `--sample PERCENT` | `$EXTRACT_SAMPLE` | Only this percentage of submissions, the same ones every run (and the same ones as the TypeScript tool's sample) |
+| `--sample PERCENT` | `$EXTRACT_SAMPLE` | Only this percentage of submissions, the same ones every run |
 | `--threads N` | one per core | Threads that read, decode and observe, and that read the store. With `--remote` each downloads its own batches, so more threads than cores help when the download is what the run waits for |
 | `--spill-dir DIR` | `<output>.spill`, beside the output | Where the observations of the fields with a custom merge go while the run lasts. It must be missing, empty, or left by a stopped run; it is emptied at the end, and removed if the run made it |
 | `--spill-segment-mib N` | 256 | How much of one field's observations is merged at a time: memory follows it, at a few times as much |
@@ -112,17 +112,7 @@ Every accepted submission is in `packs/` of the London archive bucket `intake-ar
 
 Traces the compactor has not packed yet, those of about the last 48 hours in `loose/`, are in neither.
 
-[The extractor's README](../corrections-extractor/README.md#output) says what each output file holds: `forever{Npc,Quest,Item,Object}Traces.lua`, `foreverQuestDynamicTraces.lua`, `killCredit-review.json`, `xpDB-traces.lua`, `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`, which is written last and marks a complete run.
-
-## Comparing with the TypeScript tool
-
-The TypeScript tool is deprecated, and new rules go into this one. The two write the same files as of the commit [PARITY.md](PARITY.md) names: on a 1% sample, and on the whole archive against the TypeScript output in QuestieDB.
-
-```sh
-TRACE_DATA_DIR=../../../trace-data scripts/parity.sh 1
-```
-
-runs both tools on the same 1% sample and diffs every output file; only the generation timestamps may differ. Run it after a change to observers, merges or writers that is meant to keep the output.
+[OUTPUT.md](OUTPUT.md) says what each output file holds: `forever{Npc,Quest,Item,Object}Traces.lua`, `foreverQuestDynamicTraces.lua`, `killCredit-review.json`, `xpDB-traces.lua`, `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`, which is written last and marks a complete run.
 
 ## Development
 

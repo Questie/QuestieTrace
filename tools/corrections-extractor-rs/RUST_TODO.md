@@ -3,11 +3,10 @@
 Found while porting the corrections extractor to parity with TypeScript master `bb3a238`
 (December 5, 2026), in the reviews of that port, while validating the relations tie floor, and
 while building the observation store and the bucket reader (December 7).
-Each item says where it is, why it matters and what to do. The first section holds rules the
-TypeScript tool has too. That tool is deprecated, so change them in Rust, and expect
-`scripts/parity.sh` to show that difference and no other.
+Each item says where it is, why it matters and what to do. The first section holds rules that
+came over from the TypeScript tool as they were and are worth another look.
 
-## Rules the TypeScript tool has too
+## Rules to look at again
 
 ### Which progress text an objective gets depends on observation order
 
@@ -22,8 +21,8 @@ TypeScript tool has too. That tool is deprecated, so change them in Rust, and ex
 
 ### What ignoring an NPC or object does besides leaving it out
 
-Found when the ignored NPC 6110000 and object 7983211 were ported (December 8). Both tools do the
-same; each may not be what is wanted:
+Found when the ignored NPC 6110000 and object 7983211 were ported (December 8). The TypeScript tool
+did the same; each may not be what is wanted:
 
 - A kill credit based on the ignored NPC is dropped from the quest's objectives, yet its entry stays
   in `killCredit-review.json` when the quest's other objectives are still exported.
@@ -32,25 +31,6 @@ same; each may not be what is wanted:
   objectives.
 - When the ignored NPC is a quest's single finisher as seen, the quest's turn-in points go to it and
   are discarded. The finisher that is exported gets none.
-
-## TypeScript bugs the review found (Rust already handles them)
-
-- **A NaN reputation standing.** Traces are CBOR, which holds NaN and infinities. TS skips the
-  faction in memory, but its on-disk store writes the reward as `[faction, null]` (JSON.stringify).
-  Infinite gains also become `null`. Rust crashed on this until ebedbec; it now reads a non-finite
-  standing as missing. TS should do the same where it reads `currentStanding` and `barValue`.
-- **`readMergeCsv` matches locales by suffix** (`extract/merge/resources/csv.ts`): a crafted locale
-  such as `"71139.enUS"` finds the enUS ItemSparse file. Rust matches the locale list exactly. Only
-  fake locales are affected. Match the exact `<table>.<locale>.csv` name.
-- **Six tests that pass with the rule they cover removed.** The Rust copies were fixed in ea028cf
-  (see that commit for each case); the TS originals still have the gaps:
-  - the enUS window across samples in another locale;
-  - a done word must be last or followed by a preposition;
-  - progress matches skip texts with a redacted player name (no test at all);
-  - credited monster objectives skip redacted and optional texts;
-  - items missing from the CSVs (the fixture puts enUS names in the lookups, which production
-    never does);
-  - 40 yards per map unit for unknown zones (the test accepted about 16 to 80).
 
 ## Rust
 
