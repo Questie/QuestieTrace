@@ -12,7 +12,7 @@ use crate::lua::{write_corrections, write_dynamic_corrections, write_lookup, wri
 use crate::merge::item::drops;
 use crate::merge::npc::{friendly_to_faction, level, rank, spawns as npc_spawns};
 use crate::merge::object::spawns as object_spawns;
-use crate::merge::quest::character_requirements::{merge_character_requirements, CharacterRequirements};
+use crate::merge::quest::character_requirements::{merge_character_requirements, CharacterCounts, CharacterRequirements};
 use crate::merge::quest::characters::CharacterTally;
 use crate::merge::quest::faction_split::{givers_by_faction, is_faction_split, FactionValues, SessionFactions};
 use crate::merge::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
@@ -22,7 +22,7 @@ use crate::merge::scalars::ScalarSummary;
 use crate::observation::Confidence;
 use crate::observe::{MaxIds, MAX_IDS};
 use crate::observers::quest::trigger_end::QuestTriggerEndValue;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use serde::Serialize;
 use spill::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -819,16 +819,26 @@ fn relations_to_new_entities(starters: Option<Ids>, finishers: Option<Ids>, max:
     (record, starts, ends)
 }
 
+/// index.ts `playedCounts`: characters played per (raceId, classId): the most contributors the
+/// combination had at any one level, as a character is seen at every level it played.
+fn played_counts(character_levels: &CharacterTally) -> CharacterCounts {
+    let mut counts = CharacterCounts::new();
+    for (_, characters) in character_levels.counts() {
+        for (character, count) in characters {
+            let most = counts.entry(character).or_insert(0);
+            *most = (*most).max(count);
+        }
+    }
+    counts
+}
+
 /// index.ts `mergeAllCharacterRequirements`: requiredRaces and requiredClasses of every quest the
 /// characters of the sessions saw, counted by their distinct contributors.
 fn merge_all_character_requirements(quest_characters: &CharacterTally, character_levels: &CharacterTally) -> IndexMap<i64, CharacterRequirements> {
-    let played_classes: IndexSet<Num> = character_levels
-        .counts()
-        .flat_map(|(_, characters)| characters.into_keys().map(|(_, class_id)| class_id))
-        .collect();
+    let played = played_counts(character_levels);
     quest_characters
         .counts()
-        .map(|(quest_id, sightings)| (quest_id, merge_character_requirements(&sightings, &played_classes)))
+        .map(|(quest_id, sightings)| (quest_id, merge_character_requirements(&sightings, &played)))
         .collect()
 }
 
@@ -1294,10 +1304,10 @@ mod tests {
     }
 
     #[test]
-    fn exports_the_horde_and_paladins_for_a_quest_a_single_undead_paladin_saw() {
+    fn exports_the_horde_races_that_play_paladins_for_a_quest_a_single_undead_paladin_saw() {
         let quests = seen_by(1, &[UNDEAD], &[PALADIN], QUEST);
         assert!(
-            quests.contains("[questKeys.requiredRaces] = raceIDs.ALL_HORDE,\n            [questKeys.requiredClasses] = classIDs.PALADIN,"),
+            quests.contains("[questKeys.requiredRaces] = raceIDs.ORC + raceIDs.UNDEAD,\n            [questKeys.requiredClasses] = classIDs.PALADIN,"),
             "{quests}"
         );
     }

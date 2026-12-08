@@ -707,6 +707,8 @@ mod tests {
             (0.0, "raceIDs.NONE"),
             (1.0 + 4.0 + 8.0 + 64.0 + 4294967296.0, "raceIDs.ALL_ALLIANCE"),
             (2.0 + 16.0 + 32.0 + 128.0 + 8589934592.0, "raceIDs.ALL_HORDE"),
+            (32.0, "raceIDs.TAUREN"),
+            (4.0 + 4294967296.0, "raceIDs.DWARF + raceIDs.SKYBORNE_ALLIANCE"),
             (4294967296.0 + 8589934592.0, "raceIDs.SKYBORNE_ALLIANCE + raceIDs.SKYBORNE_HORDE"),
             (16.0 + 1024.0, "raceIDs.UNDEAD + 1024"),
         ];
