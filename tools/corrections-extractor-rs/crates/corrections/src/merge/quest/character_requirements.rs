@@ -8,8 +8,10 @@
 //! Every race seen is allowed, however rarely. Of the races not seen, those of the faction seen
 //! are left out when no character of them played an allowed class (the class mask hides it from
 //! them anyway) or when [`MIN_EXPECTED_SIGHTINGS`] of them were expected: the characters that saw
-//! the quest, times the race's share of the faction's characters of an allowed class. Races come
-//! after classes, as the classes seen decide who could have seen the quest.
+//! the quest, times the race's share of the faction's characters of an allowed class. When races
+//! were only left out for their classes, the faction's mask is written instead, as it hides the
+//! quest from the same characters. Races come after classes, as the classes seen decide who could
+//! have seen the quest.
 //!
 //! Both factions seen means 0 (every race), unless only Skyborne races were seen: the same test
 //! runs over the races of both factions then, and 0 stays when a race of neither Skyborne kind is
@@ -131,6 +133,13 @@ pub fn merge_character_requirements(sightings: &CharacterCounts, played: &Charac
     if alliance && horde && !kept.iter().all(|(race, _)| SKYBORNE.contains(race)) {
         return decided(Some(0.0));
     }
+    // Races left out only for playing no allowed class are hidden by the class mask already: the
+    // faction reads easier.
+    let expected_but_unseen = pool.iter().any(|entry| !kept.contains(entry) && played_of(entry.0) > 0);
+    let one_faction = !(alliance && horde);
+    if one_faction && !expected_but_unseen {
+        return decided(Some(faction.mask));
+    }
     decided(Some(kept.iter().fold(0.0, |mask, (_, bit)| mask + bit)))
 }
 
@@ -218,14 +227,14 @@ mod tests {
     }
 
     #[test]
-    fn allows_only_the_races_of_the_classes_seen_when_few_characters_saw_the_quest() {
-        assert_eq!(merge(&sightings(&[DWARF], &[PALADIN], 1)).required_races, Some(BIT_HUMAN + BIT_DWARF));
+    fn allows_the_faction_when_only_races_with_no_character_of_an_allowed_class_are_left_out() {
+        assert_eq!(merge(&sightings(&[DWARF], &[PALADIN], 1)).required_races, Some(ALL_ALLIANCE));
+        assert_eq!(merge(&sightings(&[TAUREN], &[DRUID], 1)).required_races, Some(ALL_HORDE));
     }
 
     #[test]
-    fn leaves_out_a_race_with_no_character_of_an_allowed_class() {
+    fn leaves_out_a_race_with_no_character_of_an_allowed_class_along_with_one_expected_but_not_seen() {
         assert_eq!(merge(&sightings(&[TAUREN], &[DRUID], 100)).required_races, Some(BIT_TAUREN));
-        assert_eq!(merge(&sightings(&[TAUREN], &[DRUID], 1)).required_races, Some(BIT_TAUREN + BIT_SKYBORNE_HORDE));
     }
 
     #[test]
@@ -236,7 +245,7 @@ mod tests {
 
     #[test]
     fn keeps_a_skyborne_race_seen_with_a_race_quest() {
-        let seen = seen(&[(TAUREN, DRUID, 100), (SKYBORNE_HORDE, DRUID, 1)]);
+        let seen = seen(&[(TAUREN, WARRIOR, 100), (SKYBORNE_HORDE, WARRIOR, 1)]);
         assert_eq!(merge(&seen).required_races, Some(BIT_TAUREN + BIT_SKYBORNE_HORDE));
     }
 

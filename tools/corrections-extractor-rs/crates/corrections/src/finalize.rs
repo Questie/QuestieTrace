@@ -1327,10 +1327,10 @@ mod tests {
     }
 
     #[test]
-    fn exports_the_horde_races_that_play_paladins_for_a_quest_a_single_undead_paladin_saw() {
+    fn exports_the_horde_and_paladins_for_a_quest_a_single_undead_paladin_saw() {
         let quests = seen_by(1, &[UNDEAD], &[PALADIN], QUEST);
         assert!(
-            quests.contains("[questKeys.requiredRaces] = raceIDs.ORC + raceIDs.UNDEAD,\n            [questKeys.requiredClasses] = classIDs.PALADIN,"),
+            quests.contains("[questKeys.requiredRaces] = raceIDs.ALL_HORDE,\n            [questKeys.requiredClasses] = classIDs.PALADIN,"),
             "{quests}"
         );
     }
