@@ -1,24 +1,59 @@
 # corrections-extractor-rs
 
-A Rust port of [corrections-extractor](../corrections-extractor/README.md): it reads the submissions of the trace archive, from the archive bucket, a directory of packs or a local [trace-data](https://github.com/Questie/trace-data) checkout, and writes the same Questie correction and translation modules. It keeps what it observed in each submission, so a run reads only the submissions that are new. See [DESIGN.md](DESIGN.md) for how it is built and what has to match the TypeScript tool.
+The corrections extractor. It reads the submissions of the trace archive, from the archive bucket, a directory of packs or a local [trace-data](https://github.com/Questie/trace-data) checkout, and writes Questie's correction and translation modules, which [the extractor's README](../corrections-extractor/README.md#output) describes. It keeps what it observed in each submission, so a run reads only the submissions that are new. It was ported from the TypeScript tool in `tools/corrections-extractor`, which is deprecated. See [DESIGN.md](DESIGN.md) for how it is built.
 
 Every tool for packs, the backfill and the compactor among them, is listed with its command in [PACKS.md](PACKS.md).
 
 [FUTURE.md](FUTURE.md) lists the improvements still open (incremental relations runs, cooccurrence's memory, ...),
 with the numbers behind them and when each becomes worth doing.
 
-## Requirements
+## Getting started
 
-- Rust 1.89 or newer (`cargo`)
+You need Rust 1.89 or newer (`cargo`) and a read-only key for the archive bucket. You do not need rclone, or a copy of the archive.
+
+1. **Get a key.** Everyone reads the bucket with a read-only key of their own. trace-intake's [docs/dataset.md](https://github.com/Questie/trace-intake/blob/ovh-migration/docs/dataset.md#packs) says how the key and the remote are set up.
+
+2. **Put the key in an rclone configuration.** The extractor reads it from the file rclone uses: `~/.config/rclone/rclone.conf`, or `%APPDATA%\rclone\rclone.conf` on Windows. Add the remote, with your two keys:
+
+   ```ini
+   [ovhcloud-uk]
+   type = s3
+   provider = OVHcloud
+   endpoint = https://s3.uk.io.cloud.ovh.net/
+   region = uk
+   access_key_id = <your access key>
+   secret_access_key = <your secret key>
+   ```
+
+   A configuration kept somewhere else is named with `--rclone-config FILE` or `RCLONE_CONFIG`. An encrypted one cannot be read. The extractor lists and downloads with the key, and does nothing else with it.
+
+3. **Build, and run.**
+
+   ```sh
+   cd tools/corrections-extractor-rs
+   cargo build --release
+   target/release/corrections-extractor-rs --remote ovhcloud-uk:intake-archive-bucket
+   ```
+
+   The modules are written to `output/`. The first run downloads the whole archive, about 425 GiB, and keeps none of it: it keeps what it observed, 14 GB in `observation-store/`. It can be stopped at any time and goes on where it was the next time.
+
+From then on:
+
+| To | Run | On the whole archive |
+|---|---|---|
+| Add the submissions that arrived since | The same command again | 6 minutes, and the download of what is new: about 15 GB a day |
+| See what a change to a merge, a writer or an export rule does | `corrections-extractor-rs --offline` | 5 minutes, without the bucket |
+| Work on an observer | `corrections-extractor-rs --remote ovhcloud-uk:intake-archive-bucket --sample 1` | A change to an observer starts the store anew, which on a sample is 1% of the download. Run the whole archive once when the change is done |
+
+`TRACE_REMOTE=ovhcloud-uk:intake-archive-bucket` in the environment saves naming the bucket every time.
 
 ## Usage
 
+Besides the bucket, a run reads a copy of the archive on disk:
+
 ```sh
-cd tools/corrections-extractor-rs
-cargo run --release -- --remote ovhcloud-uk:intake-archive-bucket   # the archive bucket
-cargo run --release -- --trace-data ../../../trace-packs            # or a directory that holds packs/
-cargo run --release -- --trace-data ../../../trace-data             # or a trace-data JSON checkout
-cargo run --release -- --offline                                    # the output again, reading no archive
+cargo run --release -- --trace-data ../../../trace-packs   # a directory that holds packs/
+cargo run --release -- --trace-data ../../../trace-data    # a trace-data JSON checkout
 ```
 
 | Option | Default | |
@@ -56,7 +91,7 @@ On the whole archive (667,424 submissions on 2026-12-07), with 16 threads on a m
 
 ### Where the archive is read from
 
-Every accepted submission is in `packs/` of the London archive bucket `intake-archive-bucket`, about 425 GiB on 2026-12-05; the compactor adds about one pack an hour. A run reads them in one of two ways, both with a personal read-only key in an rclone configuration (trace-intake's [docs/dataset.md](https://github.com/Questie/trace-intake/blob/ovh-migration/docs/dataset.md#packs) has the key and the remote):
+Every accepted submission is in `packs/` of the London archive bucket `intake-archive-bucket`, about 425 GiB on 2026-12-05; the compactor adds about one pack an hour. A run reads them in one of two ways, both with the read-only key of [Getting started](#getting-started):
 
 - **From the bucket, storing none of it.** The run downloads the indexes of the packs that are new, which it keeps beside the store (`pack-indexes/`, 76 MB), then the submissions it has yet to observe, and writes none of those to disk: only what it observed. The first run takes as long as the download of the whole archive; the next ones download what is new. A sample downloads only its submissions (`--sample 1` is about 1% of the bytes).
 
@@ -66,7 +101,7 @@ Every accepted submission is in `packs/` of the London archive bucket `intake-ar
 
   A download that fails after its retries, or a pack the compactor rewrote while the run read it, ends the run and keeps the previous output: run it again, and it goes on where it stopped.
 
-- **From a mirror on disk.** Sync the packs once, then pass the directory that holds `packs/`. Why the sync compares sizes is in the same document.
+- **From a mirror on disk.** Sync the packs once, then pass the directory that holds `packs/`. Why the sync compares sizes is in trace-intake's [docs/dataset.md](https://github.com/Questie/trace-intake/blob/ovh-migration/docs/dataset.md#packs).
 
   ```sh
   rclone sync ovhcloud-uk:intake-archive-bucket/packs ../../../trace-packs/packs \
@@ -75,17 +110,17 @@ Every accepted submission is in `packs/` of the London archive bucket `intake-ar
 
 Traces the compactor has not packed yet, those of about the last 48 hours in `loose/`, are in neither.
 
-The output files are those of the TypeScript tool: `forever{Npc,Quest,Item,Object}Traces.lua`, `foreverQuestDynamicTraces.lua`, `killCredit-review.json`, `xpDB-traces.lua`, `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`, which is written last and marks a complete run.
+[The extractor's README](../corrections-extractor/README.md#output) says what each output file holds: `forever{Npc,Quest,Item,Object}Traces.lua`, `foreverQuestDynamicTraces.lua`, `killCredit-review.json`, `xpDB-traces.lua`, `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`, which is written last and marks a complete run.
 
-## Parity with the TypeScript tool
+## Comparing with the TypeScript tool
+
+The TypeScript tool is deprecated. The Rust tool writes the same files as it does at the commit [PARITY.md](PARITY.md) names, and the changes made to the TypeScript tool since then are still to be ported: PARITY.md is the procedure for that. Until they are,
 
 ```sh
 TRACE_DATA_DIR=../../../trace-data scripts/parity.sh 1
 ```
 
-runs both tools on the same 1% sample and diffs every output file; only the generation timestamps may differ. Run it after any change to observers, merges or writers.
-
-To port the TypeScript tool's newer changes, follow [PARITY.md](PARITY.md).
+runs both tools on the same 1% sample and diffs every output file; only the generation timestamps may differ. Run it after a change to observers, merges or writers that is meant to keep the output. Once the last change is ported, the rules change here and the comparison ends.
 
 ## Development
 

@@ -14,8 +14,8 @@ primary way to turn trace-data into corrections; the TypeScript extractor
 Relations was already written as natural Rust (outputs compared by value). The field extractor
 (`crates/corrections`) was not: it was ported to be byte-identical with the TypeScript tool, down
 to error texts, so it carries a layer that imitates JavaScript. As the primary extractor it no
-longer needs to: the TypeScript tool stops being the definition of right, and becomes a reference
-for one last comparison.
+longer needs to: the TypeScript tool stops being the definition of right, and is what the Rust
+one is compared with one last time.
 
 ## Context for a fresh session
 
@@ -36,7 +36,7 @@ for one last comparison.
     --all-targets -- -D warnings && cargo test`.
   - Rust extractor: `cargo run --release -p corrections -- --trace-data ~/projects/trace-data
     --sample 5 --output <dir>` (full archive: drop `--sample`; about 7 min, 11 GB).
-  - TypeScript extractor (the reference): run a copy of master's
+  - TypeScript extractor (deprecated, for the comparison): run a copy of master's
     `tools/corrections-extractor` (`git archive origin/master tools/corrections-extractor`,
     `node_modules` symlinked from the checkout) with `TRACE_DATA_DIR=~/projects/trace-data
     EXTRACT_SAMPLE=5 TRACE_STORE_DIR=<a scratch dir> npm run extract`. Always set
@@ -101,7 +101,7 @@ for one last comparison.
 3. The audit workflow survives in some form (decision 2 below).
 4. CI builds, lints and tests the Rust workspace; the docs describe the Rust tools as the way to
    run things; an ADR records the switch.
-5. The TypeScript extractor is deleted, or explicitly kept as a frozen reference.
+5. The TypeScript extractor is deleted, or explicitly kept, frozen and marked as deprecated.
 
 ## Work, in order
 
@@ -164,9 +164,10 @@ output.
    reads directly (`read_json`), one file per run, no new dependencies; (b) write Parquet like the
    TypeScript store (the `arrow`/`parquet` crates are large); (c) no audit output. Recommendation:
    (a).
-3. **The TypeScript extractor:** delete it at the switch, or keep it frozen as a reference for one
-   release cycle. Recommendation: keep it frozen until the first release built from the Rust
-   output, then delete.
+3. **The TypeScript extractor:** delete it at the switch, or keep it frozen for one release
+   cycle. Recommendation: keep it frozen until the first release built from the Rust output, then
+   delete. Decided (2026-12-08): it is kept and marked deprecated in its README. Once its last
+   changes are ported, it is no longer what the Rust extractor is compared with.
 4. **One home:** Exporters has its own, older copy of the TypeScript extractor and its dump spawns
    the TypeScript relations pipeline. Point the dump at the Rust binaries (they read the same
    environment variables), or move the Rust tools to Exporters? Either way, only one copy of the

@@ -1,11 +1,14 @@
 # corrections-extractor-rs: design
 
-A Rust port of `tools/corrections-extractor`. It reads every submission of a local trace-data
-checkout and writes the same output files: `forever{Npc,Quest,Item,Object}Traces.lua`,
-`xpDB-traces.lua`, `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`.
+The corrections extractor, in Rust. It reads every submission of the trace archive and writes
+`forever{Npc,Quest,Item,Object}Traces.lua`, `xpDB-traces.lua`,
+`lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`.
 
-The TypeScript tool is the reference. Until it is retired, every change here is checked by
-running both on the same sample and diffing the outputs (see `scripts/parity.sh`).
+It was ported from the TypeScript tool in `tools/corrections-extractor`, which is deprecated, and
+writes what that tool writes at the parity point named in [PARITY.md](PARITY.md). Until the
+changes made to the TypeScript tool since that point are ported, a change here that is meant to
+keep the output is checked by running both on the same sample and diffing what they write
+(`scripts/parity.sh`). After that, the rules change here.
 
 ## Why a port, and what changes
 
@@ -88,9 +91,11 @@ crates.io. Reading the packs is not part of it either: what a frame reads as is 
 the checksums the pack's index lists for it, which are its fingerprint, and a frame that reads
 as something else is a submission that could not be read (`trace-pack/src/source.rs`).
 
-## Behaviour that must match the TypeScript tool exactly
+## Behaviour kept from the TypeScript tool
 
-These decide the output bytes; each one was a parity bug or would be.
+These decide the output bytes. Each was made to match the TypeScript tool when this one was
+ported, and was a difference in the output or would have been. Change one on purpose, not by
+accident.
 
 - **Value shapes.** The CBOR decoder normalizes tables the way `core/trace-data/cbor.ts`
   does: a table whose keys are exactly `1..n` is an array unless its first value is itself a

@@ -471,10 +471,12 @@ All design decisions are documented in `specs/`. Before implementing significant
 
 ## Rust extractor parity
 
-`tools/corrections-extractor-rs` is a Rust port of `tools/corrections-extractor` and must produce
-the same output. When asked to bring it up to parity with the TypeScript extractor, follow
-`tools/corrections-extractor-rs/PARITY.md`. It covers the scope, the reference run, porting rules
-and the gate.
+`tools/corrections-extractor-rs` is the corrections extractor. It was ported from
+`tools/corrections-extractor` (TypeScript), which is deprecated: new rules go into the Rust tool.
+Until the last changes made to the TypeScript tool are ported, the two must write the same
+output. When asked to bring the Rust extractor up to parity with the TypeScript one, follow
+`tools/corrections-extractor-rs/PARITY.md`. It covers the scope, the TypeScript output to compare
+with, porting rules and the gate.
 
 ## Forbidden Patterns
 

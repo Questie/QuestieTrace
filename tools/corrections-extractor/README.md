@@ -4,58 +4,20 @@ Extracts Questie DB corrections and translations from every submission in the OV
 
 The output is a set of CORRECTIONS modules (only fields we actually observed), meant to be layered on top of Questie's base DB, not a full DB dump. Only sessions from WoW Forever builds (interfaceVersion `16xxx`) are used, and only IDs above the known Classic maximum per entity are exported (except quest XP, which is exported for every quest, and the translations, which cover every observed ID).
 
-## Requirements
+## Running it
 
-- Node.js 24
-- npm
-
-## Installation
+The extraction is run with the Rust tool in [`tools/corrections-extractor-rs`](../corrections-extractor-rs/README.md). It writes the same files as the TypeScript tool in this directory, reads the archive bucket without keeping a copy of it, and reads only the submissions that are new:
 
 ```sh
-cd tools/corrections-extractor
-npm ci
+cd tools/corrections-extractor-rs
+cargo build --release
+target/release/corrections-extractor-rs --remote ovhcloud-uk:intake-archive-bucket   # read what is new, write output/
+target/release/corrections-extractor-rs --offline                                    # write output/ again, reading no archive
 ```
 
-## Usage
+It needs Rust 1.89 or newer, and a read-only key for the bucket in an rclone configuration. [Getting started](../corrections-extractor-rs/README.md#getting-started) in its README has the setup, and the rest of it the options and what a run costs.
 
-```sh
-npm run extract
-```
-
-Submissions come from one of two sources:
-
-- By default the archive bucket, through [rclone](https://rclone.org) and the team's remote `ovhcloud-de:trace-intake-ovh`. Set `TRACE_REMOTE` to use another remote. Only the submissions not observed yet are downloaded, 1000 at a time, into a temporary directory that is removed after each batch. The next batch downloads while the current one is observed.
-- A local `trace-data` checkout when `TRACE_DATA_DIR` is set, e.g. `TRACE_DATA_DIR=../../../trace-data npm run extract`.
-
-Every new `submissions/<yyyy-mm>/*.json` file is decoded natively (print encoding, raw deflate, CBOR) and observed in worker threads (one per CPU core but one). Set `EXTRACT_WORKERS` to use fewer threads, e.g. `EXTRACT_WORKERS=4 npm run extract` (`0` observes on the main thread). Submissions that fail to load are reported and skipped; the rest still runs.
-
-### Observation store
-
-The observations are kept between runs in `TRACE_STORE_DIR`, by default `trace-session-store` next to the QuestieTrace checkout (`../../../trace-session-store`):
-
-| File | Content |
-|---|---|
-| `manifest.json` | Observer version and, per observed submission, its batch, load errors and counts |
-| `batches/<n>.sessions.parquet` | One row per observed session copy (submission, session key, contributor, server time) |
-| `batches/<n>.observations.parquet` | One row per observation (field, entity, value as JSON, confidence, time) |
-
-A run therefore only observes submissions added since the last one. Submissions no longer in the source (rejected ones are deleted from the bucket) are dropped, and older submissions that may hold copies of their sessions are observed again. When the observer code changes (a hash of the sources listed in `src/store/observer-version.ts`), the store is dropped and every submission is observed again. The dropped store is moved to `backup/` in the store directory and only removed once a run finishes; if that run fails or is stopped, the backup is kept, also across further observer changes. To restore it, move its contents back into the store directory. Delete the directory to force a full re-observation.
-
-Each run also writes `sessions.parquet` (the sessions in use) and `views.sql` into the store, so it can be queried with the DuckDB CLI, see [the data flow](../../docs/data-flow.md#querying-observations).
-
-To only re-run the merge, e.g. after changing code in `src/extract/merge/`, run `npm run extract:offline`. It extracts from the stored submissions without listing or downloading anything from the source, so new submissions are not added and removed ones not dropped. When the observer code changed, it fails and leaves the store untouched.
-
-### Developing observers on a sample
-
-Changing observer code empties the store, so the next run observes every submission again. While working on an observer, use a fixed sample instead:
-
-```sh
-EXTRACT_SAMPLE=5 npm run extract   # 5 % of submissions, the same ones every run
-```
-
-The sample has its own store (`trace-session-store/sample-5/`) and output (`output/sample-5/`). See [the data flow](../../docs/data-flow.md) and [the ADRs](../../docs/adr/) for the overall picture.
-
-Exports are cumulative, so one session shows up in many submissions. Submissions are folded newest first and only the newest copy of each session is used. All stored observations are folded in on every run; raw observations of fields with a custom merge are written to `output/.observations/` (removed after the run) and read back one part at a time, so memory use stays about flat.
+## Output
 
 The results are written to `output/`:
 
@@ -81,10 +43,12 @@ Item names, in the corrections and in the lookups, come from the `ItemSparse` DB
 
 ## How it works
 
-1. `src/store/source.ts` lists the submissions and fetches new ones, `src/core/trace-data/` decodes them.
-2. `foldSessions` (`src/extract/index.ts`) runs every observer in `src/extract/observers/` over the submission's sessions and collects their observations. Fields with the default scalar merge only keep a per-value summary; fields with a custom merge (spawns, drops, ...) keep every observation.
-3. The observations of new submissions are added to the store (`src/store/observed-store.ts`), then every stored session is replayed in fold order.
-4. After the last session, `finalize` aggregates the observations into one fact per entity and field (custom merges live in `src/extract/merge/`), builds the per-entity records (`src/extract/emit/`) and writes the Lua modules (`src/extract/schema/corrections-writer.ts`).
+1. The archive is listed, and the submissions that were not observed before are read and decoded (print encoding, raw deflate, CBOR).
+2. Every observer runs over each session of a submission and collects its observations. Fields with the default scalar merge only keep a per-value summary; fields with a custom merge (spawns, drops, ...) keep every observation.
+3. The observations are added to the observation store, and then every stored session is replayed. Exports are cumulative, so one session shows up in many submissions: they are folded newest first, and only the newest copy of each session is used.
+4. After the last session, `finalize` aggregates the observations into one fact per entity and field, builds the per-entity records and writes the Lua modules.
+
+The Rust tool's [DESIGN.md](../corrections-extractor-rs/DESIGN.md) says where each step is in its code. In the TypeScript tool the observers are in `src/extract/observers/`, the custom merges in `src/extract/merge/`, the records in `src/extract/emit/` and the writer in `src/extract/schema/corrections-writer.ts`.
 
 ### Quest-giver correlation
 
@@ -100,9 +64,21 @@ As with GUID replay, missing samples retain the last observed state. The format 
 
 `requiredRaces` and `requiredClasses` are whitelists of what was seen: a quest is only offered to, accepted, carried or turned in by characters that may take it. Every class seen with a quest is allowed, `0` when every class played was. Every race seen is allowed too, however rarely. Of the races not seen, those of the faction seen are left out when no character of them played an allowed class, or when at least 10 sightings of them were expected (`MIN_EXPECTED_SIGHTINGS`): the sightings of the quest times the race's share of the faction's characters of an allowed class. The sightings are the distinct contributors of each race/class combination that saw the quest, added up, so a contributor with characters of several combinations counts once per combination, not once per quest. The combinations and the shares come from the characters played (`characterLevels`), not a fixed list: a combination weighs as many distinct contributors as it had at the level where it had the most (`playedCounts` in `src/extract/index.ts`), not as all characters ever played or summed over levels. Only the ratio between the races matters for the shares, but the threshold is compared against those added-up sightings, so a combination with many contributors dropping out after the first levels counts for fewer than its characters. So a quest many Tauren and no other race saw gets `raceIDs.TAUREN`, a rarely done one keeps its faction (`ALL_HORDE` / `ALL_ALLIANCE`). When races were only left out for playing no allowed class, the faction is written too: the class mask hides the quest from them anyway. Both factions seen means `0`, unless only Skyborne races saw it: the same test then runs over the races of both factions, and `SKYBORNE_ALLIANCE + SKYBORNE_HORDE` (or one of them) is written only when every other race is left out. If the expected-sightings rule keeps another race, the result stays `0`. The threshold of 10 was chosen by scoring the rule against Questie's Classic race masks and the manual `requiredRaces` fixes of QuestieDB's Forever corrections: lower ones restricted quests with few sightings to the races that happened to be seen. Race masks use QuestieDB's `raceMaskById` (Skyborne: bits 32 and 33), class masks bit `classId - 1`; both are written with QuestieDB's names, as manual corrections do (`raceIDs.TAUREN + raceIDs.SKYBORNE_HORDE`, `classIDs.WARRIOR + classIDs.MAGE`, `classIDs.NONE`). Only quests above the Classic maximum are exported.
 
-## Development
+## TypeScript tool (deprecated)
+
+**Deprecated: do not run the extraction with it.** Use the Rust tool, as described under [Running it](#running-it).
+
+New rules go into the Rust tool, not here. The code in this directory stays for two reasons. The Rust tool was ported from it, and the last changes made here are still being ported: until they are, the two are compared, as the Rust tool's [PARITY.md](../corrections-extractor-rs/PARITY.md) describes. And the DB2 exports the Rust tool reads are here, in `src/extract/resources/` and `src/extract/merge/resources/`.
+
+For that comparison it needs Node.js 24 and npm:
 
 ```sh
+cd tools/corrections-extractor
+npm ci
+npm run extract           # reads the archive through rclone (TRACE_REMOTE), or a trace-data checkout (TRACE_DATA_DIR)
+npm run extract:offline   # the merge again, of what its store holds
 npm test
 npm run typecheck
 ```
+
+`EXTRACT_SAMPLE=5` takes a fixed 5% of the submissions, and `EXTRACT_WORKERS` sets the number of threads. It keeps its observations as parquet files in `TRACE_STORE_DIR` (by default `../../../trace-session-store`), which the DuckDB CLI can query: see [the data flow](../../docs/data-flow.md#querying-observations).

@@ -1,10 +1,14 @@
 # Catching up with the TypeScript extractor
 
-The team keeps developing `tools/corrections-extractor` (TypeScript) until the Rust extractor
-replaces it. The Rust extractor must produce the same output files byte for byte, generation
-timestamps aside. This file is the procedure for "bring the Rust extractor up to parity with the
-TypeScript one": port every TypeScript change since the last parity point, then prove the outputs
-are identical.
+The Rust extractor replaces `tools/corrections-extractor` (TypeScript), which is deprecated. It
+was ported from it, and writes the same output files as the TypeScript tool does at the parity
+point below, byte for byte, generation timestamps aside. Changes made to the TypeScript tool
+after that point are still to be ported. This file is the procedure for that, "bring the Rust
+extractor up to parity with the TypeScript one": port every TypeScript change since the parity
+point, then prove the outputs are identical.
+
+Once the last of them is ported, the rules change in the Rust extractor, the TypeScript tool is
+no longer what it is compared with, and this file has done its work.
 
 ## Parity point
 
@@ -64,10 +68,10 @@ git reset --keep "$new"      # refuses if it would lose local changes
 git worktree remove <scratch>/rebase-try
 ```
 
-## 3. Freeze the reference
+## 3. Build the TypeScript output to compare with
 
-The reference is master's TypeScript output on a sample. Build it from `origin/master`, not from
-`HEAD`. Start it first: on the 1% sample (6,697 submissions, Dec 2026) it runs about 10 min and
+The Rust output is compared with master's TypeScript output on a sample. Build that from
+`origin/master`, not from `HEAD`. Start it first: on the 1% sample (6,697 submissions, Dec 2026) it runs about 10 min and
 peaks at about 18 GB, so run it in the background, on its own, and port in the meantime.
 
 The archive is kept in packs (`/mnt/wsl/data/trace-packs`), which the TypeScript extractor cannot
@@ -78,15 +82,15 @@ all of the unpacked sample (`EXTRACT_SAMPLE=100`, `--sample 100`).
 ```sh
 sample=/mnt/wsl/data/trace-samples/sample-1
 target/release/trace-pack unpack --trace-data /mnt/wsl/data/trace-packs --out "$sample" --sample 1
-ref=<scratch>/ts-master
-mkdir -p "$ref"
-git archive origin/master tools/corrections-extractor | tar -x -C "$ref"
-ln -s "$PWD/tools/corrections-extractor/node_modules" "$ref/tools/corrections-extractor/node_modules"
-git rev-parse origin/master >"$ref/COMMIT"
-(cd "$ref/tools/corrections-extractor" &&
+ts=<scratch>/ts-master
+mkdir -p "$ts"
+git archive origin/master tools/corrections-extractor | tar -x -C "$ts"
+ln -s "$PWD/tools/corrections-extractor/node_modules" "$ts/tools/corrections-extractor/node_modules"
+git rev-parse origin/master >"$ts/COMMIT"
+(cd "$ts/tools/corrections-extractor" &&
   TRACE_DATA_DIR="$sample" EXTRACT_SAMPLE=100 TRACE_STORE_DIR=<scratch>/ts-store \
     NODE_OPTIONS=--max-old-space-size=18432 EXTRACT_WORKERS=12 npm run -s extract)
-# The output lands in $ref/tools/corrections-extractor/output/sample-100/
+# The output lands in $ts/tools/corrections-extractor/output/sample-100/
 ```
 
 - **Always set `TRACE_STORE_DIR` to a scratch folder.** Its default, `../trace-session-store`
@@ -95,8 +99,8 @@ git rev-parse origin/master >"$ref/COMMIT"
   workers keep the run within the machine's memory.
 - If master changed `package-lock.json`, run `npm ci` in `tools/corrections-extractor` first.
 - **The unpacked sample is fixed** once written (`unpack` never replaces or removes a file), while
-  the packs keep growing. Unpack into a new folder to refresh it, and rebuild the reference with it:
-  a run into the same folder only adds the submissions that are new to the sample.
+  the packs keep growing. Unpack into a new folder to refresh it, and build the TypeScript output
+  again with it: a run into the same folder only adds the submissions that are new to the sample.
 
 ## 4. Port
 
@@ -106,7 +110,7 @@ Port in master's order, one Rust commit per TypeScript commit:
 - Body: "Ports `<sha>`.", then what changes in the output.
 - Give no reason the TypeScript commit or README does not give.
 
-Read `DESIGN.md` ("Behaviour that must match the TypeScript tool exactly") first. These
+Read `DESIGN.md` ("Behaviour kept from the TypeScript tool") first. These
 TypeScript idioms keep coming back:
 
 | TypeScript | Rust |
@@ -150,7 +154,7 @@ TypeScript idioms keep coming back:
 - **After each commit:** `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo
   test -p corrections`. Run the whole workspace before finishing.
 - **Output:** `TRACE_DATA_DIR="$sample" scripts/parity.sh 100
-  <ref>/tools/corrections-extractor/output/sample-100`. It runs the Rust extractor (about 45 s,
+  <ts>/tools/corrections-extractor/output/sample-100`. It runs the Rust extractor (about 45 s,
   6 GB on the 1% sample) and diffs every file. The job is done when it prints "Identical".
 - **While commits remain unported:** tie each remaining difference to one of them. To see which
   fields differ, run the diff through
@@ -165,7 +169,7 @@ TypeScript idioms keep coming back:
 - **Subagents.** Independent groups can go to subagents in worktrees. Each brief carries:
   - its commit list;
   - the other groups' commits, whose differences are not its to fix;
-  - the reference path;
+  - the path of the TypeScript output;
   - this file.
 - **Integration.** The shared files (`observe.rs`, `finalize.rs`, `accumulator.rs`, `memory.rs`)
   conflict only lightly. Cherry-pick each group in order and gate again.
