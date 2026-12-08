@@ -4,6 +4,7 @@
 //! A merge reads what `corrections_observe` observed and nothing else of a submission, so
 //! changing one changes no observation: a run that kept its observations merges them again.
 
+pub mod ignored;
 pub mod item;
 pub mod npc;
 pub mod object;

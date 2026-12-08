@@ -9,6 +9,7 @@ use crate::accumulator::{Accumulator, LookupAccumulator};
 use crate::aggregate::Num;
 use crate::js::format_number;
 use crate::lua::{write_corrections, write_dynamic_corrections, write_lookup, write_quest_xp, Header, Js, LookupTable, Record};
+use crate::merge::ignored::{is_ignored_giver, without_ignored_entities, without_ignored_ids, without_ignored_objectives, IGNORED_NPC_IDS, IGNORED_OBJECT_IDS};
 use crate::merge::item::drops;
 use crate::merge::npc::{friendly_to_faction, level, rank, spawns as npc_spawns};
 use crate::merge::object::spawns as object_spawns;
@@ -19,8 +20,10 @@ use crate::merge::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
 use crate::merge::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
 use crate::merge::resources::item_name_for;
 use crate::merge::scalars::ScalarSummary;
-use crate::observation::Confidence;
+use crate::observation::{Confidence, Observation};
 use crate::observe::{MaxIds, MAX_IDS};
+use crate::observers::quest::finished_by::FinishedByFinisher;
+use crate::observers::quest::started_by::StartedByStarter;
 use crate::observers::quest::trigger_end::QuestTriggerEndValue;
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -206,6 +209,20 @@ fn only_defined<T>(values: IndexMap<i64, Option<T>>) -> IndexMap<i64, T> {
 /// Two merged values per entity as two maps, in the same entity order.
 fn unzip<A, B>(merged: IndexMap<i64, (A, B)>) -> (IndexMap<i64, A>, IndexMap<i64, B>) {
     merged.into_iter().map(|(id, (a, b))| ((id, a), (id, b))).unzip()
+}
+
+/// index.ts `mergeStarters`: `started_by::merge` without the observations of ignored NPCs and
+/// objects (merge/ignored.rs).
+fn merge_starters(observations: &[Observation<StartedByStarter>]) -> Option<started_by::StartedByValue> {
+    let kept: Vec<Observation<StartedByStarter>> = observations.iter().filter(|obs| !is_ignored_giver(&obs.value)).cloned().collect();
+    started_by::merge(&kept)
+}
+
+/// index.ts `mergeFinishers`: `finished_by::merge` without the observations of ignored NPCs and
+/// objects (merge/ignored.rs).
+fn merge_finishers(observations: &[Observation<FinishedByFinisher>]) -> Option<finished_by::FinishedByValue> {
+    let kept: Vec<Observation<FinishedByFinisher>> = observations.iter().filter(|obs| !is_ignored_giver(&obs.value)).cloned().collect();
+    finished_by::merge(&kept)
 }
 
 fn started_by_js(value: &started_by::StartedByValue) -> Js {
@@ -442,8 +459,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     let by_faction = |id: i64| (id > max.quest).then(|| session_factions.get(&id));
     let (finished_by, finished_by_factions) = unzip(acc.finished_by.finish()?.merge(|observations| {
         let id = observations[0].entity_id;
-        let factions = by_faction(id).map(|factions| givers_by_faction(observations, factions, finished_by::merge));
-        (finished_by::merge(observations), factions)
+        let factions = by_faction(id).map(|factions| givers_by_faction(observations, factions, merge_finishers));
+        (merge_finishers(observations), factions)
     })?);
     let finished_by = only_defined(finished_by);
     // Quest turn-in POIs are spawns of the quest's single finisher: they join its spawn
@@ -469,8 +486,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
 
     let (started_by, started_by_factions) = unzip(acc.started_by.finish()?.merge(|observations| {
         let id = observations[0].entity_id;
-        let factions = by_faction(id).map(|factions| givers_by_faction(observations, factions, started_by::merge));
-        (started_by::merge(observations), factions)
+        let factions = by_faction(id).map(|factions| givers_by_faction(observations, factions, merge_starters));
+        (merge_starters(observations), factions)
     })?);
     let started_by = only_defined(started_by);
     let friendly_to_faction = acc.npc_friendly_to_faction.finish()?.merge(friendly_to_faction::merge)?;
@@ -504,7 +521,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         .finish()?
         .merge(|observations| {
             let completions = completions.get(&observations[0].entity_id).unwrap_or(&no_completions);
-            objectives::merge(observations, |session| sessions.contributor(session), completions)
+            without_ignored_objectives(objectives::merge(observations, |session| sessions.contributor(session), completions))
         })?
         .into_iter()
         .filter(|(_, value)| matched_objective_count(value) > 0)
@@ -654,6 +671,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     npcs.field("zoneID", &npc_zones, |zone| Js::Num(*zone));
     npcs.field("friendlyToFaction", &only_defined(friendly_to_faction), |factions| Js::str(*factions));
     npcs.field("rank", &only_defined(acc.npc_rank.finish()?.merge(rank::merge)?), |rank| Js::Num(*rank as f64));
+    // Nothing of an ignored NPC is exported: TS emit/npc.ts leaves it out of every field.
+    npcs.0 = without_ignored_entities(npcs.0, &IGNORED_NPC_IDS);
 
     let mut items = Records::default();
     // Names from the ItemSparse CSV have no random suffix ("of the Bear"); trace names only for
@@ -667,6 +686,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     items.field("name", &item_names, |name| Js::str(name));
     let npc_drops = drops::without_world_drops(acc.npc_drops.finish()?.merge(drops::merge_npc_drops)?);
     let object_drops = drops::without_world_drops(acc.object_drops.finish()?.merge(drops::merge_object_drops)?);
+    let npc_drops = without_ignored_ids(npc_drops, &IGNORED_NPC_IDS);
+    let object_drops = without_ignored_ids(object_drops, &IGNORED_OBJECT_IDS);
     items.field("npcDrops", &npc_drops, |drops| ids(drops));
     items.field("objectDrops", &object_drops, |drops| ids(drops));
 
@@ -684,6 +705,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     objects.field("name", &acc.object_name.aggregate_agreed_or_uncontested(), |name| Js::str(name));
     objects.field("spawns", &object_spawns, |spawns| zone_coordinates(spawns.iter().cloned()));
     objects.field("zoneID", &object_zones, |zone| Js::Num(*zone));
+    // Nothing of an ignored object is exported: TS emit/object.ts leaves it out of every field.
+    objects.0 = without_ignored_entities(objects.0, &IGNORED_OBJECT_IDS);
 
     // Quests below MAX_IDS are already known to Questie, but may be started or finished by new
     // npcs/objects: those relations are exported on the quest, and below on the entity.
@@ -1348,6 +1371,71 @@ mod tests {
         );
     }
 
+    // The NPC and the object nothing is exported for (merge/ignored.rs).
+    const IGNORED_NPC: i64 = 6110000;
+    const IGNORED_OBJECT: i64 = 7983211;
+
+    /// Fails when an output module names `id`.
+    fn assert_exported_nowhere(bundle: &Bundle, id: i64) {
+        for (file, text) in &bundle.modules {
+            assert!(!text.contains(&id.to_string()), "{file} names {id}: {text}");
+        }
+    }
+
+    #[test]
+    fn leaves_ignored_npcs_and_objects_out_of_the_drops() {
+        let bundle = finalized(vec![StagedSession {
+            item_name: SessionScalars::new(vec![obs(280413, "Flintfire's Shipment".to_owned())]),
+            npc_drops: vec![obs(280413, NpcDrop { npc_id: IGNORED_NPC })],
+            object_drops: vec![
+                obs(280413, ObjectDrop { object_id: 672508 }),
+                obs(280413, ObjectDrop { object_id: IGNORED_OBJECT }),
+            ],
+            ..StagedSession::default()
+        }]);
+        let item = record(module(&bundle, "foreverItemTraces.lua"), 280413).expect("the item's record");
+        let fields: Vec<&str> = item.lines().skip(1).map(str::trim).collect();
+        assert_eq!(
+            fields,
+            ["[itemKeys.name] = \"Flintfire's Shipment\",", "[itemKeys.objectDrops_add] = {672508},"]
+        );
+    }
+
+    #[test]
+    fn exports_nothing_of_an_ignored_npc() {
+        let spawn = SpawnObservation {
+            zone_id: 12.0,
+            x: 43.79,
+            y: 65.9,
+            token: SpawnToken::Target,
+        };
+        // Two sessions, as a level needs two to be exported.
+        let seen = || StagedSession {
+            npc_name: SessionScalars::new(vec![obs(IGNORED_NPC, "Ignored".to_owned())]),
+            npc_level: vec![obs(IGNORED_NPC, 1.0)],
+            npc_spawns: vec![obs(IGNORED_NPC, spawn)],
+            ..StagedSession::default()
+        };
+        let bundle = finalized(vec![seen(), seen()]);
+        assert_eq!(record(module(&bundle, "foreverNpcTraces.lua"), IGNORED_NPC), None);
+    }
+
+    #[test]
+    fn exports_nothing_of_an_ignored_object() {
+        let spawn = SpawnObservation {
+            zone_id: 1.0,
+            x: 41.6,
+            y: 48.33,
+            token: SpawnToken::Target,
+        };
+        let bundle = finalized(vec![StagedSession {
+            object_name: SessionScalars::new(vec![obs(IGNORED_OBJECT, "Ignored".to_owned())]),
+            object_spawns: vec![obs(IGNORED_OBJECT, spawn)],
+            ..StagedSession::default()
+        }]);
+        assert_eq!(record(module(&bundle, "foreverObjectTraces.lua"), IGNORED_OBJECT), None);
+    }
+
     const NPC: i64 = 30000;
 
     /// One session per (value, server time), each with one observation of `field`'s value.
@@ -1691,6 +1779,14 @@ mod tests {
                 "{npcs}"
             );
         }
+    }
+
+    #[test]
+    fn exports_nothing_of_an_ignored_npc_that_ends_the_quest_for_one_faction() {
+        let bundle = writ_turned_in((IGNORED_NPC, 2566.0), (256386, 2587.0), WRIT);
+
+        assert_exported_nowhere(&bundle, IGNORED_NPC);
+        assert!(module(&bundle, "foreverNpcTraces.lua").contains("[256386] = {"));
     }
 
     #[test]
