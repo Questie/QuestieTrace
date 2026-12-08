@@ -172,12 +172,13 @@ it reads the packs straight from the archive bucket (`--remote`), keeps what it 
 - **Memory while observing grows with the threads.** Each worker keeps a batch and the largest submission it
   decoded. The whole archive took 8.8 to 9.0 GB on 28 threads and 5.1 GB on 16; `--threads` lowers it. A run
   that only replays takes 2.7 GB.
-- **The whole archive through the store was not compared with the run before the store.** On December 7 the
-  machine was short of memory for other work: the run through the store was killed twice and went on each
-  time, and the run of the binary before the store (commit `bac7c11`) was stopped at 86,000 of 667,424
-  submissions. What was compared on the whole archive: the run that went on, a run without the archive and a
-  run with it again write the same 44 files. Against the TypeScript tool, byte for byte: the 1% sample, from
-  files and from packs, from an empty store, again, and without the archive.
+- **What the whole archive through the store was compared with.** The TypeScript tool's output of
+  December 5 (QuestieDB #316, 42 files): byte for byte the same, from a store that a run filled while
+  it was killed twice and went on each time, replayed under the rules of `7f427da`. And itself: the run
+  that went on, a run without the archive and a run with it again write the same 44 files. Not compared
+  on the whole archive: `killCredit-review.json` and `meta.json`, which QuestieDB does not hold, and
+  the run of the binary before the store (commit `bac7c11`), which was stopped at 86,000 of 667,424
+  submissions on December 7 when the machine was short of memory.
 - **A first run of the whole archive was not timed from start to end,** for the same reason. The two thirds
   observed before the second kill took 69 minutes on 28 threads.
 - **A panic while observing has no test.** The run names the submission and ends (`BatchFailure::Observing` in

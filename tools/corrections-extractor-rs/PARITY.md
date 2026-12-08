@@ -14,6 +14,13 @@ no longer what it is compared with, and this file has done its work.
 
 Master `7f427da` (2026-12-05). The next catch-up starts after this commit.
 
+At this point the two also agree on the whole archive. The TypeScript tool's output of
+2026-12-05, from 667,271 submissions and 3,552,010 sessions, is in QuestieDB as pull request
+#316 (`3c17bb0`): the five correction modules, `xpDB-traces.lua` and the 36 lookup files. The
+Rust extractor reads the same submissions from the packs and writes all 42 byte for byte,
+timestamps aside. `killCredit-review.json` and `meta.json` are not pushed there; they are
+compared on the sample.
+
 ## 1. Scope the catch-up
 
 List the TypeScript commits since the parity point, then classify each by what it touches:

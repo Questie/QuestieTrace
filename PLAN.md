@@ -69,7 +69,8 @@ one is compared with one last time.
   (2026-12-05), on a 1% sample unpacked from the packs (6,697 submissions, 38,286 sessions),
   52 s and 5.7 GB against 10 min 59 s and 17.7 GB;
   `tools/corrections-extractor-rs/PARITY.md` holds the parity point and how to catch up again.
-  The full archive was last compared as of #129: 7 min 22 s against 101 min.
+  On the whole archive (667,271 submissions, 3,552,010 sessions) the Rust output is byte for
+  byte the 42 files the TypeScript tool wrote on 2026-12-05, pushed as QuestieDB #316.
 - **Rust relations:** natural Rust, same values as Exporters' TypeScript pipeline on a 5% sample.
   No step holds every episode (an on-disk episode store read one bucket of characters at a time):
   14.5 min and 4.3 GB on the full archive of November 23 (200k submissions) on 16 threads.
