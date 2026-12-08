@@ -76,6 +76,18 @@ describe("observeName (object)", () => {
     ]);
   });
 
+  it("should skip a looted object's tooltip with a redacted player name, keeping a clean sample", () => {
+    const functions = (tooltip: string) => ({
+      GetLocale: { player: [{ t: 0, tp: 0, v: "enUS" }] },
+      GameObjectName: [{ t: 4, tp: 4, v: tooltip }],
+      GetLootSourceInfo: { 1: [{ t: 5, tp: 5, v: { 1: "GameObject-0-5208-0-7-178204-0000399", 2: 1, n: 2 } }] },
+    });
+    const events: SessionRecord["events"] = [{ t: 5, tp: 5, e: "LOOT_READY", a: { n: 0 } }];
+
+    expect(observeName(makeSession(functions("Warsong <name> Shipment"), events))).toEqual([]);
+    expect(observeName(makeSession(functions("Warsong Axe Shipment"), events)).map((observation) => observation.value)).toEqual(["Warsong Axe Shipment"]);
+  });
+
   it("should not name a looted object when no tooltip came before the loot", () => {
     const session = makeSession({
       GetLocale: { player: [{ t: 0, tp: 0, v: "enUS" }] },
