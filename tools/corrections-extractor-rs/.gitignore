@@ -7,3 +7,6 @@ target/
 /relations-output*/
 # What the corrections extractor observed, kept between runs (--store).
 /observation-store/
+# What it writes when run from here (--output), and its observations while a run lasts (--spill-dir).
+/output/
+/output.spill/

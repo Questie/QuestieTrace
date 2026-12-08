@@ -58,7 +58,7 @@ describe("ExtractView", () => {
     render(<ExtractView />);
     fireEvent.click(screen.getByText("Item"));
 
-    expect(screen.getByText(/Run `npm run extract`/)).toBeInTheDocument();
+    expect(screen.getByText(/Run the extractor in tools\/corrections-extractor-rs/)).toBeInTheDocument();
 
     // The per-entity Reload button should be clickable in idle state
     const reloadButtons = screen.getAllByText("Reload");

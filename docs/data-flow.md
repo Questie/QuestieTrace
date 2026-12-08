@@ -40,7 +40,7 @@ Mirroring `packs/` is described in the [Rust extractor's README](../tools/correc
 
 Changing any observer code starts another store file, and the next run observes everything again. Develop observers on a sample first (`--sample 1`, see [ADR 0004](adr/0004-develop-observers-on-a-sample.md)). A change to a merge or a writer keeps the store: `--offline` shows what it does.
 
-The TypeScript tool in `tools/corrections-extractor` is deprecated ([ADR 0007](adr/0007-rust-extractor-is-primary.md)). It reads Railway's JSON in Frankfurt and cannot read packs.
+The TypeScript extractor this replaced was removed in December 2026 ([ADR 0007](adr/0007-rust-extractor-is-primary.md)).
 
 ## Adding an observer
 
@@ -52,31 +52,6 @@ Paths are under `tools/corrections-extractor-rs/crates/`. The Rust tool's [DESIG
 4. Merge and emit in `corrections/src/`: `finalize.rs`, and for a custom merge `merge/<entity>/<field>.rs` with its test. Nothing in `corrections` can change what is observed, so changes here keep the store.
 5. Check on the sample: `--sample 1`, output in `output/sample-1/`.
 6. Run on all data once it's done. The changed observer code starts another store file by itself.
-
-## Querying observations
-
-This is the store of the deprecated TypeScript tool. The Rust tool's store holds bytes only it reads and cannot be queried; what replaces these queries is open ([RUST_TODO.md](../tools/corrections-extractor-rs/RUST_TODO.md)).
-
-Each run writes `sessions.parquet` and `views.sql` into the store. They hold only the sessions in use: the newest copy of each, from submissions still in the bucket.
-
-```sh
-cd ../trace-session-store   # from the QuestieTrace checkout; the store sits next to it
-duckdb -init views.sql
-```
-
-```sql
--- Which builds and client locales the data comes from
-SELECT build, client_locale, count(DISTINCT session_key) FROM observations GROUP BY ALL ORDER BY 3 DESC;
--- Spawn points of one NPC, with the unit token they were seen through
-SELECT value->>'zoneID', value->>'x', value->>'y', token FROM observations WHERE field = 'npcSpawns' AND entity = 250873;
-```
-
-| View | Columns |
-|---|---|
-| `sessions` | `session_key, contributor, session_time, interface_version, build, locale, rank` (0 = newest submission), `submission, batch, idx` |
-| `observations` | `session_key, contributor, session_time, interface_version, build, client_locale` (the session's), `kind` (`scalar`, `custom` or `lookup`), `field, entity, locale` (the translation's locale, lookups only), `value` (JSON), `confidence, t` (seconds into the session), `token` (the unit token the unit was read through, e.g. `questnpc`, `npc`; spawns, `startedBy`, `finishedBy`), `extra` (JSON, anything else an observer attaches), `submission, idx` |
-
-enUS lookup observations are not stored: lookups are translations, and enUS names are in the `scalar` rows. Sessions from other flavors than Forever have a session row but no observations. Session names are not stored, as players can name sessions freely.
 
 ## Decisions
 

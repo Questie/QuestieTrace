@@ -272,14 +272,12 @@ mod tests {
     use super::*;
     use crate::value::to_json;
 
-    /// The TS tests' TINY_EXPORT (core/trace-data/fixtures.ts), built by the addon's own pipeline:
-    /// one session with packed args, a nil hole, nil stream values, index-keyed streams, floats
-    /// and UTF-8. Read from there so both tools test the same bytes.
+    /// The TINY_EXPORT of the trace analyzer's decoder tests (its core/trace-data/fixtures.ts),
+    /// built by the addon's own pipeline: one session with packed args, a nil hole, nil stream
+    /// values, index-keyed streams, floats and UTF-8. Read from there so both decoders test the
+    /// same bytes.
     pub(crate) fn tiny_export() -> &'static str {
-        let fixtures = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../corrections-extractor/src/core/trace-data/fixtures.ts"
-        ));
+        let fixtures = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../trace-analyzer/src/core/trace-data/fixtures.ts"));
         let declaration = fixtures.find("export const TINY_EXPORT =").expect("TINY_EXPORT is declared");
         let open = declaration + fixtures[declaration..].find('"').expect("a string literal") + 1;
         let close = open + fixtures[open..].find('"').expect("a closing quote");

@@ -86,9 +86,8 @@ The packs made on the night of 2026-11-25, of submissions received from 2026-11-
 
 | Tool | Reads through |
 | --- | --- |
-| `tools/corrections-extractor` | `src/core/trace-data/submissions.ts` (`readSubmission`) |
 | The copy in the Exporters repository, with its relations pipeline | `tools/corrections-extractor/src/...`, `src/relations/ingest/submission.ts` |
-| `tools/trace-analyzer` | Not checked yet |
+| `tools/trace-analyzer` | `src/core/trace-data/submissions.ts` (`readSubmission`), which it took over when the TypeScript extractor was removed |
 
 They cannot read a pack without a zstd binding and a port of the value decoding. Two ways to go, and a decision to make:
 

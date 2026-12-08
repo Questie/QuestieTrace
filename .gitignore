@@ -18,10 +18,6 @@ tools/decoder/output/*
 
 tools/trace-analyzer/node_modules/
 
-tools/corrections-extractor/node_modules/
-tools/corrections-extractor/output/*
-!tools/corrections-extractor/output/.gitkeep
-
 # Vendored Questie DB reference data, used only as a one-time manual reference
-# for deriving tools/corrections-extractor/src/extract/schema/questie-keys.ts.
+# for deriving the Questie keys the extractor writes (tools/corrections-extractor-rs/crates/corrections/src/lua.rs).
 tools/classic-data/

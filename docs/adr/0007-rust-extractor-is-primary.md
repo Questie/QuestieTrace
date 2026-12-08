@@ -1,6 +1,8 @@
 # 0007: The Rust extractor is the primary extractor
 
-Status: Accepted · 2026-12-08
+Status: Accepted · 2026-12-08 · the TypeScript tool was removed since, see the note
+
+> **Since then** the TypeScript tool is no longer in the repository. The DB2 exports it held are in the Rust crates, and the trace analyzer has the decoder and the bucket source it used from it. The tool's last state is commit `7f427da`.
 
 ## Context
 The TypeScript extractor no longer fits the archive. On a 1% sample (6,697 submissions) it takes 11 minutes and 17.7 GB; the archive holds more than 667,000 submissions and grows by about 15 GB a day. Since 2026-12-03 the archive is kept in packs in the London bucket, which the TypeScript tool cannot read, and a local copy of it takes 425 GiB.
