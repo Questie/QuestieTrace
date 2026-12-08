@@ -5,7 +5,8 @@ The corrections extractor. It reads the submissions of the trace archive, from t
 Every tool for packs, the backfill and the compactor among them, is listed with its command in [PACKS.md](PACKS.md).
 
 [FUTURE.md](FUTURE.md) lists the improvements still open (incremental relations runs, cooccurrence's memory, ...),
-with the numbers behind them and when each becomes worth doing.
+with the numbers behind them and when each becomes worth doing. [RUST_TODO.md](RUST_TODO.md) lists what is
+strange or still to fix.
 
 ## Getting started
 
