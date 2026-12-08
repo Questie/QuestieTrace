@@ -32,6 +32,19 @@ change them in TypeScript and Rust together, or the comparison of the two breaks
 - **Fix:** decide the text deliberately, for example the one seen in the most sessions. `per_session`
   could then drop the repeat. That changes what is observed: the store gets another version.
 
+### What ignoring an NPC or object does besides leaving it out
+
+Found when the ignored NPC 6110000 and object 7983211 were ported (December 8). Both tools do the
+same; each may not be what is wanted:
+
+- A kill credit based on the ignored NPC is dropped from the quest's objectives, yet its entry stays
+  in `killCredit-review.json` when the quest's other objectives are still exported.
+- Ignoring comes after the objectives are merged. When the ignored NPC wins an objective, that
+  objective is dropped and does not go to the runner-up, which usually costs the quest all its
+  objectives.
+- When the ignored NPC is a quest's single finisher as seen, the quest's turn-in points go to it and
+  are discarded. The finisher that is exported gets none.
+
 ## TypeScript bugs the review found (Rust already handles them)
 
 - **A NaN reputation standing.** Traces are CBOR, which holds NaN and infinities. TS skips the
