@@ -65,9 +65,9 @@ one is compared with one last time.
 
 ## Where we start
 
-- **Rust extractor:** byte-identical to master's TypeScript extractor as of `bb3a238`
-  (2026-12-02), on a 1% sample unpacked from the packs (6,697 submissions, 38,286 sessions),
-  42 s and 5.6 GB against 9 min 53 s and 17.8 GB;
+- **Rust extractor:** byte-identical to master's TypeScript extractor as of `7f427da`
+  (2026-12-05), on a 1% sample unpacked from the packs (6,697 submissions, 38,286 sessions),
+  52 s and 5.7 GB against 10 min 59 s and 17.7 GB;
   `tools/corrections-extractor-rs/PARITY.md` holds the parity point and how to catch up again.
   The full archive was last compared as of #129: 7 min 22 s against 101 min.
 - **Rust relations:** natural Rust, same values as Exporters' TypeScript pipeline on a 5% sample.
@@ -75,11 +75,11 @@ one is compared with one last time.
   14.5 min and 4.3 GB on the full archive of November 23 (200k submissions) on 16 threads.
   `scripts/relations.sh` checks inputs and runs it.
 - **What the TypeScript extractor does that the Rust one does not** (from `docs/data-flow.md`):
-  - reads new submissions straight from the OVH bucket (rclone, batches of 500); Rust reads a
-    local trace-data checkout;
   - keeps every observation in a store (`../trace-session-store`: Parquet plus `views.sql`) that
-    is queried with DuckDB for audits, e.g. `WHERE token = 'npc'` (ADR 0005); Rust keeps none;
-  - observes only new submissions (the store); Rust re-reads everything, which takes 7 minutes.
+    is queried with DuckDB for audits, e.g. `WHERE token = 'npc'` (ADR 0005). Rust keeps what
+    it observed in each submission too (`--store`, since December 2026), as bytes only it reads.
+  - Since December 2026 the Rust one also reads the archive bucket (`--remote`), observes only
+    the submissions that are new, and makes its output again without the archive (`--offline`).
 - **The JavaScript-imitating layer in `crates/corrections`** (12.4k lines in all):
   - `js.rs` (196 lines): `js::number` (JS `Number()` on strings, 16 call sites), `js::trim` and
     `js::is_whitespace` (11), `js::round` (`Math.round`, 6), `js::to_fixed_4` (spawn dedupe keys,

@@ -12,7 +12,7 @@ no longer what it is compared with, and this file has done its work.
 
 ## Parity point
 
-Master `bb3a238` (2026-12-02). The next catch-up starts after this commit.
+Master `7f427da` (2026-12-05). The next catch-up starts after this commit.
 
 ## 1. Scope the catch-up
 
@@ -186,6 +186,6 @@ TypeScript idioms keep coming back:
   - the ported commits;
   - the skipped commits, and why;
   - the gate result;
-  - Rust and TypeScript times on the sample (this run, the 1% sample: 42 s and 5.6 GB against
-    9 min 53 s and 17.8 GB).
+  - Rust and TypeScript times on the sample (this run, the 1% sample: 52 s and 5.7 GB against
+    10 min 59 s and 17.7 GB).
 - Do not push.
