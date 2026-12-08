@@ -3,23 +3,11 @@
 Found while porting the corrections extractor to parity with TypeScript master `bb3a238`
 (December 5, 2026), in the reviews of that port, while validating the relations tie floor, and
 while building the observation store and the bucket reader (December 7).
-Each item says where it is, why it matters and what to do. Items marked **both tools** change what
-both write: until the last changes made to the TypeScript tool are ported ([PARITY.md](PARITY.md)),
-change them in TypeScript and Rust together, or the comparison of the two breaks.
+Each item says where it is, why it matters and what to do. The first section holds rules the
+TypeScript tool has too. That tool is deprecated, so change them in Rust, and expect
+`scripts/parity.sh` to show that difference and no other.
 
-## Do in both tools
-
-### Contributor counts per character no longer reach the output
-
-- **Where:** `corrections/src/merge/quest/characters.rs` (`CharacterTally`, a set of contributors per
-  (race, class) per quest), read by `merge_all_character_requirements` in `finalize.rs`. TypeScript:
-  `CONTRIBUTOR_FIELDS` in `extract/aggregate.ts`.
-- **Why:** since 6036f30 (TS 458fa4a), requiredRaces and requiredClasses are a whitelist of what was
-  seen. The merge only checks `count == 0`, which cannot happen, so counting sessions instead of
-  contributors gives byte-identical output. The distinct count costs memory per value.
-- **Fix:** keep an ordered set of (race, class) per quest instead. Drop the test
-  `tallies_the_distinct_contributors_of_each_character` with it: it checks logic that no longer
-  reaches the output. The contributors of `Sessions` stay: objectives and triggerEnd still use them.
+## Rules the TypeScript tool has too
 
 ### Which progress text an objective gets depends on observation order
 

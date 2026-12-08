@@ -115,13 +115,13 @@ Traces the compactor has not packed yet, those of about the last 48 hours in `lo
 
 ## Comparing with the TypeScript tool
 
-The TypeScript tool is deprecated. The Rust tool writes the same files as it does at the commit [PARITY.md](PARITY.md) names, and the changes made to the TypeScript tool since then are still to be ported: PARITY.md is the procedure for that. Until they are,
+The TypeScript tool is deprecated, and new rules go into this one. The two write the same files as of the commit [PARITY.md](PARITY.md) names: on a 1% sample, and on the whole archive against the TypeScript output in QuestieDB.
 
 ```sh
 TRACE_DATA_DIR=../../../trace-data scripts/parity.sh 1
 ```
 
-runs both tools on the same 1% sample and diffs every output file; only the generation timestamps may differ. Run it after a change to observers, merges or writers that is meant to keep the output. Once the last change is ported, the rules change here and the comparison ends.
+runs both tools on the same 1% sample and diffs every output file; only the generation timestamps may differ. Run it after a change to observers, merges or writers that is meant to keep the output.
 
 ## Development
 

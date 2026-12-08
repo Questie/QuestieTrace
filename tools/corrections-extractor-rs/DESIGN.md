@@ -5,10 +5,9 @@ The corrections extractor, in Rust. It reads every submission of the trace archi
 `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`.
 
 It was ported from the TypeScript tool in `tools/corrections-extractor`, which is deprecated, and
-writes what that tool writes at the parity point named in [PARITY.md](PARITY.md). Until the
-changes made to the TypeScript tool since that point are ported, a change here that is meant to
-keep the output is checked by running both on the same sample and diffing what they write
-(`scripts/parity.sh`). After that, the rules change here.
+writes what that tool writes as of the parity point named in [PARITY.md](PARITY.md). The rules
+change here from then on. A change that is meant to keep the output can still be checked by
+running both on the same sample and diffing what they write (`scripts/parity.sh`).
 
 ## Why a port, and what changes
 

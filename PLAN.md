@@ -151,8 +151,9 @@ output.
 **4. Switch over (small).**
 - CI: a Rust job next to the TypeScript one (`cargo fmt --check`, `cargo clippy --all-targets -- -D
   warnings`, `cargo test`); the TypeScript job goes with the TypeScript tool.
-- Docs: `docs/data-flow.md`, `README.md`, `AGENTS.md` and the tool READMEs; ADR 0006 "The Rust
+- Docs: `docs/data-flow.md`, `README.md`, `AGENTS.md` and the tool READMEs; ADR 0007 "The Rust
   extractor is the primary extractor" (superseding the store parts of ADRs 0001 and 0003).
+  Done (2026-12-08).
 - One full-archive run, twice, compared (this dev machine has memory errors, see RELATIONS.md),
   checked against the step-0 full-archive reference.
 - Retire `tools/corrections-extractor` (decision 3).
@@ -167,8 +168,8 @@ output.
    (a).
 3. **The TypeScript extractor:** delete it at the switch, or keep it frozen for one release
    cycle. Recommendation: keep it frozen until the first release built from the Rust output, then
-   delete. Decided (2026-12-08): it is kept and marked deprecated in its README. Once its last
-   changes are ported, it is no longer what the Rust extractor is compared with.
+   delete. Decided (2026-12-08): it is kept and marked deprecated in its README. Its last
+   changes are ported (parity point `7f427da`), and new rules go into the Rust extractor.
 4. **One home:** Exporters has its own, older copy of the TypeScript extractor and its dump spawns
    the TypeScript relations pipeline. Point the dump at the Rust binaries (they read the same
    environment variables), or move the Rust tools to Exporters? Either way, only one copy of the

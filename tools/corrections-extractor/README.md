@@ -68,7 +68,7 @@ As with GUID replay, missing samples retain the last observed state. The format 
 
 **Deprecated: do not run the extraction with it.** Use the Rust tool, as described under [Running it](#running-it).
 
-New rules go into the Rust tool, not here. The code in this directory stays for two reasons. The Rust tool was ported from it, and the last changes made here are still being ported: until they are, the two are compared, as the Rust tool's [PARITY.md](../corrections-extractor-rs/PARITY.md) describes. And the DB2 exports the Rust tool reads are here, in `src/extract/resources/` and `src/extract/merge/resources/`.
+New rules go into the Rust tool, not here. The code in this directory stays for two reasons. The Rust tool was ported from it and writes what it writes ([PARITY.md](../corrections-extractor-rs/PARITY.md) names the commit), so a change to the Rust tool that should not alter the output can be checked against it with the Rust tool's `scripts/parity.sh`. And the DB2 exports the Rust tool reads are here, in `src/extract/resources/` and `src/extract/merge/resources/`.
 
 For that comparison it needs Node.js 24 and npm:
 

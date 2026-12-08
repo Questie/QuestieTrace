@@ -2,13 +2,12 @@
 
 The Rust extractor replaces `tools/corrections-extractor` (TypeScript), which is deprecated. It
 was ported from it, and writes the same output files as the TypeScript tool does at the parity
-point below, byte for byte, generation timestamps aside. Changes made to the TypeScript tool
-after that point are still to be ported. This file is the procedure for that, "bring the Rust
-extractor up to parity with the TypeScript one": port every TypeScript change since the parity
-point, then prove the outputs are identical.
+point below, byte for byte, generation timestamps aside. Every change to the TypeScript tool up
+to that point is ported, and new rules go into the Rust extractor.
 
-Once the last of them is ported, the rules change in the Rust extractor, the TypeScript tool is
-no longer what it is compared with, and this file has done its work.
+This file is the procedure that got it there, "bring the Rust extractor up to parity with the
+TypeScript one": port every TypeScript change since the parity point, then prove the outputs
+are identical. It is needed again only if the TypeScript tool is changed after that point.
 
 ## Parity point
 
