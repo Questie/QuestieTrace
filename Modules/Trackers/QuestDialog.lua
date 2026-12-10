@@ -138,6 +138,7 @@ local function AppendIfChanged(stream, t, tp, key, value)
 
   if changed then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
     previousValues[key] = value
   end
 end
