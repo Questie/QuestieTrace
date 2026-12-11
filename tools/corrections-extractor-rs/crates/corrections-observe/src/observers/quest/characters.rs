@@ -17,8 +17,7 @@
 use super::required_races::{accepted_quest_id, quest_sightings};
 use crate::aggregate::Num;
 use crate::observation::{Confidence, Observation};
-use crate::probes::player_character_at;
-use crate::probes::stream_value_at;
+use crate::probes::{player_character_at, stream_value_at};
 use rustc_hash::FxHashSet;
 use trace_data::stream::{entry_t, entry_v, get_stream};
 use trace_data::{KeyRef, Session, Value};

@@ -637,20 +637,29 @@ fn npc_named_in<'s>(sightings: &'s [NpcSighting], text_phrase: &str, until: f64)
 /// often targets the next unit before it does.
 const RETARGET_SECONDS: f64 = 0.5;
 
-/// Among `window`'s targets that `eligible` allows (by position), the position of the one held when
-/// the objective progressed at `t`: the latest at or before `t`, unless it was switched to only
-/// [`RETARGET_SECONDS`] before, then the one held before that switch. Without one at or before
-/// `t`, the first after it.
+/// The position of the target held when the objective progressed at `t`, if `eligible` allows it:
+/// the latest at or before `t`, unless it was switched to only [`RETARGET_SECONDS`] before, then the
+/// one held before that switch. When that one is not eligible, the latest eligible target at or
+/// before `t`; without one, the first eligible after it.
 fn step_target(window: &[NpcSighting], t: f64, eligible: impl Fn(usize) -> bool) -> Option<usize> {
-    let targets = (0..window.len()).filter(|&at| window[at].targeted && eligible(at));
-    let mut held = targets.clone().rev().filter(|&at| window[at].t <= t);
-    let Some(latest) = held.next() else {
-        return targets.clone().next();
-    };
-    if window[latest].t < t - RETARGET_SECONDS {
-        return Some(latest);
+    let targets = (0..window.len()).filter(|&at| window[at].targeted);
+    let mut before = targets.clone().rev().filter(|&at| window[at].t <= t);
+    let held = before.next().map(|latest| {
+        if window[latest].t < t - RETARGET_SECONDS {
+            latest
+        } else {
+            before.next().unwrap_or(latest)
+        }
+    });
+    if let Some(held) = held.filter(|&held| eligible(held)) {
+        return Some(held);
     }
-    Some(held.next().unwrap_or(latest))
+    let mut eligible_targets = targets.filter(|&at| eligible(at));
+    eligible_targets
+        .clone()
+        .rev()
+        .find(|&at| window[at].t <= t)
+        .or_else(|| eligible_targets.find(|&at| window[at].t > t))
 }
 
 /// How many distinct words of `words` are in `text_words`.
@@ -748,7 +757,10 @@ fn progress_matches(
                 .or_else(|| progress_partner(sightings, &words.into_iter().collect(), from, t));
             let Some(Partner { sighting, tied, unshared }) = partner else { continue };
             let found = matches.entry(name.to_owned()).or_default();
-            if !found.iter().any(|known| known.id == sighting.id && known.tied == tied) {
+            // An NPC is tied only when every step it made progress at was.
+            if let Some(known) = found.iter_mut().find(|known| known.id == sighting.id) {
+                known.tied &= tied;
+            } else {
                 found.push(ProgressMatch {
                     id: sighting.id,
                     name: sighting.name.clone(),
@@ -1362,6 +1374,32 @@ mod tests {
         ];
         let found = first_match(progress_session("Enchanted Skyhopper Exterminated", &units, None));
         assert_eq!(found.map(|found| (found.id, found.tied)), Some((1.0, false)));
+    }
+
+    #[test]
+    fn keeps_the_latest_best_target_when_the_one_held_before_a_late_switch_scores_lower() {
+        let units = [
+            (6.0, 1, "Skyhopper", "target"),
+            (15.0, 9, "Grove Attendant", "target"),
+            (19.8, 2, "Skyhopper", "target"),
+        ];
+        let found = first_match(progress_session("Enchanted Skyhopper Exterminated", &units, None));
+        assert_eq!(found.map(|found| found.id), Some(2.0));
+    }
+
+    #[test]
+    fn records_an_npc_once_and_untied_when_one_of_its_steps_was() {
+        let text = "Enchanted Skyhopper Exterminated";
+        let samples = vec![step(text, 0, 2), step(text, 1, 2), step(text, 2, 2)];
+        // Tied at the first step (t=20), alone at the second (t=35).
+        let units = [
+            (10.0, 2, "Skyhopper", "npc"),
+            (15.0, 1, "Skyhopper", "target"),
+            (30.0, 1, "Skyhopper", "target"),
+        ];
+        let matches = progress_matches_of(progress_session(text, &units, Some(samples)));
+        let last = matches.last().expect("matches");
+        assert_eq!(last.iter().map(|found| (found.id, found.tied)).collect::<Vec<_>>(), [(1.0, false)]);
     }
 
     #[test]
