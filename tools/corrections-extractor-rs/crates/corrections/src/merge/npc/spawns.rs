@@ -38,6 +38,11 @@ const FALLBACK_YARDS_PER_UNIT: f64 = 40.0;
 /// keep all their spawns.
 const MIN_CLUSTER_SESSION_SHARE: f64 = 0.0025;
 const MIN_SESSIONS_TO_DROP_SINGLE_SESSION_CLUSTERS: usize = 20;
+/// The share of the sessions that saw an NPC in a zone that must have interacted with it there
+/// for it to count as interacted with. Real interactions are far above: in December 2026, 1113 of
+/// the 1210 NPC zones with any npc observation had them in at least 25% of their sessions, while
+/// 69 strays had them in under 0.1%.
+const MIN_INTERACTION_SESSION_SHARE: f64 = 0.05;
 /// Grid cells per radius, which is also how finely a cluster centre can be placed before it is
 /// refined.
 const CELLS_PER_RADIUS: f64 = 5.0;
@@ -48,8 +53,9 @@ const CELLS_PER_RADIUS: f64 = 5.0;
 /// others, then questnpc: when present, only that token's coordinates are kept. questnpc fires
 /// during quest interactions, which need the player next to the NPC; target and npc can fire
 /// from a distance. Without either, each coordinate keeps its highest-priority token. An NPC
-/// with npc observations (an interaction window was open) then gets a single spawn per zone; in
-/// zones where it was interacted with, only those positions are used.
+/// with npc observations (an interaction window was open) in enough of a zone's sessions (see
+/// MIN_INTERACTION_SESSION_SHARE) then gets a single spawn per zone; in zones where it was
+/// interacted with, only those positions are used.
 ///
 /// Clusters seen in a single session are dropped when the NPC's strongest cluster was seen in
 /// many (see MIN_CLUSTER_SESSION_SHARE). With `single_spawn_per_zone` (quest givers and enders,
@@ -57,12 +63,10 @@ const CELLS_PER_RADIUS: f64 = 5.0;
 pub fn merge_spawns(observations: &[Observation<SpawnObservation>], single_spawn_per_zone: bool) -> Spawns {
     let exclusive_token = find_exclusive_token(observations, &EXCLUSIVE_TOKENS);
     // An NPC the player opened an interaction window with (gossip, vendor, innkeeper, ...) has a
-    // single spawn per zone: where it was interacted with, else its strongest cluster.
-    let interaction_zones: HashSet<Num> = observations
-        .iter()
-        .filter(|obs| obs.value.token == SpawnToken::Npc)
-        .map(|obs| Num(obs.value.zone_id))
-        .collect();
+    // single spawn per zone: where it was interacted with, else its strongest cluster. A zone
+    // counts only when enough of its sessions interacted: a stray `npc` sighting of a creature
+    // most sessions only targeted must not replace its spawns.
+    let interaction_zones = interaction_zones(observations);
     let is_used = |spawn: &SpawnObservation| match exclusive_token {
         Some(token) => spawn.token == token,
         None => spawn.token == SpawnToken::Npc || !interaction_zones.contains(&Num(spawn.zone_id)),
@@ -84,6 +88,25 @@ pub fn merge_spawns(observations: &[Observation<SpawnObservation>], single_spawn
             cluster_by_zone(best_coordinates_by_zone(spawns), &support, single_spawn_per_zone || interactable)
         }
     }
+}
+
+/// The zones in which at least MIN_INTERACTION_SESSION_SHARE of the sessions that saw the NPC
+/// there interacted with it.
+fn interaction_zones(observations: &[Observation<SpawnObservation>]) -> HashSet<Num> {
+    let mut sessions: HashMap<Num, (HashSet<SessionId>, HashSet<SessionId>)> = HashMap::new();
+    for obs in observations {
+        let (all, interacted) = sessions.entry(Num(obs.value.zone_id)).or_default();
+        all.insert(obs.session);
+        if obs.value.token == SpawnToken::Npc {
+            interacted.insert(obs.session);
+        }
+    }
+    sessions
+        .into_iter()
+        .filter(|(_, (all, interacted))| interacted.len() as f64 >= all.len() as f64 * MIN_INTERACTION_SESSION_SHARE)
+        .filter(|(_, (_, interacted))| !interacted.is_empty())
+        .map(|(zone, _)| zone)
+        .collect()
 }
 
 /// What backs one coordinate key: its used observations and the sessions they came from.
@@ -827,6 +850,15 @@ mod tests {
             obs(12.0, 30.0, 30.0, 4.0, Target),
         ];
         assert_eq!(merge_spawns(&observations, false), [(12.0, vec![[20.05, 20.0]]), (40.0, vec![[50.0, 50.0]])]);
+    }
+
+    #[test]
+    fn ignores_interactions_of_too_few_of_a_zones_sessions() {
+        // One of 20 sessions is 5%: an interaction. One of 21 is below: the targets stay.
+        let targets = |sessions: u32| (1..sessions).flat_map(|s| [obs_in(s, 40.0, 30.0 + f64::from(s % 2) * 20.0, 30.0, 1.0, Target)]);
+        let with_interaction = |sessions: u32| -> Vec<_> { targets(sessions).chain([obs_in(sessions, 40.0, 70.0, 70.0, 2.0, Npc)]).collect() };
+        assert_eq!(merge_spawns(&with_interaction(20), false), [(40.0, vec![[70.0, 70.0]])]);
+        assert_eq!(merge_spawns(&with_interaction(21), false), [(40.0, vec![[30.0, 30.0], [50.0, 30.0]])]);
     }
 
     #[test]
