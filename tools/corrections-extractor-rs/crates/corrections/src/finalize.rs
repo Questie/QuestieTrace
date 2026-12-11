@@ -18,6 +18,7 @@ use crate::merge::object::spawns as object_spawns;
 use crate::merge::quest::character_requirements::{merge_character_requirements, CharacterCounts, CharacterRequirements};
 use crate::merge::quest::characters::CharacterTally;
 use crate::merge::quest::faction_split::{givers_by_faction, is_faction_split, FactionValues, SessionFactions};
+use crate::merge::quest::required_skill::RequiredSkill;
 use crate::merge::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
 use crate::merge::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
 use crate::merge::resources::item_name_for;
@@ -406,6 +407,58 @@ fn kill_credit_review(quests: &[(i64, Record)], objectives: &IndexMap<i64, objec
     serde_json::to_string_pretty(&entries).expect("the review is JSON-representable")
 }
 
+/// requiredSkill-review.json: per exported requiredSkill, what decided it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequiredSkillReviewEntry {
+    quest_id: i64,
+    #[serde(serialize_with = "js_number")]
+    skill_line: f64,
+    #[serde(serialize_with = "js_number")]
+    skill: f64,
+    acceptances: usize,
+    contributors: usize,
+    expected_without: f64,
+    levels: Vec<LevelShareEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LevelShareEntry {
+    level: i64,
+    acceptances: usize,
+    share_with: f64,
+}
+
+/// The review of the requiredSkill of `quests` (`JSON.stringify(entries, null, 2)`).
+fn required_skill_review(quests: &[(i64, Record)], required_skill: &IndexMap<i64, RequiredSkill>) -> String {
+    let entries: Vec<RequiredSkillReviewEntry> = quests
+        .iter()
+        .filter(|(_, record)| record.iter().any(|(field, _)| field == "requiredSkill"))
+        .filter_map(|&(quest_id, _)| {
+            let required = required_skill.get(&quest_id)?;
+            Some(RequiredSkillReviewEntry {
+                quest_id,
+                skill_line: required.skill_line,
+                skill: required.skill,
+                acceptances: required.acceptances,
+                contributors: required.contributors,
+                expected_without: required.expected_without,
+                levels: required
+                    .levels
+                    .iter()
+                    .map(|share| LevelShareEntry {
+                        level: share.level,
+                        acceptances: share.acceptances,
+                        share_with: share.share_with,
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&entries).expect("the review is JSON-representable")
+}
+
 /// A quest's starters or finishers as exported: creatures and objects (starters also items).
 struct Relation {
     creatures: Vec<i64>,
@@ -644,7 +697,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     quests.field("startedBy", &started_by, started_by_js);
     quests.field("requiredRaces", &required_races, |mask| Js::Num(*mask));
     quests.field("requiredClasses", &required_classes, |mask| Js::Num(*mask));
-    quests.field("requiredSkill", &required_skill, |&(line, skill)| Js::nums([line, skill]));
+    quests.field("requiredSkill", &required_skill, |required| Js::nums([required.skill_line, required.skill]));
     quests.field("finishedBy", &finished_by, finished_by_js);
     let (reputation_reward, reputation_reward_factions) = unzip(acc.reputation_reward.finish()?.merge(|observations| {
         let new_quest = observations[0].entity_id > max.quest;
@@ -839,6 +892,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
                 ),
             ),
             ("killCredit-review.json", kill_credit_review(&static_quests, &quest_objectives)),
+            ("requiredSkill-review.json", required_skill_review(&static_quests, &required_skill)),
         ],
         lookups,
         items_missing_from_csv,
@@ -894,7 +948,7 @@ fn played_counts(character_levels: &CharacterTally) -> CharacterCounts {
 fn merge_all_character_requirements(
     quest_characters: &CharacterTally,
     character_levels: &CharacterTally,
-    required_skill: &IndexMap<i64, (f64, f64)>,
+    required_skill: &IndexMap<i64, RequiredSkill>,
 ) -> IndexMap<i64, CharacterRequirements> {
     let played = played_counts(character_levels);
     quest_characters
@@ -1407,9 +1461,12 @@ mod tests {
                 ..character(UNDEAD, WARRIOR, Some(QUEST))
             })
             .collect();
-        let quest = record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        let bundle = finalized(sessions);
+        let quest = record(module(&bundle, "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
         assert!(quest.contains("[questKeys.requiredClasses] = classIDs.NONE,"), "{quest}");
         assert!(quest.contains("[questKeys.requiredSkill] = {165,225},"), "{quest}");
+        let review = module(&bundle, "requiredSkill-review.json");
+        assert!(review.contains("\"skillLine\": 165") && review.contains("\"acceptances\": 20"), "{review}");
     }
 
     #[test]

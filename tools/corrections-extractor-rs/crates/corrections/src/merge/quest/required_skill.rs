@@ -27,6 +27,29 @@ const SKILL_STEP: f64 = 5.0;
 /// Inscription and Archaeology.
 const PROFESSIONS: [i64; 15] = [129, 164, 165, 171, 182, 185, 186, 197, 202, 333, 356, 393, 755, 773, 794];
 
+/// A profession a quest needs, with what decided it (requiredSkill-review.json).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequiredSkill {
+    pub skill_line: f64,
+    /// The lowest skill seen, down to a multiple of [`SKILL_STEP`].
+    pub skill: f64,
+    pub acceptances: usize,
+    pub contributors: usize,
+    /// Characters, by their contributors, expected without the profession.
+    pub expected_without: f64,
+    /// Per character level of the quest's acceptances, ascending.
+    pub levels: Vec<LevelShare>,
+}
+
+/// The acceptances of a quest at one character level, and the share of all acceptances at that
+/// level made with the profession.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelShare {
+    pub level: i64,
+    pub acceptances: usize,
+    pub share_with: f64,
+}
+
 /// The acceptances of one quest.
 #[derive(Default)]
 struct QuestProfessions {
@@ -77,23 +100,25 @@ impl ProfessionTally {
         }
     }
 
+    /// The share of all acceptances at `level` made with the profession `line`.
+    fn share_with(&self, level: i64, line: i64) -> f64 {
+        let all = self.levels.get(&level).copied().unwrap_or(0) as f64;
+        self.skills.get(&(level, line)).copied().unwrap_or(0) as f64 / all
+    }
+
     /// Of the characters that accepted `quest`, by their contributors, how many were expected
     /// without the profession `line`: at each level, its share of the acceptances without it.
     fn expected_without(&self, quest: &QuestProfessions, line: i64) -> f64 {
         let without: f64 = quest
             .levels
             .iter()
-            .map(|(&level, &count)| {
-                let all = self.levels.get(&level).copied().unwrap_or(0) as f64;
-                let with = self.skills.get(&(level, line)).copied().unwrap_or(0) as f64;
-                count as f64 * (1.0 - with / all)
-            })
+            .map(|(&level, &count)| count as f64 * (1.0 - self.share_with(level, line)))
             .sum();
         without * quest.contributors.len() as f64 / quest.acceptances() as f64
     }
 
-    /// Per quest that needs a profession, (skill line, skill).
-    pub fn required_skills(&self) -> IndexMap<i64, (f64, f64)> {
+    /// Per quest that needs a profession, which and why.
+    pub fn required_skills(&self) -> IndexMap<i64, RequiredSkill> {
         self.quests
             .iter()
             .filter_map(|(&quest_id, quest)| {
@@ -105,8 +130,28 @@ impl ProfessionTally {
                     .map(|(&line, &(_, lowest))| (line, lowest, self.expected_without(quest, line)))
                     .filter(|&(_, _, expected)| expected >= MIN_EXPECTED_SIGHTINGS)
                     .max_by(|a, b| a.2.total_cmp(&b.2).then(b.0.cmp(&a.0)))?;
-                let skill = ((lowest / SKILL_STEP).floor() * SKILL_STEP).max(1.0);
-                Some((quest_id, (line as f64, skill)))
+                let (line, lowest, expected_without) = (line, lowest, self.expected_without(quest, line));
+                let mut levels: Vec<LevelShare> = quest
+                    .levels
+                    .iter()
+                    .map(|(&level, &acceptances)| LevelShare {
+                        level,
+                        acceptances,
+                        share_with: self.share_with(level, line),
+                    })
+                    .collect();
+                levels.sort_by_key(|share| share.level);
+                Some((
+                    quest_id,
+                    RequiredSkill {
+                        skill_line: line as f64,
+                        skill: ((lowest / SKILL_STEP).floor() * SKILL_STEP).max(1.0),
+                        acceptances,
+                        contributors: quest.contributors.len(),
+                        expected_without,
+                        levels,
+                    },
+                ))
             })
             .collect()
     }
@@ -165,13 +210,22 @@ mod tests {
         tally
     }
 
+    /// The (skill line, skill) of each quest that needs a profession.
+    fn required(tally: &ProfessionTally) -> IndexMap<i64, (f64, f64)> {
+        tally
+            .required_skills()
+            .into_iter()
+            .map(|(id, required)| (id, (required.skill_line, required.skill)))
+            .collect()
+    }
+
     #[test]
     fn requires_the_profession_every_character_that_accepted_the_quest_had_at_the_lowest_skill_seen() {
         // 90854 Leather for Inclement Weather: the lowest leatherworking seen was 226.
         let mut tally = with_others();
         add(&mut tally, 90854, &[(LEATHERWORKING, 226.0), (COOKING, 1.0)], 30, 1000);
         add(&mut tally, 90854, &[(LEATHERWORKING, 300.0), (HERBALISM, 1.0)], 10, 2000);
-        assert_eq!(tally.required_skills(), IndexMap::from([(90854, (LEATHERWORKING, 225.0))]));
+        assert_eq!(required(&tally), IndexMap::from([(90854, (LEATHERWORKING, 225.0))]));
     }
 
     #[test]
@@ -179,17 +233,17 @@ mod tests {
         let mut tally = with_others();
         add(&mut tally, 90854, &[(LEATHERWORKING, 226.0)], 30, 1000);
         add(&mut tally, 90854, &[], 1, 2000);
-        assert_eq!(tally.required_skills(), IndexMap::new());
+        assert_eq!(required(&tally), IndexMap::new());
     }
 
     #[test]
     fn requires_no_profession_before_characters_without_it_were_expected_among_those_that_accepted_the_quest() {
         let mut tally = with_others();
         add(&mut tally, 90854, &[(LEATHERWORKING, 226.0)], 10, 1000);
-        assert_eq!(tally.required_skills(), IndexMap::new());
+        assert_eq!(required(&tally), IndexMap::new());
         // Cooking is common: 15 cooks are no sign that the quest needs it.
         add(&mut tally, 2, &[(COOKING, 75.0)], 15, 3000);
-        assert!(!tally.required_skills().contains_key(&2));
+        assert!(!required(&tally).contains_key(&2));
     }
 
     #[test]
@@ -199,20 +253,20 @@ mod tests {
         add_at(&mut tally, 60.0, 1, &[(COOKING, 300.0)], 300, 5000);
         add_at(&mut tally, 60.0, 1, &[], 5, 6000);
         add_at(&mut tally, 60.0, 3, &[(COOKING, 300.0)], 100, 7000);
-        assert!(!tally.required_skills().contains_key(&3));
+        assert!(!required(&tally).contains_key(&3));
     }
 
     #[test]
     fn requires_no_skill_that_is_no_profession() {
         let mut tally = with_others();
         add(&mut tally, 96785, &[(POISONS, 20.0)], 40, 1000);
-        assert_eq!(tally.required_skills(), IndexMap::new());
+        assert_eq!(required(&tally), IndexMap::new());
     }
 
     #[test]
     fn requires_a_skill_of_at_least_1() {
         let mut tally = with_others();
         add(&mut tally, 2, &[(HERBALISM, 3.0)], 20, 1000);
-        assert_eq!(tally.required_skills(), IndexMap::from([(2, (HERBALISM, 1.0))]));
+        assert_eq!(required(&tally), IndexMap::from([(2, (HERBALISM, 1.0))]));
     }
 }
