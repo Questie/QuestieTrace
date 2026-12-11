@@ -21,9 +21,10 @@ use crate::probes::{session_server_time, Faction};
 use std::hash::Hash;
 use trace_data::{Session, Value};
 
-/// The highest ids Classic knows per entity. The corrections only export ids above them, so npc,
-/// item and object observations at or below them are dropped right away. Quest XP and the
-/// lookups are exported for every id.
+/// The highest ids Classic knows per entity. The corrections export most fields only for ids
+/// above them, so those npc, item and object observations at or below them are dropped right
+/// away. Names, quest objectives texts and reputation rewards, quest XP and the lookups are
+/// exported for every id.
 #[derive(Clone, Copy, Debug)]
 pub struct MaxIds {
     pub npc: i64,
@@ -127,7 +128,7 @@ pub struct StagedLookups {
 /// Lookups are translations: enUS names already go into forever*Traces.lua.
 pub const SKIPPED_LOCALE: &str = "enUS";
 
-/// Entities at or below `max_id` are never exported: their observations are dropped right away.
+/// For fields exported only for new entities: observations at or below `max_id` are dropped right away.
 fn above<T>(observations: Vec<Observation<T>>, max_id: i64) -> Vec<Observation<T>> {
     observations.into_iter().filter(|obs| obs.entity_id > max_id).collect()
 }
