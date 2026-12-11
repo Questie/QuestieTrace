@@ -2,12 +2,14 @@
 //!
 //! A quest every character that accepted it took with the same profession needs it, once enough
 //! characters accepted it that some without the profession would have been among them: the
-//! characters' contributors, times the share of all acceptances made without it, must reach
-//! [`MIN_EXPECTED_SIGHTINGS`]. The skill required is the lowest one seen at an acceptance, down to
-//! a multiple of [`SKILL_STEP`].
+//! characters' contributors, times the share of the acceptances at the same character level made
+//! without it, must reach [`MIN_EXPECTED_SIGHTINGS`]. The level matters: nearly every high-level
+//! character cooks. The skill required is the lowest one seen at an acceptance, down to a multiple
+//! of [`SKILL_STEP`]. Only [`PROFESSIONS`] count: GetProfessions also lists class skills such as
+//! Poisons.
 //!
-//! Every race and class can learn every profession, so the classes that took such a quest are
-//! only those that took up the profession: it gets no class mask (character_requirements.rs).
+//! Every race and class can learn every profession, so the races and classes that took such a
+//! quest are only those that took up the profession (character_requirements.rs).
 
 use crate::memory::MAP_ENTRY_OVERHEAD;
 use crate::merge::quest::character_requirements::MIN_EXPECTED_SIGHTINGS;
@@ -20,61 +22,91 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// Required skills are written in steps of this many points (226 seen is 225 required).
 const SKILL_STEP: f64 = 5.0;
 
+/// The skill lines of professions: First Aid, Blacksmithing, Leatherworking, Alchemy, Herbalism,
+/// Cooking, Mining, Tailoring, Engineering, Enchanting, Fishing, Skinning, Jewelcrafting,
+/// Inscription and Archaeology.
+const PROFESSIONS: [i64; 15] = [129, 164, 165, 171, 182, 185, 186, 197, 202, 333, 356, 393, 755, 773, 794];
+
 /// The acceptances of one quest.
 #[derive(Default)]
 struct QuestProfessions {
-    acceptances: usize,
     contributors: FxHashSet<ContributorId>,
+    /// Character level -> acceptances.
+    levels: FxHashMap<i64, usize>,
     /// Skill line -> (acceptances with it, the lowest skill seen).
     skills: FxHashMap<i64, (usize, f64)>,
 }
 
+impl QuestProfessions {
+    fn acceptances(&self) -> usize {
+        self.levels.values().sum()
+    }
+}
+
 /// What the fold keeps of the quest professions: per quest, its acceptances, and across all
-/// quests, the acceptances with each profession.
+/// quests, the acceptances at each character level, with each profession.
 #[derive(Default)]
 pub struct ProfessionTally {
     quests: IndexMap<i64, QuestProfessions>,
-    acceptances: usize,
-    /// Skill line -> acceptances with it, of every quest.
-    skills: FxHashMap<i64, usize>,
+    /// Character level -> acceptances.
+    levels: FxHashMap<i64, usize>,
+    /// (character level, skill line) -> acceptances with it.
+    skills: FxHashMap<(i64, i64), usize>,
 }
 
 impl ProfessionTally {
     /// Adds one session's observations, all of `contributor`.
     pub fn add(&mut self, observations: Vec<Observation<ProfessionsValue>>, contributor: ContributorId) {
         for obs in observations {
+            let level = obs.value.level.0 as i64;
             let quest = self.quests.entry(obs.entity_id).or_default();
-            quest.acceptances += 1;
             quest.contributors.insert(contributor);
-            self.acceptances += 1;
-            for (at, &(line, level)) in obs.value.iter().enumerate() {
-                if obs.value[..at].iter().any(|(earlier, _)| *earlier == line) {
+            *quest.levels.entry(level).or_default() += 1;
+            *self.levels.entry(level).or_default() += 1;
+            let skills = &obs.value.skills;
+            for (at, &(line, skill)) in skills.iter().enumerate() {
+                let line_id = line.0 as i64;
+                if !PROFESSIONS.contains(&line_id) || skills[..at].iter().any(|(earlier, _)| *earlier == line) {
                     continue;
                 }
-                let line = line.0 as i64;
-                let skill = quest.skills.entry(line).or_insert((0, level.0));
-                skill.0 += 1;
-                skill.1 = skill.1.min(level.0);
-                *self.skills.entry(line).or_default() += 1;
+                let seen = quest.skills.entry(line_id).or_insert((0, skill.0));
+                seen.0 += 1;
+                seen.1 = seen.1.min(skill.0);
+                *self.skills.entry((level, line_id)).or_default() += 1;
             }
         }
     }
 
+    /// Of the characters that accepted `quest`, by their contributors, how many were expected
+    /// without the profession `line`: at each level, its share of the acceptances without it.
+    fn expected_without(&self, quest: &QuestProfessions, line: i64) -> f64 {
+        let without: f64 = quest
+            .levels
+            .iter()
+            .map(|(&level, &count)| {
+                let all = self.levels.get(&level).copied().unwrap_or(0) as f64;
+                let with = self.skills.get(&(level, line)).copied().unwrap_or(0) as f64;
+                count as f64 * (1.0 - with / all)
+            })
+            .sum();
+        without * quest.contributors.len() as f64 / quest.acceptances() as f64
+    }
+
     /// Per quest that needs a profession, (skill line, skill).
     pub fn required_skills(&self) -> IndexMap<i64, (f64, f64)> {
-        let share = |line: i64| self.skills.get(&line).copied().unwrap_or(0) as f64 / self.acceptances as f64;
         self.quests
             .iter()
             .filter_map(|(&quest_id, quest)| {
-                let (line, (_, lowest)) = quest
+                let acceptances = quest.acceptances();
+                let (line, lowest, _) = quest
                     .skills
                     .iter()
-                    .filter(|(&line, &(count, _))| {
-                        count == quest.acceptances && quest.contributors.len() as f64 * (1.0 - share(line)) >= MIN_EXPECTED_SIGHTINGS
-                    })
-                    .min_by(|a, b| share(*a.0).total_cmp(&share(*b.0)).then(a.0.cmp(b.0)))?;
+                    .filter(|(_, &(count, _))| count == acceptances)
+                    .map(|(&line, &(_, lowest))| (line, lowest, self.expected_without(quest, line)))
+                    .filter(|&(_, _, expected)| expected >= MIN_EXPECTED_SIGHTINGS)
+                    .max_by(|a, b| a.2.total_cmp(&b.2).then(b.0.cmp(&a.0)))?;
                 let skill = ((lowest / SKILL_STEP).floor() * SKILL_STEP).max(1.0);
-                Some((quest_id, (*line as f64, skill)))
+                Some((quest_id, (line as f64, skill)))
             })
             .collect()
     }
@@ -85,6 +117,7 @@ impl ProfessionTally {
         for quest in self.quests.values() {
             bytes += MAP_ENTRY_OVERHEAD + std::mem::size_of::<(i64, QuestProfessions)>();
             bytes += quest.contributors.capacity() * (std::mem::size_of::<ContributorId>() + 1);
+            bytes += quest.levels.capacity() * (std::mem::size_of::<(i64, usize)>() + 1);
             bytes += quest.skills.capacity() * (std::mem::size_of::<(i64, (usize, f64))>() + 1);
         }
         (self.quests.len(), bytes)
@@ -101,15 +134,26 @@ mod tests {
     const HERBALISM: f64 = 182.0;
     const COOKING: f64 = 185.0;
 
-    fn accepted(quest_id: i64, professions: &[(f64, f64)]) -> Vec<Observation<ProfessionsValue>> {
-        let value = professions.iter().map(|&(line, level)| (Num(line), Num(level))).collect();
-        vec![Observation::new(quest_id, value, Confidence::High, 1.0)]
+    const POISONS: f64 = 40.0;
+
+    fn accepted(quest_id: i64, level: f64, professions: &[(f64, f64)]) -> Vec<Observation<ProfessionsValue>> {
+        let skills = professions.iter().map(|&(line, skill)| (Num(line), Num(skill))).collect();
+        vec![Observation::new(
+            quest_id,
+            ProfessionsValue { level: Num(level), skills },
+            Confidence::High,
+            1.0,
+        )]
     }
 
-    /// `count` contributors accepting `quest_id` with `professions`, numbered from `first`.
+    /// `count` level 30 contributors accepting `quest_id` with `professions`, numbered from `first`.
     fn add(tally: &mut ProfessionTally, quest_id: i64, professions: &[(f64, f64)], count: u32, first: u32) {
+        add_at(tally, 30.0, quest_id, professions, count, first);
+    }
+
+    fn add_at(tally: &mut ProfessionTally, level: f64, quest_id: i64, professions: &[(f64, f64)], count: u32, first: u32) {
         for contributor in first..first + count {
-            tally.add(accepted(quest_id, professions), ContributorId(contributor));
+            tally.add(accepted(quest_id, level, professions), ContributorId(contributor));
         }
     }
 
@@ -146,6 +190,23 @@ mod tests {
         // Cooking is common: 15 cooks are no sign that the quest needs it.
         add(&mut tally, 2, &[(COOKING, 75.0)], 15, 3000);
         assert!(!tally.required_skills().contains_key(&2));
+    }
+
+    #[test]
+    fn judges_a_profession_against_the_characters_of_the_same_level() {
+        // Few low-level characters cook, but nearly every level 60 one does.
+        let mut tally = with_others();
+        add_at(&mut tally, 60.0, 1, &[(COOKING, 300.0)], 300, 5000);
+        add_at(&mut tally, 60.0, 1, &[], 5, 6000);
+        add_at(&mut tally, 60.0, 3, &[(COOKING, 300.0)], 100, 7000);
+        assert!(!tally.required_skills().contains_key(&3));
+    }
+
+    #[test]
+    fn requires_no_skill_that_is_no_profession() {
+        let mut tally = with_others();
+        add(&mut tally, 96785, &[(POISONS, 20.0)], 40, 1000);
+        assert_eq!(tally.required_skills(), IndexMap::new());
     }
 
     #[test]
