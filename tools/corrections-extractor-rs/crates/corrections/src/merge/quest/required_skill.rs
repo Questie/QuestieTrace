@@ -100,7 +100,8 @@ impl ProfessionTally {
         }
     }
 
-    /// The share of all acceptances at `level` made with the profession `line`.
+    /// The share of all acceptances at `level` made with the profession `line`. Only asked for the
+    /// levels of a quest's acceptances, which are among all, so never of none.
     fn share_with(&self, level: i64, line: i64) -> f64 {
         let all = self.levels.get(&level).copied().unwrap_or(0) as f64;
         self.skills.get(&(level, line)).copied().unwrap_or(0) as f64 / all
@@ -123,14 +124,13 @@ impl ProfessionTally {
             .iter()
             .filter_map(|(&quest_id, quest)| {
                 let acceptances = quest.acceptances();
-                let (line, lowest, _) = quest
+                let (line, lowest, expected_without) = quest
                     .skills
                     .iter()
                     .filter(|(_, &(count, _))| count == acceptances)
                     .map(|(&line, &(_, lowest))| (line, lowest, self.expected_without(quest, line)))
                     .filter(|&(_, _, expected)| expected >= MIN_EXPECTED_SIGHTINGS)
                     .max_by(|a, b| a.2.total_cmp(&b.2).then(b.0.cmp(&a.0)))?;
-                let (line, lowest, expected_without) = (line, lowest, self.expected_without(quest, line));
                 let mut levels: Vec<LevelShare> = quest
                     .levels
                     .iter()
@@ -261,6 +261,13 @@ mod tests {
         let mut tally = with_others();
         add(&mut tally, 96785, &[(POISONS, 20.0)], 40, 1000);
         assert_eq!(required(&tally), IndexMap::new());
+    }
+
+    #[test]
+    fn requires_the_profession_fewest_others_have_when_several_qualify() {
+        let mut tally = with_others();
+        add(&mut tally, 2, &[(COOKING, 75.0), (LEATHERWORKING, 120.0)], 40, 1000);
+        assert_eq!(required(&tally), IndexMap::from([(2, (LEATHERWORKING, 120.0))]));
     }
 
     #[test]

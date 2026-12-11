@@ -201,6 +201,10 @@ const UNSHARED_MIN_CONTRIBUTORS: usize = 10;
 /// one such NPC must account for, when how many completed the objective is not known.
 const UNSHARED_MIN_SHARE: f64 = 0.25;
 
+/// Share of the contributors who completed an objective an NPC sharing no word with it must
+/// account for, when that is known.
+const UNSHARED_MIN_EXPLAINED: f64 = 0.5;
+
 /// One NPC an objective slot was matched to, across sessions.
 #[derive(Clone)]
 struct Candidate {
@@ -212,7 +216,8 @@ struct Candidate {
     exact: bool,
     /// Matched by the objective's progress.
     progressed: bool,
-    /// Its first match was the target at the step, its name sharing no word with the objective.
+    /// Every progress match of it was the target at the step, its name sharing no word with the
+    /// objective.
     unshared: bool,
     sessions: HashSet<SessionId>,
     contributors: HashSet<ContributorId>,
@@ -312,7 +317,7 @@ fn shared_progress_candidates(mut candidates: Candidates, text: &str, completed:
 }
 
 /// The NPCs whose names share no word with the objective, the targets at its steps: each must
-/// have [`UNSHARED_MIN_CONTRIBUTORS`] and explain half the completions, or when those are not
+/// have [`UNSHARED_MIN_CONTRIBUTORS`] and explain [`UNSHARED_MIN_EXPLAINED`] of the completions, or when those are not
 /// known, [`UNSHARED_MIN_SHARE`] of the contributors whose objective progressed with such an NPC.
 fn unshared_progress_candidates(candidates: Candidates, completed: Option<usize>) -> Option<ProgressCandidates> {
     let progressed = candidates
@@ -321,7 +326,7 @@ fn unshared_progress_candidates(candidates: Candidates, completed: Option<usize>
         .collect::<HashSet<_>>()
         .len();
     let needed = match completed {
-        Some(completed) => completed as f64 * PARTLY_NAMED_MIN_EXPLAINED,
+        Some(completed) => completed as f64 * UNSHARED_MIN_EXPLAINED,
         None => progressed as f64 * UNSHARED_MIN_SHARE,
     };
     let (passing, mut dropped): (Candidates, Candidates) = candidates.into_iter().partition(|(_, candidate)| {
@@ -385,6 +390,7 @@ pub fn merge(
             });
             if let Some(progress) = &objective.progress {
                 candidate.progressed = true;
+                candidate.unshared &= progress.unshared;
                 if !progress.tied {
                     candidate.unambiguous.insert(contributor);
                 }
@@ -1023,6 +1029,16 @@ mod tests {
     fn drops_npcs_sharing_no_word_with_the_objective_that_too_few_contributors_progressed_with() {
         let quest = progressed_unshared(1.0, "Wounded Keeper", "0/5 Injured Druids healed", 9, 0);
         assert_eq!(merged(&quest).creatures, Vec::<f64>::new());
+    }
+
+    #[test]
+    fn keeps_an_npc_sharing_no_word_with_the_objective_that_half_of_its_completions_were_made_with() {
+        let text = "0/1 Learn about the cultists' plans";
+        let completions = HashMap::from([(text[4..].to_owned(), 40)]);
+        let wardrobe = progressed_unshared(254128.0, "Wardrobe", text, 20, 0);
+        assert_eq!(merge(&wardrobe, |session| ContributorId(session.0), &completions).creatures, [254128.0]);
+        let wardrobe = progressed_unshared(254128.0, "Wardrobe", text, 19, 0);
+        assert_eq!(merge(&wardrobe, |session| ContributorId(session.0), &completions).creatures, Vec::<f64>::new());
     }
 
     #[test]
