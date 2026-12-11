@@ -47,7 +47,7 @@ codec_struct!(ObjectiveSlot {
     name,
     progress
 });
-codec_struct!(Progress { text, weak });
+codec_struct!(Progress { text, weak, tied, unshared });
 codec_struct!(QuestTriggerEndValue { text, locations });
 codec_struct!(ReputationTurnInValue {
     player_faction,

@@ -1182,6 +1182,8 @@ mod tests {
             value: None,
             index: 0,
             progress: true,
+            tied: false,
+            unshared: false,
         };
         let mut session = credit_session(1.0, vec![]);
         session.objectives = per_session(vec![obs(QUEST, vec![rejected])]);
@@ -1193,7 +1195,7 @@ mod tests {
     // describe("kill credit objectives")
 
     /// The bundle after 8 contributors' "Lost One slain" objective of quest 93429 progressed with
-    /// NPC 759, 6 with 760 and one with 757.
+    /// NPC 759, 6 with 760 and one with 757, where another NPC scored as high.
     fn lost_ones_progressed() -> Bundle {
         lost_ones_progressed_by(|i| format!("h{i}"))
     }
@@ -1201,6 +1203,7 @@ mod tests {
     /// As [`lost_ones_progressed`], the sessions of NPC 759 by the contributors `hunter_key` names.
     fn lost_ones_progressed_by(hunter_key: impl Fn(usize) -> String) -> Bundle {
         let progressed = |key: String, id: f64, name: &str| {
+            let tied = id == 757.0;
             let lost_one = ObjectiveMatch {
                 kind: ObjectiveKind::Monster,
                 name: name.into(),
@@ -1209,6 +1212,8 @@ mod tests {
                 value: None,
                 index: 0,
                 progress: true,
+                tied,
+                unshared: false,
             };
             StagedSession {
                 contributor_id: Some(key),
@@ -1236,9 +1241,12 @@ mod tests {
 
     #[test]
     fn counts_the_sessions_of_one_contributor_once_for_a_kill_credit() {
-        // One contributor's 8 sessions with 759 are under a quarter of 760's 6 contributors.
+        // One contributor's 8 sessions with 759 are fewer than 760's 6 contributors: 760 is the base.
         let quests = module(&lost_ones_progressed_by(|_| "hunter".into()), "foreverQuestTraces.lua").to_owned();
-        assert!(quests.contains("[questKeys.objectives] = {{{760}}},"), "{quests}");
+        assert!(
+            quests.contains("[questKeys.objectives] = {nil,nil,nil,nil,{{{759,760},760,nil,Questie.ICON_TYPE_SLAY}}},"),
+            "{quests}"
+        );
     }
 
     #[test]
@@ -1292,6 +1300,8 @@ mod tests {
                     value: None,
                     index: 0,
                     progress: true,
+                    tied: false,
+                    unshared: false,
                 };
                 StagedSession {
                     objective_count: SessionScalars::new(vec![obs(QUEST, Num(1.0))]),
