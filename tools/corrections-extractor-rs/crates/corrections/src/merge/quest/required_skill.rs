@@ -47,12 +47,11 @@ impl ProfessionTally {
             quest.acceptances += 1;
             quest.contributors.insert(contributor);
             self.acceptances += 1;
-            let mut lines = FxHashSet::default();
-            for &(line, level) in &obs.value {
-                let line = line.0 as i64;
-                if !lines.insert(line) {
+            for (at, &(line, level)) in obs.value.iter().enumerate() {
+                if obs.value[..at].iter().any(|(earlier, _)| *earlier == line) {
                     continue;
                 }
+                let line = line.0 as i64;
                 let skill = quest.skills.entry(line).or_insert((0, level.0));
                 skill.0 += 1;
                 skill.1 = skill.1.min(level.0);
