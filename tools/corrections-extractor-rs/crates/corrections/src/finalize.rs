@@ -524,7 +524,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     })?);
     let started_by = only_defined(started_by);
     let friendly_to_faction = acc.npc_friendly_to_faction.finish()?.merge(friendly_to_faction::merge)?;
-    let character_requirements = merge_all_character_requirements(&acc.quest_characters, &acc.character_levels);
+    let required_skill = acc.quest_professions.required_skills();
+    let character_requirements = merge_all_character_requirements(&acc.quest_characters, &acc.character_levels, &required_skill);
     let required_races: IndexMap<i64, f64> = character_requirements
         .iter()
         .filter_map(|(&id, value)| Some((id, value.required_races?)))
@@ -643,6 +644,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     quests.field("startedBy", &started_by, started_by_js);
     quests.field("requiredRaces", &required_races, |mask| Js::Num(*mask));
     quests.field("requiredClasses", &required_classes, |mask| Js::Num(*mask));
+    quests.field("requiredSkill", &required_skill, |&(line, skill)| Js::nums([line, skill]));
     quests.field("finishedBy", &finished_by, finished_by_js);
     let (reputation_reward, reputation_reward_factions) = unzip(acc.reputation_reward.finish()?.merge(|observations| {
         let new_quest = observations[0].entity_id > max.quest;
@@ -887,12 +889,20 @@ fn played_counts(character_levels: &CharacterTally) -> CharacterCounts {
 }
 
 /// index.ts `mergeAllCharacterRequirements`: requiredRaces and requiredClasses of every quest the
-/// characters of the sessions saw, counted by their distinct contributors.
-fn merge_all_character_requirements(quest_characters: &CharacterTally, character_levels: &CharacterTally) -> IndexMap<i64, CharacterRequirements> {
+/// characters of the sessions saw, counted by their distinct contributors. Quests that need a
+/// profession (`required_skill`) are open to every class.
+fn merge_all_character_requirements(
+    quest_characters: &CharacterTally,
+    character_levels: &CharacterTally,
+    required_skill: &IndexMap<i64, (f64, f64)>,
+) -> IndexMap<i64, CharacterRequirements> {
     let played = played_counts(character_levels);
     quest_characters
         .counts()
-        .map(|(quest_id, sightings)| (quest_id, merge_character_requirements(&sightings, &played)))
+        .map(|(quest_id, sightings)| {
+            let any_class = required_skill.contains_key(&quest_id);
+            (quest_id, merge_character_requirements(&sightings, &played, any_class))
+        })
         .collect()
 }
 
@@ -1374,6 +1384,25 @@ mod tests {
             quests.contains("[questKeys.requiredRaces] = raceIDs.ALL_HORDE,\n            [questKeys.requiredClasses] = classIDs.PALADIN,"),
             "{quests}"
         );
+    }
+
+    #[test]
+    fn exports_the_profession_a_quest_needs_and_no_class_mask() {
+        let professions = |line: f64, level: f64| vec![obs(QUEST, vec![(Num(line), Num(level))])];
+        let sessions: Vec<StagedSession> = (0..40)
+            .map(|i| StagedSession {
+                contributor_id: Some(format!("c{i}")),
+                quest_professions: if i < 20 {
+                    professions(165.0, 226.0 + i as f64)
+                } else {
+                    vec![obs(QUEST + 1, vec![])]
+                },
+                ..character(UNDEAD, WARRIOR, Some(QUEST))
+            })
+            .collect();
+        let quest = record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(quest.contains("[questKeys.requiredClasses] = classIDs.NONE,"), "{quest}");
+        assert!(quest.contains("[questKeys.requiredSkill] = {165,225},"), "{quest}");
     }
 
     #[test]

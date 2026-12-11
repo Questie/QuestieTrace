@@ -6,7 +6,7 @@ use crate::js::{self, format_number};
 use crate::observation::{Localized, Observation};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
-use crate::observers::quest::characters::CharacterValue;
+use crate::observers::quest::characters::{CharacterValue, ProfessionsValue};
 use crate::observers::quest::finished_by::FinishedByFinisher;
 use crate::observers::quest::objectives::ObjectiveSlot;
 use crate::observers::quest::objectives_text::QuestObjectivesTextValue;
@@ -91,6 +91,7 @@ pub struct StagedSession {
     // Fields with a custom merge.
     pub quest_characters: Vec<Observation<CharacterValue>>,
     pub character_levels: Vec<Observation<CharacterValue>>,
+    pub quest_professions: Vec<Observation<ProfessionsValue>>,
     pub required_level: Vec<Observation<f64>>,
     pub objectives: Vec<Observation<Vec<ObjectiveSlot>>>,
     pub trigger_end: Vec<Observation<QuestTriggerEndValue>>,
@@ -158,6 +159,7 @@ pub fn observe_session(session: &Session) -> Option<StagedSession> {
         object_name: SessionScalars::new(object::name::observe(session)),
         quest_characters: quest::characters::observe_quest_characters(session),
         character_levels: quest::characters::observe_character_levels(session),
+        quest_professions: quest::characters::observe_quest_professions(session),
         required_level: quest::required_level::observe(session),
         objectives: quest::objectives::per_session(quest::objectives::observe(session)),
         trigger_end: quest::trigger_end::observe(session),

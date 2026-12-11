@@ -68,8 +68,9 @@ pub struct CharacterRequirements {
 
 /// TS `mergeCharacterRequirements`: from the races and classes of the characters that saw the
 /// quest (`sightings`) and the characters played of every race and class (`played`), whose
-/// classes together mean every class.
-pub fn merge_character_requirements(sightings: &CharacterCounts, played: &CharacterCounts) -> CharacterRequirements {
+/// classes together mean every class. `any_class` opens the quest to every class whatever classes
+/// were seen (a quest that needs a profession).
+pub fn merge_character_requirements(sightings: &CharacterCounts, played: &CharacterCounts, any_class: bool) -> CharacterRequirements {
     let mut races: IndexSet<Num> = IndexSet::new();
     let mut classes: IndexSet<Num> = IndexSet::new();
     let mut characters = 0;
@@ -88,7 +89,7 @@ pub fn merge_character_requirements(sightings: &CharacterCounts, played: &Charac
         };
     }
 
-    let every_class = played.keys().all(|(_, class_id)| classes.contains(class_id));
+    let every_class = any_class || played.keys().all(|(_, class_id)| classes.contains(class_id));
     let required_classes = Some(if every_class {
         0.0
     } else {
@@ -212,7 +213,7 @@ mod tests {
     }
 
     fn merge(seen: &CharacterCounts) -> CharacterRequirements {
-        merge_character_requirements(seen, &played())
+        merge_character_requirements(seen, &played(), false)
     }
 
     #[test]
@@ -286,6 +287,12 @@ mod tests {
     }
 
     #[test]
+    fn allows_every_class_of_a_quest_that_needs_a_profession() {
+        let seen = sightings(&[HUMAN], &[WARRIOR, HUNTER], 100);
+        assert_eq!(merge_character_requirements(&seen, &played(), true).required_classes, Some(0.0));
+    }
+
+    #[test]
     fn decides_no_race_mask_when_a_race_seen_with_the_quest_has_no_questiedb_race_bit() {
         assert_eq!(merge(&sightings(&[HUMAN, 70.0], &[MAGE], 1)).required_races, None);
     }
@@ -302,6 +309,9 @@ mod tests {
     #[test]
     fn allows_the_faction_when_no_character_was_played() {
         let seen = sightings(&[TAUREN], &[WARRIOR], 100);
-        assert_eq!(merge_character_requirements(&seen, &CharacterCounts::new()).required_races, Some(ALL_HORDE));
+        assert_eq!(
+            merge_character_requirements(&seen, &CharacterCounts::new(), false).required_races,
+            Some(ALL_HORDE)
+        );
     }
 }
