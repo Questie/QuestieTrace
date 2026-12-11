@@ -81,9 +81,24 @@ impl Records {
         }
     }
 
+    /// Entities at or below `max_id` keep only the fields Forever changes on Classic data too.
     fn below_max_dropped(self, max_id: i64) -> IndexMap<i64, Record> {
-        self.0.into_iter().filter(|(id, _)| *id > max_id).collect()
+        self.0
+            .into_iter()
+            .filter_map(|(id, record)| {
+                let record = if id > max_id { record } else { classic_fields(record) };
+                (!record.is_empty()).then_some((id, record))
+            })
+            .collect()
     }
+}
+
+/// Fields exported for entities Classic already knows as well: Forever renamed and reworded
+/// some of them.
+const CLASSIC_FIELDS: [&str; 3] = ["name", "objectivesText", "reputationReward"];
+
+fn classic_fields(record: Record) -> Record {
+    record.into_iter().filter(|(field, _)| CLASSIC_FIELDS.contains(&field.as_str())).collect()
 }
 
 fn ids(values: &[i64]) -> Js {
@@ -510,8 +525,8 @@ fn invert_quest_relations(exported: &IndexMap<i64, (Option<Relation>, Option<Rel
     (npcs, objects)
 }
 
-/// A record per entity above `max_id`, plus the quest relations of every entity: quests always
-/// resolve their starters and finishers, even those below MAX_IDS.
+/// A record per entity (only its Classic fields at or below `max_id`), plus the quest relations
+/// of every entity: quests always resolve their starters and finishers, even those below MAX_IDS.
 fn with_quest_relations(records: Records, relations: &IndexMap<i64, QuestRelations>, max_id: i64) -> Vec<(i64, Record)> {
     let mut merged = records.below_max_dropped(max_id);
     for (&id, relation) in relations {
@@ -796,8 +811,9 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     // Nothing of an ignored object is exported: TS emit/object.ts leaves it out of every field.
     objects.0 = without_ignored_entities(objects.0, &IGNORED_OBJECT_IDS);
 
-    // Quests below MAX_IDS are already known to Questie, but may be started or finished by new
-    // npcs/objects: those relations are exported on the quest, and below on the entity.
+    // Quests below MAX_IDS are already known to Questie: they keep only their name, objectives text
+    // and reputation reward, but may be started or finished by new npcs/objects: those relations
+    // are exported on the quest, and below on the entity.
     let mut exported_quests: Vec<(i64, Record)> = Vec::new();
     let mut exported_relations: IndexMap<i64, (Option<Relation>, Option<Relation>)> = IndexMap::new();
     for (id, record) in quests.0 {
@@ -814,11 +830,14 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             });
             (record, starts, ends)
         } else {
-            relations_to_new_entities(
+            let (relations, starts, ends) = relations_to_new_entities(
                 starters.map(|v| (&v.creatures, &v.objects)),
                 finishers.map(|v| (&v.creatures, &v.objects)),
                 &max,
-            )
+            );
+            let mut record = classic_fields(record);
+            record.extend(relations);
+            (record, starts, ends)
         };
         if !record.is_empty() {
             exported_quests.push((id, record));
@@ -1890,9 +1909,13 @@ mod tests {
     }
 
     fn writ_turned_in(alliance: (i64, f64), horde: (i64, f64), quest: i64) -> Bundle {
+        finalized(writ_turned_in_sessions(alliance, horde, quest))
+    }
+
+    fn writ_turned_in_sessions(alliance: (i64, f64), horde: (i64, f64), quest: i64) -> Vec<StagedSession> {
         let mut sessions = turn_ins(Faction::Alliance, alliance.0, alliance.1, quest);
         sessions.extend(turn_ins(Faction::Horde, horde.0, horde.1, quest));
-        finalized(sessions)
+        sessions
     }
 
     #[test]
@@ -2084,5 +2107,46 @@ mod tests {
     fn exports_no_dynamic_corrections_of_quests_known_from_classic() {
         let bundle = writ_turned_in((256390, 2566.0), (256386, 2587.0), 1393);
         assert!(!module(&bundle, "foreverQuestDynamicTraces.lua").contains("[1393] = {"));
+    }
+
+    #[test]
+    fn exports_names_objectives_texts_and_reputation_rewards_of_entities_known_from_classic() {
+        let spawn = SpawnObservation {
+            zone_id: 40.0,
+            x: 30.01,
+            y: 86.02,
+            token: SpawnToken::Target,
+        };
+        let mut sessions = writ_turned_in_sessions((256390, 2566.0), (256390, 2566.0), 1393);
+        sessions.push(StagedSession {
+            quest_name: SessionScalars::new(vec![obs(1393, "Renamed Quest".to_owned())]),
+            quest_level: SessionScalars::new(vec![obs(1393, Num(30.0))]),
+            objectives_text: SessionScalars::new(vec![obs(1393, vec!["Reworded.".to_owned()])]),
+            npc_name: SessionScalars::new(vec![obs(299, "Renamed Npc".to_owned())]),
+            npc_level: vec![obs(299, 5.0)],
+            npc_spawns: vec![obs(299, spawn)],
+            item_name: SessionScalars::new(vec![obs(25000, "Renamed Item".to_owned())]),
+            npc_drops: vec![obs(25000, NpcDrop { npc_id: 20000 })],
+            object_name: SessionScalars::new(vec![obs(1000, "Renamed Object".to_owned())]),
+            object_spawns: vec![obs(1000, spawn)],
+            ..StagedSession::default()
+        });
+        let bundle = finalized(sessions);
+
+        let quest = record(module(&bundle, "foreverQuestTraces.lua"), 1393).expect("the quest's record");
+        assert!(quest.contains("[questKeys.name] = \"Renamed Quest\","), "{quest}");
+        assert!(quest.contains("[questKeys.objectivesText] = {\"Reworded.\"},"), "{quest}");
+        assert!(quest.contains("[questKeys.reputationReward] = {{2566,75}},"), "{quest}");
+        assert!(quest.contains("[questKeys.finishedBy_add] = {{256390}},"), "{quest}");
+        assert!(!quest.contains("questLevel"), "{quest}");
+        let npc = record(module(&bundle, "foreverNpcTraces.lua"), 299).expect("the npc's record");
+        assert!(npc.contains("[npcKeys.name] = \"Renamed Npc\""), "{npc}");
+        assert!(!npc.contains("Level") && !npc.contains("spawns"), "{npc}");
+        let item = record(module(&bundle, "foreverItemTraces.lua"), 25000).expect("the item's record");
+        assert!(item.contains("[itemKeys.name] ="), "{item}");
+        assert!(!item.contains("Drops"), "{item}");
+        let object = record(module(&bundle, "foreverObjectTraces.lua"), 1000).expect("the object's record");
+        assert!(object.contains("[objectKeys.name] = \"Renamed Object\""), "{object}");
+        assert!(!object.contains("spawns"), "{object}");
     }
 }

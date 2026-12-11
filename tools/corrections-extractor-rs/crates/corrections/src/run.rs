@@ -1410,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_lookups_for_classic_ids_too_but_corrections_only_for_new_ones() {
+    fn writes_lookups_and_names_for_classic_ids_too() {
         let checkout = Checkout::new();
         // Quest names reach the corrections from enUS sessions, and the lookups from the others.
         let sessions = [
@@ -1429,7 +1429,7 @@ mod tests {
         assert!(lookup.contains("[96659] = {\"Neu\", nil},"), "{lookup}");
         let quests = read(&output.0.join("foreverQuestTraces.lua"));
         assert!(quests.contains("[96659] = {\n            [questKeys.name] = \"New\","), "{quests}");
-        assert!(!quests.contains("[25] = {"), "{quests}");
+        assert!(quests.contains("[25] = {\n            [questKeys.name] = \"Classic\","), "{quests}");
     }
 
     #[test]
