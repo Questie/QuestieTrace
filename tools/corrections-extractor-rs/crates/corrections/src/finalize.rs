@@ -1251,12 +1251,9 @@ mod tests {
 
     #[test]
     fn counts_the_sessions_of_one_contributor_once_for_a_kill_credit() {
-        // One contributor's 8 sessions with 759 are fewer than 760's 6 contributors: 760 is the base.
+        // One contributor's 8 sessions with 759 are too few for a kill credit beside 760.
         let quests = module(&lost_ones_progressed_by(|_| "hunter".into()), "foreverQuestTraces.lua").to_owned();
-        assert!(
-            quests.contains("[questKeys.objectives] = {nil,nil,nil,nil,{{{759,760},760,nil,Questie.ICON_TYPE_SLAY}}},"),
-            "{quests}"
-        );
+        assert!(quests.contains("[questKeys.objectives] = {{{760}}},"), "{quests}");
     }
 
     #[test]

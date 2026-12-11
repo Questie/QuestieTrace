@@ -637,39 +637,52 @@ fn npc_named_in<'s>(sightings: &'s [NpcSighting], text_phrase: &str, until: f64)
 /// often targets the next unit before it does.
 const RETARGET_SECONDS: f64 = 0.5;
 
-/// Among `window`'s targets that `eligible` allows, the one held when the objective progressed at
-/// `t`: the latest, unless it was switched to only right before the progress (or after it), then
-/// the one held before that switch.
-fn step_target(window: &[NpcSighting], t: f64, eligible: impl Fn(&NpcSighting) -> bool) -> Option<&NpcSighting> {
-    let mut targets = window.iter().rev().filter(|sighting| sighting.targeted && eligible(sighting));
-    let latest = targets.next()?;
-    if latest.t < t - RETARGET_SECONDS {
+/// Among `window`'s targets that `eligible` allows (by position), the position of the one held when
+/// the objective progressed at `t`: the latest at or before `t`, unless it was switched to only
+/// [`RETARGET_SECONDS`] before, then the one held before that switch. Without one at or before
+/// `t`, the first after it.
+fn step_target(window: &[NpcSighting], t: f64, eligible: impl Fn(usize) -> bool) -> Option<usize> {
+    let targets = (0..window.len()).filter(|&at| window[at].targeted && eligible(at));
+    let mut held = targets.clone().rev().filter(|&at| window[at].t <= t);
+    let Some(latest) = held.next() else {
+        return targets.clone().next();
+    };
+    if window[latest].t < t - RETARGET_SECONDS {
         return Some(latest);
     }
-    Some(targets.next().unwrap_or(latest))
+    Some(held.next().unwrap_or(latest))
+}
+
+/// How many distinct words of `words` are in `text_words`.
+fn shared_word_count(words: &[String], text_words: &HashSet<String>) -> usize {
+    let distinct = |at: usize| !words[..at].contains(&words[at]);
+    (0..words.len()).filter(|&at| text_words.contains(&words[at]) && distinct(at)).count()
 }
 
 /// The NPC seen between `from` and `t` (and [`PROGRESS_SLACK_SECONDS`] after) whose name shares
 /// the most words with the text; on ties the target held at the progress (see [`step_target`]),
-/// then the latest. Without a name that shares a word, the target held at the progress.
+/// then the latest. It is tied when another NPC seen up to the progress scored as high. Without a
+/// name that shares a word, the target held at the progress, never tied.
 fn progress_partner<'s>(sightings: &'s [NpcSighting], text_words: &HashSet<String>, from: f64, t: f64) -> Option<Partner<'s>> {
     let until = t + PROGRESS_SLACK_SECONDS;
     let start = first_at_or_after(sightings, from);
     let window = &sightings[start..start + sightings[start..].iter().take_while(|sighting| sighting.t <= until).count()];
-    let score = |sighting: &NpcSighting| sighting.words.iter().filter(|word| text_words.contains(*word)).collect::<HashSet<_>>().len();
-    let best_score = window.iter().map(score).max().unwrap_or(0);
+    let scores: Vec<usize> = window.iter().map(|sighting| shared_word_count(&sighting.words, text_words)).collect();
+    let best_score = scores.iter().copied().max().unwrap_or(0);
     if best_score == 0 {
-        return step_target(window, t, |_| true).map(|sighting| Partner {
-            sighting,
+        return step_target(window, t, |_| true).map(|at| Partner {
+            sighting: &window[at],
             tied: false,
             unshared: true,
         });
     }
-    let best = |sighting: &NpcSighting| score(sighting) == best_score;
-    let sighting = step_target(window, t, best).or_else(|| window.iter().rev().find(|sighting| best(sighting)))?;
+    let best = |at: usize| scores[at] == best_score;
+    let chosen = step_target(window, t, best).or_else(|| (0..window.len()).rev().find(|&at| best(at)))?;
+    let sighting = &window[chosen];
+    let rivals = (0..window.len()).filter(|&at| best(at) && window[at].t <= t).map(|at| &window[at]);
     Some(Partner {
         sighting,
-        tied: several_ids(window.iter().filter(|sighting| best(sighting))),
+        tied: several_ids(std::iter::once(sighting).chain(rivals)),
         unshared: false,
     })
 }
@@ -1338,6 +1351,17 @@ mod tests {
         let units = [(15.0, 251727, "Skyhopper", "target"), (19.8, 251314, "Skyhopper", "target")];
         let found = first_match(progress_session("Enchanted Skyhopper Exterminated", &units, None));
         assert_eq!(found.map(|found| (found.id, found.tied)), Some((251727.0, true)));
+    }
+
+    #[test]
+    fn takes_the_target_held_at_the_progress_over_those_switched_to_after_it() {
+        let units = [
+            (15.0, 1, "Skyhopper", "target"),
+            (20.3, 2, "Skyhopper", "target"),
+            (20.6, 3, "Skyhopper", "target"),
+        ];
+        let found = first_match(progress_session("Enchanted Skyhopper Exterminated", &units, None));
+        assert_eq!(found.map(|found| (found.id, found.tied)), Some((1.0, false)));
     }
 
     #[test]

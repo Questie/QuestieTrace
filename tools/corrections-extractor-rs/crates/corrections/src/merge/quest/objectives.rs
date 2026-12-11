@@ -184,6 +184,10 @@ const PROGRESS_MIN_EXPLAINED: f64 = 0.2;
 /// Contributors a progress-matched objective needs when how many completed it is not known.
 const PROGRESS_MIN_CONTRIBUTORS: usize = 5;
 
+/// Contributors with an unambiguous match (no other NPC scored as high) an NPC needs to be part of
+/// a kill credit.
+const KILL_CREDIT_MIN_UNAMBIGUOUS: usize = 2;
+
 /// Contributors an NPC whose name shares no word with its objective needs: it is only the target
 /// at the step, which any unit the player had targeted can be.
 const UNSHARED_MIN_CONTRIBUTORS: usize = 10;
@@ -251,11 +255,14 @@ fn progress_candidates(candidates: Candidates, text: &str, completed: Option<usi
     shared_progress_candidates(shared, text, completed).or_else(|| unshared_progress_candidates(unshared, completed))
 }
 
-/// Ranked by contributors, the candidates with an unambiguous match (another NPC never scored as
-/// high), which alone make a kill credit, and the others. Without any, the most common one.
+/// Ranked by contributors, the candidates [`KILL_CREDIT_MIN_UNAMBIGUOUS`] contributors matched
+/// unambiguously (no other NPC scored as high), which alone make a kill credit, and the others.
+/// Without any, the most common one.
 fn split_unambiguous(mut ranked: Candidates) -> (Candidates, Candidates) {
     ranked.sort_by(by_contributors);
-    let (mut kept, mut dropped): (Candidates, Candidates) = ranked.into_iter().partition(|(_, candidate)| !candidate.unambiguous.is_empty());
+    let (mut kept, mut dropped): (Candidates, Candidates) = ranked
+        .into_iter()
+        .partition(|(_, candidate)| candidate.unambiguous.len() >= KILL_CREDIT_MIN_UNAMBIGUOUS);
     if kept.is_empty() && !dropped.is_empty() {
         kept.push(dropped.remove(0));
     }
@@ -929,6 +936,18 @@ mod tests {
         ]
         .concat();
         assert_eq!(merged(&quest).kill_credits, [credit(&[757.0, 759.0], 759.0, Some(ObjectiveIcon::Slay))]);
+    }
+
+    #[test]
+    fn leaves_an_npc_out_of_a_kill_credit_that_a_single_contributor_matched_unambiguously() {
+        let text = "0/10 Lost One slain";
+        let quest = [
+            progressed(759.0, "Lost One Hunter", text, 40, 0, 0),
+            progressed(757.0, "Lost One Fisherman", text, 1, 0, 100),
+        ]
+        .concat();
+        let value = merged(&quest);
+        assert_eq!((value.creatures, value.kill_credits), (vec![759.0], vec![]));
     }
 
     #[test]
