@@ -101,15 +101,20 @@ fn ends_with_whitespace_and(s: &str, word: &str) -> bool {
         && s[..s.len() - word.len()].chars().next_back().is_some_and(js::is_whitespace)
 }
 
-/// Kill objectives, which keep Questie's default kill icon:
-/// `/^(kill|slay|destroy|defeat) |\s(slain|killed|destroyed|defeated)$/i`.
+/// Kill objectives, which keep Questie's default kill icon: they start with a kill verb ("Kill",
+/// "Exterminate", ...) or have a kill word after the first word, last or followed by a preposition
+/// ("Enchanted Skyhopper Exterminated", "Shen'dralas wildlife slain with the blade").
 fn is_kill_objective(name: &str) -> bool {
-    ["kill ", "slay ", "destroy ", "defeat "]
-        .iter()
-        .any(|prefix| starts_with_ascii_ci(name, prefix))
-        || ["slain", "killed", "destroyed", "defeated"]
-            .iter()
-            .any(|word| ends_with_whitespace_and(name, word))
+    const KILL_VERBS: [&str; 5] = ["kill ", "slay ", "destroy ", "defeat ", "exterminate "];
+    const KILL_WORDS: [&str; 5] = ["slain", "killed", "destroyed", "defeated", "exterminated"];
+    if KILL_VERBS.iter().any(|prefix| starts_with_ascii_ci(name, prefix)) {
+        return true;
+    }
+    let parts: Vec<&str> = name.split(js::is_whitespace).filter(|part| !part.is_empty()).collect();
+    (1..parts.len()).any(|at| {
+        KILL_WORDS.iter().any(|word| parts[at].eq_ignore_ascii_case(word))
+            && (at == parts.len() - 1 || PREPOSITIONS.contains(&parts[at + 1].to_lowercase().as_str()))
+    })
 }
 
 /// Objectives that have the player watch something happen, which get the event icon like "Listen
@@ -571,6 +576,9 @@ mod tests {
             ("Poultice Delivered to Maruke: 0/1", "Maruke", Some(CreatureIcon::Interact)),
             ("0/8 Scourge Invaders slain", "Scourge Invader", None),
             ("0/3 Destroy the Gnoll Tents", "Gnoll Tent", None),
+            ("0/8 Enchanted Skyhopper Exterminated", "Skyhopper", None),
+            ("0/6 Shen'dralas wildlife slain with the blade", "Shen'dralas Bear", None),
+            ("0/1 Bones of the Slain gathered", "Slain Bones", Some(CreatureIcon::Interact)),
             ("0/1 Watch Ott craft the blade", "Ott", Some(CreatureIcon::Event)),
             ("0/1 Witness the Stormpike Apocalypse", "Stormpike Apocalypse", Some(CreatureIcon::Event)),
             ("0/5 Ogre Miners recruited", "Ogre Miner", Some(CreatureIcon::Talk)),
@@ -1010,7 +1018,7 @@ mod tests {
             progressed_unshared(3.0, "Wandering Guard", text, 9, 200),
         ]
         .concat();
-        assert_eq!(merged(&quest).kill_credits, [credit(&[1.0, 2.0], 1.0, Some(ObjectiveIcon::Interact))]);
+        assert_eq!(merged(&quest).kill_credits, [credit(&[1.0, 2.0], 1.0, Some(ObjectiveIcon::Slay))]);
     }
 
     #[test]
