@@ -68,9 +68,10 @@ pub struct CharacterRequirements {
 
 /// TS `mergeCharacterRequirements`: from the races and classes of the characters that saw the
 /// quest (`sightings`) and the characters played of every race and class (`played`), whose
-/// classes together mean every class. `any_class` opens the quest to every class whatever classes
-/// were seen (a quest that needs a profession).
-pub fn merge_character_requirements(sightings: &CharacterCounts, played: &CharacterCounts, any_class: bool) -> CharacterRequirements {
+/// classes together mean every class. A quest that needs a profession (`profession`) is open to
+/// every class and to every race of the factions seen: the characters that took it are only those
+/// that took up the profession.
+pub fn merge_character_requirements(sightings: &CharacterCounts, played: &CharacterCounts, profession: bool) -> CharacterRequirements {
     let mut races: IndexSet<Num> = IndexSet::new();
     let mut classes: IndexSet<Num> = IndexSet::new();
     let mut characters = 0;
@@ -89,7 +90,7 @@ pub fn merge_character_requirements(sightings: &CharacterCounts, played: &Charac
         };
     }
 
-    let every_class = any_class || played.keys().all(|(_, class_id)| classes.contains(class_id));
+    let every_class = profession || played.keys().all(|(_, class_id)| classes.contains(class_id));
     let required_classes = Some(if every_class {
         0.0
     } else {
@@ -127,7 +128,7 @@ pub fn merge_character_requirements(sightings: &CharacterCounts, played: &Charac
         .copied()
         .filter(|&(race, _)| {
             let share = if pool_total > 0 { played_of(race) as f64 / pool_total as f64 } else { 0.0 };
-            races.contains(&Num(race)) || pool_total == 0 || (share > 0.0 && characters as f64 * share < MIN_EXPECTED_SIGHTINGS)
+            profession || races.contains(&Num(race)) || pool_total == 0 || (share > 0.0 && characters as f64 * share < MIN_EXPECTED_SIGHTINGS)
         })
         .collect();
 
@@ -287,9 +288,10 @@ mod tests {
     }
 
     #[test]
-    fn allows_every_class_of_a_quest_that_needs_a_profession() {
+    fn allows_every_class_and_the_faction_of_a_quest_that_needs_a_profession() {
         let seen = sightings(&[HUMAN], &[WARRIOR, HUNTER], 100);
-        assert_eq!(merge_character_requirements(&seen, &played(), true).required_classes, Some(0.0));
+        let merged = merge_character_requirements(&seen, &played(), true);
+        assert_eq!((merged.required_classes, merged.required_races), (Some(0.0), Some(ALL_ALLIANCE)));
     }
 
     #[test]

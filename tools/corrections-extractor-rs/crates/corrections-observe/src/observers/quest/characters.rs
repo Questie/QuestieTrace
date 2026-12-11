@@ -64,12 +64,18 @@ pub fn observe_character_levels(session: &Session) -> Vec<Observation<CharacterV
     observations
 }
 
-/// The character's professions: (skillLine, skill level) of each, in `GetProfessions` order.
-pub type ProfessionsValue = Vec<(Num, Num)>;
+/// The character's level and professions when it accepted a quest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfessionsValue {
+    /// `UnitLevel("player")`.
+    pub level: Num,
+    /// (skillLine, skill level) of each profession, in `GetProfessions` order.
+    pub skills: Vec<(Num, Num)>,
+}
 
 /// The professions of the character at `t` (`GetProfessions` and `GetProfessionInfo`, whose third
 /// value is the skill level and seventh the skill line); None when they were not sampled yet.
-fn professions_at(session: &Session, t: f64) -> Option<ProfessionsValue> {
+fn professions_at(session: &Session, t: f64) -> Option<Vec<(Num, Num)>> {
     let indices = stream_value_at(session, "GetProfessions", &[], t).filter(|value| value.is_table())?;
     let count = indices.get("n").and_then(Value::as_num).unwrap_or(0.0) as usize;
     let mut professions = Vec::new();
@@ -98,11 +104,18 @@ pub fn observe_quest_professions(session: &Session) -> Vec<Observation<Professio
         if seen.contains(&Num(quest_id)) {
             continue;
         }
-        let Some(professions) = professions_at(session, event.t()) else {
+        let t = event.t();
+        let level = stream_value_at(session, "UnitLevel", &[KeyRef::Str("player")], t).and_then(Value::as_num);
+        let (Some(level), Some(skills)) = (level.filter(|&level| level > 0.0), professions_at(session, t)) else {
             continue;
         };
         seen.insert(Num(quest_id));
-        observations.push(Observation::new(quest_id as i64, professions, Confidence::High, event.t()));
+        observations.push(Observation::new(
+            quest_id as i64,
+            ProfessionsValue { level: Num(level), skills },
+            Confidence::High,
+            t,
+        ));
     }
     observations
 }
@@ -166,17 +179,24 @@ mod tests {
 
     fn leatherworker() -> Json {
         json!({
+            "UnitLevel": { "player": stream([(0.0, json!(30))]) },
             "GetProfessions": stream([(0.0, json!({ "n": 5, "1": 3, "4": 5 }))]),
             "GetProfessionInfo": {
                 "3": stream([(0.0, json!({ "n": 10, "1": "Leatherworking", "3": 226, "4": 300, "7": 165 }))]),
                 "5": stream([(0.0, json!({ "n": 10, "1": "Fishing", "3": 12, "4": 75, "7": 356 }))])}})
     }
 
-    fn professions(session: &Json) -> Vec<(i64, Vec<(f64, f64)>)> {
+    /// (quest, character level, (skill line, skill) of each profession).
+    type Accepted = (i64, f64, Vec<(f64, f64)>);
+
+    fn professions(session: &Json) -> Vec<Accepted> {
         with_session(session, |s| {
             observe_quest_professions(s)
                 .into_iter()
-                .map(|obs| (obs.entity_id, obs.value.iter().map(|(line, level)| (line.0, level.0)).collect()))
+                .map(|obs| {
+                    let skills = obs.value.skills.iter().map(|(line, level)| (line.0, level.0)).collect();
+                    (obs.entity_id, obs.value.level.0, skills)
+                })
                 .collect()
         })
     }
@@ -185,7 +205,7 @@ mod tests {
     fn records_the_professions_of_the_character_once_for_every_quest_it_accepted() {
         let accepted = |t| event(t, "QUEST_ACCEPTED", packed(&[json!(90854)]));
         let session = session_json(leatherworker(), vec![accepted(5.0), accepted(9.0)]);
-        assert_eq!(professions(&session), [(90854, vec![(165.0, 226.0), (356.0, 12.0)])]);
+        assert_eq!(professions(&session), [(90854, 30.0, vec![(165.0, 226.0), (356.0, 12.0)])]);
     }
 
     #[test]
@@ -196,10 +216,12 @@ mod tests {
 
     #[test]
     fn records_a_character_without_professions_and_none_before_they_were_sampled() {
-        let functions = json!({ "GetProfessions": stream([(3.0, json!({ "n": 5 }))]) });
+        let functions = json!({
+            "UnitLevel": { "player": stream([(0.0, json!(12))]) },
+            "GetProfessions": stream([(3.0, json!({ "n": 5 }))])});
         let accepted = |t, quest| event(t, "QUEST_ACCEPTED", packed(&[json!(quest)]));
         let session = session_json(functions, vec![accepted(1.0, 1), accepted(5.0, 2)]);
-        assert_eq!(professions(&session), [(2, vec![])]);
+        assert_eq!(professions(&session), [(2, 12.0, vec![])]);
     }
 
     #[test]

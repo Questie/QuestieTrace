@@ -890,7 +890,7 @@ fn played_counts(character_levels: &CharacterTally) -> CharacterCounts {
 
 /// index.ts `mergeAllCharacterRequirements`: requiredRaces and requiredClasses of every quest the
 /// characters of the sessions saw, counted by their distinct contributors. Quests that need a
-/// profession (`required_skill`) are open to every class.
+/// profession (`required_skill`) are open to every class and to the races of the factions seen.
 fn merge_all_character_requirements(
     quest_characters: &CharacterTally,
     character_levels: &CharacterTally,
@@ -900,8 +900,8 @@ fn merge_all_character_requirements(
     quest_characters
         .counts()
         .map(|(quest_id, sightings)| {
-            let any_class = required_skill.contains_key(&quest_id);
-            (quest_id, merge_character_requirements(&sightings, &played, any_class))
+            let profession = required_skill.contains_key(&quest_id);
+            (quest_id, merge_character_requirements(&sightings, &played, profession))
         })
         .collect()
 }
@@ -1020,6 +1020,7 @@ mod tests {
     use crate::observe::StagedSession;
     use crate::observers::item::npc_drops::NpcDrop;
     use crate::observers::item::object_drops::ObjectDrop;
+    use crate::observers::quest::characters::ProfessionsValue;
     use crate::observers::quest::finished_by::FinishedByFinisher;
     use crate::observers::quest::objectives::{per_session, ObjectiveKind, ObjectiveMatch, ObjectiveSlot};
     use crate::observers::quest::reputation_reward::ReputationTurnInValue;
@@ -1385,14 +1386,23 @@ mod tests {
 
     #[test]
     fn exports_the_profession_a_quest_needs_and_no_class_mask() {
-        let professions = |line: f64, level: f64| vec![obs(QUEST, vec![(Num(line), Num(level))])];
+        let professions = |line: f64, skill: f64| {
+            let skills = vec![(Num(line), Num(skill))];
+            vec![obs(QUEST, ProfessionsValue { level: Num(10.0), skills })]
+        };
         let sessions: Vec<StagedSession> = (0..40)
             .map(|i| StagedSession {
                 contributor_id: Some(format!("c{i}")),
                 quest_professions: if i < 20 {
                     professions(165.0, 226.0 + i as f64)
                 } else {
-                    vec![obs(QUEST + 1, vec![])]
+                    vec![obs(
+                        QUEST + 1,
+                        ProfessionsValue {
+                            level: Num(10.0),
+                            skills: vec![],
+                        },
+                    )]
                 },
                 ..character(UNDEAD, WARRIOR, Some(QUEST))
             })
