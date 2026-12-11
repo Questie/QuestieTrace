@@ -69,6 +69,10 @@ pub struct ObjectiveMatch {
     /// Matched by the objective's progress (see [`progress_matches`]), not by name; the merge
     /// gives these their map icon.
     pub progress: bool,
+    /// A progress match where another NPC scored as high (see [`progress_matches`]).
+    pub tied: bool,
+    /// A progress match whose NPC's name shares no word with the text: the target at the step.
+    pub unshared: bool,
 }
 
 /// The map icon of a creature matched by its progress.
@@ -460,6 +464,13 @@ fn candidate_for_objective(kind: ObjectiveKind, name: &str, evidence: &[Evidence
 // to Rathiril Sunlance": he speaks for a while after giving the quest). Every NPC that made an
 // objective progress is kept; several of them are one objective credited by several NPCs. The
 // merge gives these matches their map icon.
+//
+// A unit targeted right after the one that gave the credit, before the quest log updated, would
+// win as the latest: a target switched to just before the progress gives way to the one held
+// before it (RETARGET_SECONDS). Each match says whether another NPC scored as high (the merge
+// builds kill credits only from unambiguous ones), and when no name shares a word with the text,
+// the target at the step is recorded (94489 "Injured Druids healed"), which the merge takes under
+// a stricter rule.
 
 /// Unit tokens of an interaction: the mouse over an NPC is none.
 const INTERACTION_TOKENS: [&str; 3] = ["target", "npc", "questnpc"];
@@ -580,15 +591,31 @@ fn first_at_or_after(sightings: &[NpcSighting], t: f64) -> usize {
     sightings.partition_point(|sighting| sighting.t < t)
 }
 
+/// The NPC chosen to have made an objective progress.
+struct Partner<'s> {
+    sighting: &'s NpcSighting,
+    /// Another NPC (another id) scored as high, so the choice between them was a guess.
+    tied: bool,
+    /// Its name shares no word with the objective text: it is only the target at the step.
+    unshared: bool,
+}
+
+/// Whether sightings of more than one NPC id are among `sightings`.
+fn several_ids<'s>(mut sightings: impl Iterator<Item = &'s NpcSighting>) -> bool {
+    let Some(first) = sightings.next() else { return false };
+    sightings.any(|sighting| sighting.id != first.id)
+}
+
 /// The NPC with the longest name of two or more words that the text (`text_phrase`, its words
 /// padded like [`NpcSighting::phrase`]) has in full, among the sightings up to `until`; of NPCs
 /// sharing that name, the one seen last. One-word names ("Peasant", "Guard") are too generic to be
 /// matched outside the progress window.
-fn npc_named_in<'s>(sightings: &'s [NpcSighting], text_phrase: &str, until: f64) -> Option<&'s NpcSighting> {
+fn npc_named_in<'s>(sightings: &'s [NpcSighting], text_phrase: &str, until: f64) -> Option<Partner<'s>> {
     // (sighting, its phrase's length in UTF-16 units)
     let mut best: Option<(&NpcSighting, usize)> = None;
     // `until + Number.EPSILON`, which is `until` itself from 1 up.
-    for sighting in &sightings[..first_at_or_after(sightings, until + f64::EPSILON)] {
+    let seen = &sightings[..first_at_or_after(sightings, until + f64::EPSILON)];
+    for sighting in seen {
         if sighting.words.len() < 2 || !text_phrase.contains(&sighting.phrase) {
             continue;
         }
@@ -597,41 +624,62 @@ fn npc_named_in<'s>(sightings: &'s [NpcSighting], text_phrase: &str, until: f64)
             best = Some((sighting, length));
         }
     }
-    best.map(|(sighting, _)| sighting)
+    let (sighting, _) = best?;
+    Some(Partner {
+        sighting,
+        tied: several_ids(seen.iter().filter(|other| other.phrase == sighting.phrase)),
+        unshared: false,
+    })
 }
 
-/// The NPC seen between `from` and `to` whose name shares the most words with the text; on ties
-/// the target, then the latest.
-fn progress_partner<'s>(sightings: &'s [NpcSighting], text_words: &HashSet<String>, from: f64, to: f64) -> Option<&'s NpcSighting> {
-    let mut best: Option<(&NpcSighting, usize)> = None;
-    for sighting in sightings[first_at_or_after(sightings, from)..].iter().take_while(|sighting| sighting.t <= to) {
-        let shared: HashSet<&String> = sighting.words.iter().filter(|word| text_words.contains(*word)).collect();
-        let score = shared.len();
-        if score == 0 {
-            continue;
-        }
-        let better = match best {
-            Some((best, best_score)) if score == best_score => {
-                if sighting.targeted != best.targeted {
-                    sighting.targeted
-                } else {
-                    sighting.t >= best.t
-                }
-            }
-            Some((_, best_score)) => score > best_score,
-            None => true,
-        };
-        if better {
-            best = Some((sighting, score));
-        }
+/// How long (seconds) before an objective's progress a target switch is taken for one right after
+/// the credit: the credit reaches the client a moment after the kill or click, and the player
+/// often targets the next unit before it does.
+const RETARGET_SECONDS: f64 = 0.5;
+
+/// Among `window`'s targets that `eligible` allows, the one held when the objective progressed at
+/// `t`: the latest, unless it was switched to only right before the progress (or after it), then
+/// the one held before that switch.
+fn step_target(window: &[NpcSighting], t: f64, eligible: impl Fn(&NpcSighting) -> bool) -> Option<&NpcSighting> {
+    let mut targets = window.iter().rev().filter(|sighting| sighting.targeted && eligible(sighting));
+    let latest = targets.next()?;
+    if latest.t < t - RETARGET_SECONDS {
+        return Some(latest);
     }
-    best.map(|(sighting, _)| sighting)
+    Some(targets.next().unwrap_or(latest))
+}
+
+/// The NPC seen between `from` and `t` (and [`PROGRESS_SLACK_SECONDS`] after) whose name shares
+/// the most words with the text; on ties the target held at the progress (see [`step_target`]),
+/// then the latest. Without a name that shares a word, the target held at the progress.
+fn progress_partner<'s>(sightings: &'s [NpcSighting], text_words: &HashSet<String>, from: f64, t: f64) -> Option<Partner<'s>> {
+    let until = t + PROGRESS_SLACK_SECONDS;
+    let start = first_at_or_after(sightings, from);
+    let window = &sightings[start..start + sightings[start..].iter().take_while(|sighting| sighting.t <= until).count()];
+    let score = |sighting: &NpcSighting| sighting.words.iter().filter(|word| text_words.contains(*word)).collect::<HashSet<_>>().len();
+    let best_score = window.iter().map(score).max().unwrap_or(0);
+    if best_score == 0 {
+        return step_target(window, t, |_| true).map(|sighting| Partner {
+            sighting,
+            tied: false,
+            unshared: true,
+        });
+    }
+    let best = |sighting: &NpcSighting| score(sighting) == best_score;
+    let sighting = step_target(window, t, best).or_else(|| window.iter().rev().find(|sighting| best(sighting)))?;
+    Some(Partner {
+        sighting,
+        tied: several_ids(window.iter().filter(|sighting| best(sighting))),
+        unshared: false,
+    })
 }
 
 /// An NPC that made a monster objective progress.
 struct ProgressMatch {
     id: f64,
     name: String,
+    tied: bool,
+    unshared: bool,
 }
 
 /// Per monster objective of one quest's objective stream (by its text without progress), the NPCs
@@ -684,13 +732,15 @@ fn progress_matches(
             let until = t + PROGRESS_SLACK_SECONDS;
             let from = js::max(&[before_t - PREVIOUS_SAMPLE_SLACK_SECONDS, t - WINDOW_SECONDS]);
             let partner = npc_named_in(sightings, &format!(" {} ", words.join(" ")), until)
-                .or_else(|| progress_partner(sightings, &words.into_iter().collect(), from, until));
-            let Some(partner) = partner else { continue };
+                .or_else(|| progress_partner(sightings, &words.into_iter().collect(), from, t));
+            let Some(Partner { sighting, tied, unshared }) = partner else { continue };
             let found = matches.entry(name.to_owned()).or_default();
-            if !found.iter().any(|known| known.id == partner.id) {
+            if !found.iter().any(|known| known.id == sighting.id && known.tied == tied) {
                 found.push(ProgressMatch {
-                    id: partner.id,
-                    name: partner.name.clone(),
+                    id: sighting.id,
+                    name: sighting.name.clone(),
+                    tied,
+                    unshared,
                 });
             }
         }
@@ -756,6 +806,8 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
                             value: Some(value),
                             index,
                             progress: false,
+                            tied: false,
+                            unshared: false,
                         });
                     }
                     continue;
@@ -773,6 +825,8 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
                         value: None,
                         index,
                         progress: false,
+                        tied: false,
+                        unshared: false,
                     });
                     continue;
                 }
@@ -787,6 +841,8 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
                         value: None,
                         index,
                         progress: false,
+                        tied: false,
+                        unshared: false,
                     });
                     continue;
                 }
@@ -802,6 +858,8 @@ pub fn observe(session: &Session) -> Vec<Observation<Vec<ObjectiveMatch>>> {
                         value: None,
                         index,
                         progress: true,
+                        tied: progress.tied,
+                        unshared: progress.unshared,
                     });
                 }
             }
@@ -839,6 +897,11 @@ pub struct Progress {
     /// The NPC is only named partly after what the objective did (see
     /// `progress_match_strength`), so it must explain more of the completions.
     pub weak: bool,
+    /// Another NPC scored as high at the step, so this one may not be what gave the credit.
+    pub tied: bool,
+    /// The NPC's name shares no word with the text: only the target at the step, which the
+    /// merge takes under a stricter rule.
+    pub unshared: bool,
 }
 
 impl ObjectiveMatch {
@@ -846,10 +909,12 @@ impl ObjectiveMatch {
     /// (TS skips those in the merge, by their text and NPC name alone, so the fold drops them here).
     pub fn slot(&self) -> Option<ObjectiveSlot> {
         let progress = if self.progress {
-            let strength = progress_match_strength(&self.text, &self.name)?;
+            let weak = !self.unshared && progress_match_strength(&self.text, &self.name)? == MatchStrength::Weak;
             Some(Progress {
                 text: js::trim(strip_objective_progress(&self.text)).to_owned(),
-                weak: strength == MatchStrength::Weak,
+                weak,
+                tied: self.tied,
+                unshared: self.unshared,
             })
         } else {
             None
@@ -1037,6 +1102,8 @@ mod tests {
             value: None,
             index,
             progress: false,
+            tied: false,
+            unshared: false,
         }
     }
 
@@ -1263,6 +1330,62 @@ mod tests {
         ];
         let found = first_match(progress_session("Speak with Lady Sylvanas Windrunner", &units, None));
         assert_eq!(found.map(|found| found.id), Some(999.0));
+    }
+
+    #[test]
+    fn prefers_the_target_held_before_a_switch_right_before_the_progress() {
+        // 251727 gave the credit; 251314 was targeted right after, before the quest log updated.
+        let units = [(15.0, 251727, "Skyhopper", "target"), (19.8, 251314, "Skyhopper", "target")];
+        let found = first_match(progress_session("Enchanted Skyhopper Exterminated", &units, None));
+        assert_eq!(found.map(|found| (found.id, found.tied)), Some((251727.0, true)));
+    }
+
+    #[test]
+    fn keeps_the_latest_target_when_it_was_switched_to_well_before_the_progress() {
+        let units = [(6.0, 1, "Skyhopper", "target"), (15.0, 2, "Skyhopper", "target")];
+        let found = first_match(progress_session("Enchanted Skyhopper Exterminated", &units, None));
+        assert_eq!(found.map(|found| found.id), Some(2.0));
+    }
+
+    #[test]
+    fn marks_a_progress_match_unambiguous_when_no_other_npc_scored_as_high() {
+        let units = [(15.0, 251727, "Skyhopper", "target"), (16.0, 251727, "Skyhopper", "npc")];
+        let found = first_match(progress_session("Enchanted Skyhopper Exterminated", &units, None));
+        assert_eq!(found.map(|found| (found.id, found.tied, found.unshared)), Some((251727.0, false, false)));
+    }
+
+    #[test]
+    fn marks_npcs_of_the_same_full_name_seen_before_the_progress_as_tied() {
+        let units = [(1.0, 253002, "Fillion Flamebreeze", "target"), (15.0, 253281, "Fillion Flamebreeze", "target")];
+        let found = first_match(progress_session("Carry Fillion Flamebreeze to safety", &units, None));
+        assert_eq!(found.map(|found| (found.id, found.tied)), Some((253281.0, true)));
+    }
+
+    #[test]
+    fn matches_the_target_at_the_step_when_no_name_shares_a_word_with_the_text() {
+        // 94489: the healed druid is targeted about 2.6 seconds before each step.
+        let units = [(17.4, 7, "Wounded Keeper", "target"), (19.0, 8, "Grove Attendant", "npc")];
+        let found = first_match(progress_session("Injured Druids healed", &units, None));
+        assert_eq!(
+            found,
+            Some(ObjectiveMatch {
+                unshared: true,
+                ..by_progress("Wounded Keeper", "0/1 Injured Druids healed", 7.0, 0)
+            })
+        );
+    }
+
+    #[test]
+    fn gives_a_match_without_shared_words_a_slot_marked_as_such() {
+        let unshared = ObjectiveMatch {
+            unshared: true,
+            ..by_progress("Wounded Keeper", "0/1 Injured Druids healed", 7.0, 0)
+        };
+        let progress = unshared
+            .slot()
+            .and_then(|slot| slot.progress)
+            .map(|progress| (progress.unshared, progress.weak));
+        assert_eq!(progress, Some((true, false)));
     }
 
     #[test]
