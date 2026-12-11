@@ -176,6 +176,7 @@ codec_struct!(StagedSession {
     object_name,
     quest_characters,
     character_levels,
+    quest_professions,
     required_level,
     objectives,
     trigger_end,
