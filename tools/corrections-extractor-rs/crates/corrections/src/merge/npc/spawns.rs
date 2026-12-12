@@ -12,7 +12,7 @@ use crate::js;
 use crate::merge::npc::zone_sizes::zone_size_yards;
 use crate::merge::spawn::{
     best_coordinates_by_zone, compare_coords, compare_numbers, coord_key, distinct_coordinates_by_zone, find_exclusive_token, in_js_property_order,
-    round_2_decimals, CoordKey,
+    min_cluster_sessions, round_2_decimals, CoordKey,
 };
 use crate::observation::{Observation, SessionId};
 use crate::observers::spawn::{SpawnObservation, SpawnToken};
@@ -30,14 +30,8 @@ const EXCLUSIVE_TOKENS: [SpawnToken; 2] = [SpawnToken::QuestPoi, SpawnToken::Que
 /// apart. Map units cover very different distances per zone, so the radius is converted per zone
 /// and axis.
 const SPAWN_CLUSTER_RADIUS_YARDS: f64 = 20.0;
-/// Zones without a known size use 40 yards per map unit, which makes the radius 0.5 map units.
+/// Zones without a known size use 40 yards per map unit, which makes the npc radius 0.5 map units.
 const FALLBACK_YARDS_PER_UNIT: f64 = 40.0;
-/// A cluster must be seen in at least this share of the sessions that saw the NPC, which drops
-/// stray points from players passing by. Once 20 sessions saw it, single-session
-/// clusters are dropped too. The strongest cluster is always kept, so NPCs seen only a few times
-/// keep all their spawns.
-const MIN_CLUSTER_SESSION_SHARE: f64 = 0.0025;
-const MIN_SESSIONS_TO_DROP_SINGLE_SESSION_CLUSTERS: usize = 20;
 /// The share of the sessions that saw an NPC in a zone that must have interacted with it there
 /// for it to count as interacted with. Real interactions are far above: in December 2026, 1113 of
 /// the 1210 NPC zones with any npc observation had them in at least 25% of their sessions, while
@@ -58,7 +52,7 @@ const CELLS_PER_RADIUS: f64 = 5.0;
 /// interacted with, only those positions are used.
 ///
 /// Clusters seen in a single session are dropped when the NPC's strongest cluster was seen in
-/// many (see MIN_CLUSTER_SESSION_SHARE). With `single_spawn_per_zone` (quest givers and enders,
+/// many (see `min_cluster_sessions`). With `single_spawn_per_zone` (quest givers and enders,
 /// which stand still) only the remaining cluster with the most observations is kept per zone.
 pub fn merge_spawns(observations: &[Observation<SpawnObservation>], single_spawn_per_zone: bool) -> Spawns {
     let exclusive_token = find_exclusive_token(observations, &EXCLUSIVE_TOKENS);
@@ -82,10 +76,20 @@ pub fn merge_spawns(observations: &[Observation<SpawnObservation>], single_spawn
 
     let spawns = used.iter().map(|obs| &obs.value);
     match exclusive_token {
-        Some(_) => cluster_by_zone(distinct_coordinates_by_zone(spawns), &support, single_spawn_per_zone),
+        Some(_) => cluster_by_zone(
+            distinct_coordinates_by_zone(spawns),
+            &support,
+            single_spawn_per_zone,
+            SPAWN_CLUSTER_RADIUS_YARDS,
+        ),
         None => {
             let interactable = !interaction_zones.is_empty();
-            cluster_by_zone(best_coordinates_by_zone(spawns), &support, single_spawn_per_zone || interactable)
+            cluster_by_zone(
+                best_coordinates_by_zone(spawns),
+                &support,
+                single_spawn_per_zone || interactable,
+                SPAWN_CLUSTER_RADIUS_YARDS,
+            )
         }
     }
 }
@@ -111,9 +115,9 @@ fn interaction_zones(observations: &[Observation<SpawnObservation>]) -> HashSet<
 
 /// What backs one coordinate key: its used observations and the sessions they came from.
 #[derive(Default)]
-struct CoordSupport {
-    observations: usize,
-    sessions: HashSet<SessionId>,
+pub(crate) struct CoordSupport {
+    pub observations: usize,
+    pub sessions: HashSet<SessionId>,
 }
 
 /// A coordinate in yards, weighted by the sessions that saw it.
@@ -317,10 +321,15 @@ struct ZoneClusters<'s> {
     sessions: HashSet<SessionId>,
 }
 
-/// Clusters each zone's distinct coordinates (weighted by the sessions that saw them) and drops
-/// weakly supported clusters. With `single_spawn_per_zone`, only the remaining cluster with the
-/// most observations is kept per zone.
-fn cluster_by_zone(by_zone: IndexMap<Num, Vec<[f64; 2]>>, support: &HashMap<CoordKey, CoordSupport>, single_spawn_per_zone: bool) -> Spawns {
+/// Clusters each zone's distinct coordinates (weighted by the sessions that saw them) within
+/// `radius_yards` of each cluster's centre and drops weakly supported clusters. With
+/// `single_spawn_per_zone`, only the remaining cluster with the most observations is kept per zone.
+pub(crate) fn cluster_by_zone(
+    by_zone: IndexMap<Num, Vec<[f64; 2]>>,
+    support: &HashMap<CoordKey, CoordSupport>,
+    single_spawn_per_zone: bool,
+    radius_yards: f64,
+) -> Spawns {
     let sessions_of = |supports: &[Option<&CoordSupport>], members: &mut dyn Iterator<Item = usize>| -> HashSet<SessionId> {
         let mut sessions = HashSet::new();
         for i in members {
@@ -348,7 +357,7 @@ fn cluster_by_zone(by_zone: IndexMap<Num, Vec<[f64; 2]>>, support: &HashMap<Coor
                     weight: coord.map_or(1.0, |coord| coord.sessions.len() as f64).max(1.0),
                 })
                 .collect();
-            let candidates = cover_clusters(&points, SPAWN_CLUSTER_RADIUS_YARDS)
+            let candidates = cover_clusters(&points, radius_yards)
                 .into_iter()
                 .map(|cluster| {
                     let sessions = sessions_of(&supports, &mut cluster.members.iter().copied()).len();
@@ -376,12 +385,7 @@ fn cluster_by_zone(by_zone: IndexMap<Num, Vec<[f64; 2]>>, support: &HashMap<Coor
             strongest = strongest.max(sessions);
         }
     }
-    let single_session_floor = if npc_sessions.len() >= MIN_SESSIONS_TO_DROP_SINGLE_SESSION_CLUSTERS {
-        2.0
-    } else {
-        1.0
-    };
-    let min_sessions = (strongest as f64).min((npc_sessions.len() as f64 * MIN_CLUSTER_SESSION_SHARE).max(single_session_floor));
+    let min_sessions = min_cluster_sessions(npc_sessions.len(), strongest);
 
     let mut result = Vec::new();
     for zone in zones {
