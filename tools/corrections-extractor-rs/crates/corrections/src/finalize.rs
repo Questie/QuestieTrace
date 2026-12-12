@@ -592,8 +592,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     })?);
     let started_by = only_defined(started_by);
     let friendly_to_faction = acc.npc_friendly_to_faction.finish()?.merge(friendly_to_faction::merge)?;
-    let required_skill = acc.quest_professions.required_skills();
-    let character_requirements = merge_all_character_requirements(&acc.quest_characters, &acc.character_levels, &required_skill);
+    let mut required_skill = acc.quest_professions.required_skills();
+    let character_requirements = merge_all_character_requirements(&acc.quest_characters, &acc.character_levels, &mut required_skill);
     let required_races: IndexMap<i64, f64> = character_requirements
         .iter()
         .filter_map(|(&id, value)| Some((id, value.required_races?)))
@@ -963,18 +963,31 @@ fn played_counts(character_levels: &CharacterTally) -> CharacterCounts {
 
 /// index.ts `mergeAllCharacterRequirements`: requiredRaces and requiredClasses of every quest the
 /// characters of the sessions saw, counted by their distinct contributors. Quests that need a
-/// profession (`required_skill`) are open to every class and to the races of the factions seen.
+/// profession (`required_skill`) are open to every class and to the races of the factions seen,
+/// unless a single class took them: no quest needs both, and a class often takes up the same
+/// profession, so the profession is dropped from `required_skill`. Characters of several classes
+/// are no such sign: some classes rarely take up a profession.
 fn merge_all_character_requirements(
     quest_characters: &CharacterTally,
     character_levels: &CharacterTally,
-    required_skill: &IndexMap<i64, RequiredSkill>,
+    required_skill: &mut IndexMap<i64, RequiredSkill>,
 ) -> IndexMap<i64, CharacterRequirements> {
     let played = played_counts(character_levels);
     quest_characters
         .counts()
         .map(|(quest_id, sightings)| {
+            let by_class = merge_character_requirements(&sightings, &played, false);
+            let one_class = by_class.required_classes.is_some_and(|mask| mask != 0.0 && (mask as u64).is_power_of_two());
+            if one_class {
+                required_skill.shift_remove(&quest_id);
+            }
             let profession = required_skill.contains_key(&quest_id);
-            (quest_id, merge_character_requirements(&sightings, &played, profession))
+            let requirements = if profession {
+                merge_character_requirements(&sightings, &played, true)
+            } else {
+                by_class
+            };
+            (quest_id, requirements)
         })
         .collect()
 }
@@ -1486,6 +1499,74 @@ mod tests {
         assert!(quest.contains("[questKeys.requiredSkill] = {165,225},"), "{quest}");
         let review = module(&bundle, "requiredSkill-review.json");
         assert!(review.contains("\"skillLine\": 165") && review.contains("\"acceptances\": 20"), "{review}");
+    }
+
+    #[test]
+    fn exports_the_class_and_no_profession_for_a_quest_only_one_class_took() {
+        // 84124 Legacy of Valor: every warrior that took it mined, as many warriors do.
+        let mining = vec![(Num(186.0), Num(155.0))];
+        let mut sessions: Vec<StagedSession> = (0..40)
+            .map(|i| StagedSession {
+                contributor_id: Some(format!("w{i}")),
+                quest_professions: vec![obs(
+                    QUEST,
+                    ProfessionsValue {
+                        level: Num(10.0),
+                        skills: mining.clone(),
+                    },
+                )],
+                ..character(UNDEAD, WARRIOR, Some(QUEST))
+            })
+            .collect();
+        sessions.extend((0..40).map(|i| StagedSession {
+            contributor_id: Some(format!("o{i}")),
+            quest_professions: vec![obs(
+                QUEST + 1,
+                ProfessionsValue {
+                    level: Num(10.0),
+                    skills: vec![],
+                },
+            )],
+            ..character(UNDEAD, [PALADIN, MAGE][i % 2], Some(QUEST + 1))
+        }));
+        let bundle = finalized(sessions);
+        let quest = record(module(&bundle, "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(quest.contains("[questKeys.requiredClasses] = classIDs.WARRIOR,"), "{quest}");
+        assert!(!quest.contains("requiredSkill"), "{quest}");
+        assert!(!module(&bundle, "requiredSkill-review.json").contains(&QUEST.to_string()));
+    }
+
+    #[test]
+    fn keeps_the_profession_of_a_quest_several_classes_but_not_every_one_took() {
+        // 90854 Leather for Inclement Weather: no paladin took up leatherworking.
+        let leatherworking = vec![(Num(165.0), Num(226.0))];
+        let mut sessions: Vec<StagedSession> = (0..40)
+            .map(|i| StagedSession {
+                contributor_id: Some(format!("l{i}")),
+                quest_professions: vec![obs(
+                    QUEST,
+                    ProfessionsValue {
+                        level: Num(10.0),
+                        skills: leatherworking.clone(),
+                    },
+                )],
+                ..character(UNDEAD, [WARRIOR, MAGE][i % 2], Some(QUEST))
+            })
+            .collect();
+        sessions.extend((0..60).map(|i| StagedSession {
+            contributor_id: Some(format!("o{i}")),
+            quest_professions: vec![obs(
+                QUEST + 1,
+                ProfessionsValue {
+                    level: Num(10.0),
+                    skills: vec![],
+                },
+            )],
+            ..character(UNDEAD, [WARRIOR, PALADIN, MAGE][i % 3], Some(QUEST + 1))
+        }));
+        let quest = record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(quest.contains("[questKeys.requiredClasses] = classIDs.NONE,"), "{quest}");
+        assert!(quest.contains("[questKeys.requiredSkill] = {165,225},"), "{quest}");
     }
 
     #[test]
