@@ -49,6 +49,12 @@ From then on:
 
 `TRACE_REMOTE=ovhcloud-uk:intake-archive-bucket` in the environment saves naming the bucket every time.
 
+The scripts build the release binary and run it so, and ask before a run whose observer version
+has no file in the store yet, which observes every submission again:
+`scripts/extract.sh` (the bucket), `scripts/extract-offline.sh` and `scripts/extract-sample.sh
+PERCENT`. Further arguments go to the extractor; the store is `$TRACE_STORE_DIR` or
+`observation-store`.
+
 ## Usage
 
 Besides the bucket, a run reads a copy of the archive on disk:
