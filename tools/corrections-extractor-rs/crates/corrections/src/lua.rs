@@ -163,7 +163,7 @@ fn questie_field_name(field: &str) -> &str {
 
 /// Fields held back from export: the little data there is would produce too many wrong entries.
 fn is_field_excluded(field: &str) -> bool {
-    matches!(field, "requiredLevel" | "zoneOrSort")
+    matches!(field, "requiredLevel")
 }
 
 /// Header lines every generated module carries.
@@ -190,7 +190,7 @@ pub type Record = Vec<(String, Js)>;
 
 /// corrections-writer.ts `writeQuestieCorrectionsLua`. `records` need not be sorted: they are
 /// written in ascending id order. Entities without fields are skipped; an entity whose only
-/// fields are held back (requiredLevel, zoneOrSort) still gets an empty block, as in TS.
+/// fields are held back (requiredLevel) still gets an empty block, as in TS.
 pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record)], header: &Header) -> String {
     let mut lines: Vec<String> = vec![
         format!("---@class {module}"),
@@ -864,7 +864,8 @@ mod tests {
                 ("questLevel", Js::Num(6.0)),
             ]),
         )]);
-        assert!(!lua.contains("requiredLevel") && !lua.contains("zoneOrSort"));
+        assert!(!lua.contains("requiredLevel"));
+        assert!(lua.contains("[questKeys.zoneOrSort] = 12,"));
         assert!(lua.contains("[questKeys.questLevel] = 6,"));
     }
 
