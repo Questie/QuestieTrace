@@ -545,7 +545,9 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         generated_at,
     };
 
-    let zone_or_sort = acc.zone_or_sort.aggregate();
+    // Blizzard moves quests to other zones (Loch Modan took over some of Dun Morogh's in November
+    // 2026): the newest zone wins.
+    let zone_or_sort = acc.zone_or_sort.aggregate_newest();
     // For the quests above the Classic maximum, the faction each session saw it as: their starters
     // and finishers are merged once per faction too, for the Dynamic Corrections. Quests known from
     // Classic already have their faction corrections in QuestieDB.
@@ -1567,6 +1569,23 @@ mod tests {
         let quest = record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
         assert!(quest.contains("[questKeys.requiredClasses] = classIDs.NONE,"), "{quest}");
         assert!(quest.contains("[questKeys.requiredSkill] = {165,225},"), "{quest}");
+    }
+
+    #[test]
+    fn exports_the_newest_zone_of_a_quest_blizzard_moved() {
+        // 414 moved from Dun Morogh (1) to Loch Modan (38) in November 2026; the old zone was seen
+        // in more sessions.
+        let zones = [(1.0, 1000.0), (1.0, 1001.0), (1.0, 1002.0), (38.0, 2000.0), (38.0, 2001.0)];
+        let sessions = zones
+            .iter()
+            .map(|&(zone, server_time)| StagedSession {
+                server_time: Some(server_time),
+                zone_or_sort: SessionScalars::new(vec![obs(QUEST, Num(zone))]),
+                ..StagedSession::default()
+            })
+            .collect();
+        let quest = record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(quest.contains("[questKeys.zoneOrSort] = 38,"), "{quest}");
     }
 
     #[test]
