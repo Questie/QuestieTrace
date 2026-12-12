@@ -1,25 +1,48 @@
-# Sourced by extract.sh, extract-offline.sh and extract-sample.sh: builds the extractor, and asks
-# before a run whose observer version has no file in the store yet.
-#
-# The store is $TRACE_STORE_DIR, or observation-store: pass no --store to the scripts.
+# Sourced by extract.sh, extract-offline.sh and extract-sample.sh: builds the extractor and
+# checks the store before a run. Paths are taken as the extractor takes them: from the directory
+# the script is run in.
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
-bin="target/release/corrections-extractor-rs"
+crate="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bin="$crate/target/release/corrections-extractor-rs"
 
-cargo build --release --bin corrections-extractor-rs
+cargo build --release --manifest-path "$crate/Cargo.toml" --bin corrections-extractor-rs
 
-# A changed observer starts the store anew: the run observes every submission again, which for
-# the whole archive takes more than an hour and, from the bucket, downloads all of it.
-confirm_observer_version() {
+# The store the extractor will use: a --store among the arguments, else $TRACE_STORE_DIR, else
+# observation-store.
+store_of() {
   local store="${TRACE_STORE_DIR:-observation-store}"
-  local version
-  version="$("$bin" --observer-version)"
-  if compgen -G "$store/observations-*-$version.sqlite3" >/dev/null; then
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "--store" && $# -gt 1 ]]; then
+      store="$2"
+      shift
+    fi
+    shift
+  done
+  echo "$store"
+}
+
+store="$(store_of "$@")"
+version="$("$bin" --observer-version)"
+# The percentages of the archive a run of the scripts observed with this version, 100 for all of
+# it, one per line.
+scopes="$store/.extract-scopes-$version"
+
+# Whether a run of this version observed at least PERCENT of the archive.
+observed() {
+  [[ -f "$scopes" ]] && awk -v wanted="$1" '$1 >= wanted { found = 1 } END { exit !found }' "$scopes"
+}
+
+# Asks before a run that observes more of the archive than this observer version has observed:
+# after a change to an observer, every submission of the run is observed again, which for the
+# whole archive takes more than an hour and, from the bucket, downloads all of it.
+confirm_scope() {
+  local percent="$1"
+  if compgen -G "$store/observations-*-$version.sqlite3" >/dev/null && observed "$percent"; then
     return
   fi
-  echo "The observer version changed: $store has no observations of version $version yet." >&2
-  echo "The run observes every submission again (an offline run refuses to run without them)." >&2
+  echo "The observer version $version has not observed ${percent}% of the archive in $store yet:" >&2
+  echo "the run observes those submissions again." >&2
   local answer
   read -r -p "Type 'yes' to run anyway: " answer || true
   if [[ "$answer" != "yes" ]]; then
@@ -28,4 +51,11 @@ confirm_observer_version() {
   fi
 }
 
-confirm_observer_version
+# Runs the extractor, and remembers PERCENT as observed once it succeeded.
+run_observing() {
+  local percent="$1"
+  shift
+  "$bin" "$@"
+  mkdir -p "$store"
+  echo "$percent" >>"$scopes"
+}

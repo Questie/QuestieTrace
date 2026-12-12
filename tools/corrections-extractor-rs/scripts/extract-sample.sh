@@ -4,6 +4,7 @@
 #
 # Usage: scripts/extract-sample.sh PERCENT [EXTRACTOR ARGS...]
 #   TRACE_REMOTE  the rclone remote and bucket (default ovhcloud-uk:intake-archive-bucket)
+set -euo pipefail
 if [[ $# -lt 1 ]]; then
   echo "Usage: $0 PERCENT [EXTRACTOR ARGS...]" >&2
   exit 1
@@ -12,4 +13,5 @@ percent="$1"
 shift
 source "$(dirname "$0")/extract-common.sh"
 
-exec "$bin" --remote "${TRACE_REMOTE:-ovhcloud-uk:intake-archive-bucket}" --sample "$percent" "$@"
+confirm_scope "$percent"
+run_observing "$percent" --remote "${TRACE_REMOTE:-ovhcloud-uk:intake-archive-bucket}" --sample "$percent" "$@"
