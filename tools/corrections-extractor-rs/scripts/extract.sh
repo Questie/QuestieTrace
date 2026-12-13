@@ -6,5 +6,6 @@
 set -euo pipefail
 source "$(dirname "$0")/extract-common.sh"
 
+reject_other_samples "$@"
 confirm_scope 100
 run_observing 100 --remote "${TRACE_REMOTE:-ovhcloud-uk:intake-archive-bucket}" "$@"

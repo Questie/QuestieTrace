@@ -28,6 +28,12 @@ version="$("$bin" --observer-version)"
 # it, one per line.
 scopes="$store/.extract-scopes-$version"
 
+# Whether the store holds observations of this version. The store's path is matched literally.
+has_observations() {
+  local files=("$store"/observations-*-"$version".sqlite3)
+  [[ -e "${files[0]}" ]]
+}
+
 # Whether a run of this version observed at least PERCENT of the archive.
 observed() {
   [[ -f "$scopes" ]] && awk -v wanted="$1" '$1 >= wanted { found = 1 } END { exit !found }' "$scopes"
@@ -38,7 +44,7 @@ observed() {
 # whole archive takes more than an hour and, from the bucket, downloads all of it.
 confirm_scope() {
   local percent="$1"
-  if compgen -G "$store/observations-*-$version.sqlite3" >/dev/null && observed "$percent"; then
+  if has_observations && observed "$percent"; then
     return
   fi
   echo "The observer version $version has not observed ${percent}% of the archive in $store yet:" >&2
@@ -49,6 +55,19 @@ confirm_scope() {
     echo "Aborted." >&2
     exit 1
   fi
+}
+
+# A run that is recorded decides its sample itself: a forwarded --sample or EXTRACT_SAMPLE would
+# run another sample than it confirms and records.
+reject_other_samples() {
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "--sample" ]]; then
+      echo "Pass no --sample: use scripts/extract-sample.sh PERCENT." >&2
+      exit 1
+    fi
+  done
+  unset EXTRACT_SAMPLE
 }
 
 # Runs the extractor, and remembers PERCENT as observed once it succeeded.
