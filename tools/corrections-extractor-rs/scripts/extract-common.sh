@@ -8,6 +8,10 @@ bin="$crate/target/release/corrections-extractor-rs"
 
 cargo build --release --manifest-path "$crate/Cargo.toml" --bin corrections-extractor-rs
 
+# The extractor's options that take a value: the argument after one is its value, whatever it
+# reads like (--output ./--sample).
+value_options='^--(trace-data|remote|rclone-config|output|sample|threads|store|spill-dir|spill-segment-mib)$'
+
 # The store the extractor will use: a --store among the arguments, else $TRACE_STORE_DIR, else
 # observation-store.
 store_of() {
@@ -15,9 +19,11 @@ store_of() {
   while [[ $# -gt 0 ]]; do
     if [[ "$1" == "--store" && $# -gt 1 ]]; then
       store="$2"
+    fi
+    if [[ "$1" =~ $value_options ]]; then
       shift
     fi
-    shift
+    shift || break
   done
   echo "$store"
 }
@@ -67,8 +73,7 @@ reject_other_samples() {
     elif [[ "$arg" == "--sample" ]]; then
       echo "Pass no --sample: use scripts/extract-sample.sh PERCENT." >&2
       exit 1
-    elif [[ "$arg" =~ ^--(trace-data|remote|rclone-config|output|threads|store|spill-dir|spill-segment-mib)$ ]]; then
-      # The next argument is this option's value, whatever it reads like.
+    elif [[ "$arg" =~ $value_options ]]; then
       skip=true
     fi
   done
