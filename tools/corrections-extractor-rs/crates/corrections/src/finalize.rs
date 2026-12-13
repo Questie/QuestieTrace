@@ -979,7 +979,9 @@ fn merge_all_character_requirements(
         .counts()
         .map(|(quest_id, sightings)| {
             let by_class = merge_character_requirements(&sightings, &played, false);
-            let one_class = by_class.required_classes.is_some_and(|mask| mask != 0.0 && (mask as u64).is_power_of_two());
+            // Counted, not read off the mask: one that every class played took reads every class.
+            let mut classes = sightings.iter().filter(|&(_, &count)| count > 0).map(|(&(_, class_id), _)| class_id);
+            let one_class = classes.next().is_some_and(|first| classes.all(|class_id| class_id == first));
             if one_class {
                 required_skill.shift_remove(&quest_id);
             }
@@ -1473,7 +1475,7 @@ mod tests {
     }
 
     #[test]
-    fn exports_the_profession_a_quest_needs_and_no_class_mask() {
+    fn requires_no_profession_for_a_quest_only_one_class_took_also_when_only_that_class_was_played() {
         let professions = |line: f64, skill: f64| {
             let skills = vec![(Num(line), Num(skill))];
             vec![obs(QUEST, ProfessionsValue { level: Num(10.0), skills })]
@@ -1497,10 +1499,10 @@ mod tests {
             .collect();
         let bundle = finalized(sessions);
         let quest = record(module(&bundle, "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        // Every class played took it, so the mask still reads every class.
         assert!(quest.contains("[questKeys.requiredClasses] = classIDs.NONE,"), "{quest}");
-        assert!(quest.contains("[questKeys.requiredSkill] = {165,225},"), "{quest}");
-        let review = module(&bundle, "requiredSkill-review.json");
-        assert!(review.contains("\"skillLine\": 165") && review.contains("\"acceptances\": 20"), "{review}");
+        assert!(!quest.contains("requiredSkill"), "{quest}");
+        assert!(!module(&bundle, "requiredSkill-review.json").contains("\"skillLine\": 165"));
     }
 
     #[test]
