@@ -598,16 +598,16 @@ fn npc_sightings(session: &Session) -> Sightings {
 }
 
 /// The target state at `t`, as [`step_target`] reads the targets: the latest change at or before
-/// `t`, unless it was made only [`RETARGET_SECONDS`] before, then the one before that. None
+/// `t`, unless it was made only [`RETARGET_SECONDS`] before, then the NPC held before it. A target
+/// newly acquired from no target or a cleared one is kept, and a clear is never deferred. None
 /// without a change before `t`; Some(None) when the target was cleared or is no NPC known by name.
 fn target_held_at(targets: &[(f64, Option<usize>)], t: f64) -> Option<Option<usize>> {
     let before = &targets[..targets.partition_point(|&(at, _)| at <= t)];
     let (latest, earlier) = before.split_last()?;
-    if latest.0 < t - RETARGET_SECONDS {
-        Some(latest.1)
-    } else {
-        Some(earlier.last().unwrap_or(latest).1)
+    if latest.0 < t - RETARGET_SECONDS || latest.1.is_none() {
+        return Some(latest.1);
     }
+    Some(earlier.last().and_then(|&(_, held)| held).or(latest.1))
 }
 
 /// Index of the first sighting at or after `t` (TS `firstAtOrAfter`).
@@ -1464,6 +1464,21 @@ mod tests {
                 ..by_progress("Wounded Keeper", "0/1 Injured Druids healed", 7.0, 0)
             })
         );
+    }
+
+    #[test]
+    fn matches_a_target_acquired_right_before_a_step_from_no_target_no_name_shares_a_word_with() {
+        // Nothing targeted (a nil sample at the start), then the Wounded Keeper 0.2 seconds before the step.
+        let mut functions = progress_session("Injured Druids healed", &[(19.8, 7, "Wounded Keeper", "target")], None);
+        functions["UnitGUID"]["target"] = stream([(1.0, Json::Null), (19.8, json!("Creature-0-5208-0-7-7-000123"))]);
+        assert_eq!(first_match(functions).map(|found| (found.id, found.unshared)), Some((7.0, true)));
+    }
+
+    #[test]
+    fn matches_no_target_cleared_right_before_a_step_no_name_shares_a_word_with() {
+        let mut functions = progress_session("Injured Druids healed", &[(15.0, 7, "Wounded Keeper", "target")], None);
+        functions["UnitGUID"]["target"] = stream([(15.0, json!("Creature-0-5208-0-7-7-000123")), (19.8, Json::Null)]);
+        assert_eq!(first_match(functions), None);
     }
 
     #[test]
