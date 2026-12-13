@@ -7,7 +7,7 @@
 set -euo pipefail
 source "$(dirname "$0")/extract-common.sh"
 
-if ! compgen -G "$store/observations-*-$version.sqlite3" >/dev/null; then
+if ! has_observations; then
   echo "The observer version changed: $store holds no observations of version $version." >&2
   echo "Run scripts/extract.sh or scripts/extract-sample.sh first." >&2
   exit 1

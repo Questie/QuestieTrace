@@ -13,5 +13,6 @@ percent="$1"
 shift
 source "$(dirname "$0")/extract-common.sh"
 
+reject_other_samples "$@"
 confirm_scope "$percent"
 run_observing "$percent" --remote "${TRACE_REMOTE:-ovhcloud-uk:intake-archive-bucket}" --sample "$percent" "$@"
