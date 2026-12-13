@@ -60,11 +60,16 @@ confirm_scope() {
 # A run that is recorded decides its sample itself: a forwarded --sample or EXTRACT_SAMPLE would
 # run another sample than it confirms and records.
 reject_other_samples() {
-  local arg
+  local arg skip=false
   for arg in "$@"; do
-    if [[ "$arg" == "--sample" ]]; then
+    if [[ "$skip" == true ]]; then
+      skip=false
+    elif [[ "$arg" == "--sample" ]]; then
       echo "Pass no --sample: use scripts/extract-sample.sh PERCENT." >&2
       exit 1
+    elif [[ "$arg" =~ ^--(trace-data|remote|rclone-config|output|threads|store|spill-dir|spill-segment-mib)$ ]]; then
+      # The next argument is this option's value, whatever it reads like.
+      skip=true
     fi
   done
   unset EXTRACT_SAMPLE
