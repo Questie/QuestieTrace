@@ -551,22 +551,30 @@ struct NpcSighting {
     phrase: String,
 }
 
-/// Every NPC the player interacted with in the session, by time (in token order at the same
-/// time). Every trace entry has a time; one without could not be placed, so it is left out.
-fn npc_sightings(session: &Session) -> Vec<NpcSighting> {
+/// The NPCs the player interacted with in a session, and the states of its target.
+struct Sightings {
+    /// Every NPC the player interacted with, by time (in token order at the same time).
+    npcs: Vec<NpcSighting>,
+    /// Every change of the target, by time: the NPC targeted (its index in `npcs`), or None when
+    /// the target was cleared or is no NPC known by name.
+    targets: Vec<(f64, Option<usize>)>,
+}
+
+/// Every NPC the player interacted with in the session, and every change of its target. Every
+/// trace entry has a time; one without could not be placed, so it is left out.
+fn npc_sightings(session: &Session) -> Sightings {
     let mut sightings = Vec::new();
+    let mut cleared_targets = Vec::new();
     for token in INTERACTION_TOKENS {
         for entry in get_stream(session, "UnitGUID", &[KeyRef::Str(token)]).unwrap_or(&[]) {
-            let Some(guid) = entry_v(entry).and_then(Value::as_str) else { continue };
-            let parsed = parse_guid(Some(guid));
-            let Some(id) = parsed.id.filter(|&id| id != 0.0 && !id.is_nan()) else {
-                continue;
-            };
-            if parsed.kind != GuidKind::Npc {
-                continue;
-            }
             let t = entry_t(entry);
-            let Some(name) = unit_name_at(session, token, t).filter(|name| !name.is_empty() && !t.is_nan()) else {
+            let parsed = parse_guid(entry_v(entry).and_then(Value::as_str));
+            let id = parsed.id.filter(|&id| id != 0.0 && !id.is_nan() && parsed.kind == GuidKind::Npc);
+            let name = id.and(unit_name_at(session, token, t)).filter(|name| !name.is_empty() && !t.is_nan());
+            let (Some(id), Some(name)) = (id, name) else {
+                if token == "target" && !t.is_nan() {
+                    cleared_targets.push(t);
+                }
                 continue;
             };
             let words = name_words(&name);
@@ -583,7 +591,23 @@ fn npc_sightings(session: &Session) -> Vec<NpcSighting> {
     }
     // Stable, as JS sorts: without NaN, partial_cmp is a total order.
     sightings.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(Ordering::Equal));
-    sightings
+    let mut targets: Vec<(f64, Option<usize>)> = cleared_targets.into_iter().map(|t| (t, None)).collect();
+    targets.extend((0..sightings.len()).filter(|&at| sightings[at].targeted).map(|at| (sightings[at].t, Some(at))));
+    targets.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+    Sightings { npcs: sightings, targets }
+}
+
+/// The target state at `t`, as [`step_target`] reads the targets: the latest change at or before
+/// `t`, unless it was made only [`RETARGET_SECONDS`] before, then the one before that. None
+/// without a change before `t`; Some(None) when the target was cleared or is no NPC known by name.
+fn target_held_at(targets: &[(f64, Option<usize>)], t: f64) -> Option<Option<usize>> {
+    let before = &targets[..targets.partition_point(|&(at, _)| at <= t)];
+    let (latest, earlier) = before.split_last()?;
+    if latest.0 < t - RETARGET_SECONDS {
+        Some(latest.1)
+    } else {
+        Some(earlier.last().unwrap_or(latest).1)
+    }
 }
 
 /// Index of the first sighting at or after `t` (TS `firstAtOrAfter`).
@@ -671,14 +695,19 @@ fn shared_word_count(words: &[String], text_words: &HashSet<String>) -> usize {
 /// The NPC seen between `from` and `t` (and [`PROGRESS_SLACK_SECONDS`] after) whose name shares
 /// the most words with the text; on ties the target held at the progress (see [`step_target`]),
 /// then the latest. It is tied when another NPC seen up to the progress scored as high. Without a
-/// name that shares a word, the target held at the progress, never tied.
-fn progress_partner<'s>(sightings: &'s [NpcSighting], text_words: &HashSet<String>, from: f64, t: f64) -> Option<Partner<'s>> {
+/// name that shares a word, the target held at the progress (see [`step_target`]), never tied,
+/// and none when the target was cleared by then (see [`target_held_at`]).
+fn progress_partner<'s>(sightings: &'s Sightings, text_words: &HashSet<String>, from: f64, t: f64) -> Option<Partner<'s>> {
+    let npcs = &sightings.npcs;
     let until = t + PROGRESS_SLACK_SECONDS;
-    let start = first_at_or_after(sightings, from);
-    let window = &sightings[start..start + sightings[start..].iter().take_while(|sighting| sighting.t <= until).count()];
+    let start = first_at_or_after(npcs, from);
+    let window = &npcs[start..start + npcs[start..].iter().take_while(|sighting| sighting.t <= until).count()];
     let scores: Vec<usize> = window.iter().map(|sighting| shared_word_count(&sighting.words, text_words)).collect();
     let best_score = scores.iter().copied().max().unwrap_or(0);
     if best_score == 0 {
+        if target_held_at(&sightings.targets, t) == Some(None) {
+            return None;
+        }
         return step_target(window, t, |_| true).map(|at| Partner {
             sighting: &window[at],
             tied: false,
@@ -710,7 +739,7 @@ struct ProgressMatch {
 fn progress_matches(
     session: &Session,
     stream: &[Value],
-    sightings: &OnceCell<Vec<NpcSighting>>,
+    sightings: &OnceCell<Sightings>,
     matched_by_name: impl Fn(&str) -> bool,
 ) -> HashMap<String, Vec<ProgressMatch>> {
     let mut matches: HashMap<String, Vec<ProgressMatch>> = HashMap::new();
@@ -753,7 +782,7 @@ fn progress_matches(
             let words = name_words(name);
             let until = t + PROGRESS_SLACK_SECONDS;
             let from = js::max(&[before_t - PREVIOUS_SAMPLE_SLACK_SECONDS, t - WINDOW_SECONDS]);
-            let partner = npc_named_in(sightings, &format!(" {} ", words.join(" ")), until)
+            let partner = npc_named_in(&sightings.npcs, &format!(" {} ", words.join(" ")), until)
                 .or_else(|| progress_partner(sightings, &words.into_iter().collect(), from, t));
             let Some(Partner { sighting, tied, unshared }) = partner else { continue };
             let found = matches.entry(name.to_owned()).or_default();
@@ -1435,6 +1464,14 @@ mod tests {
                 ..by_progress("Wounded Keeper", "0/1 Injured Druids healed", 7.0, 0)
             })
         );
+    }
+
+    #[test]
+    fn matches_no_target_cleared_before_a_step_no_name_shares_a_word_with() {
+        // The Wounded Keeper is targeted, then the target cleared before the druid is healed.
+        let mut functions = progress_session("Injured Druids healed", &[(17.4, 7, "Wounded Keeper", "target")], None);
+        functions["UnitGUID"]["target"] = stream([(17.4, json!("Creature-0-5208-0-7-7-000123")), (18.0, Json::Null)]);
+        assert_eq!(first_match(functions), None);
     }
 
     #[test]
