@@ -4,7 +4,8 @@
 //! (see [`super::interaction`]):
 //!
 //! - QUEST_DETAIL: GetQuestID() for the quest, and its questStartItemID argument for an item
-//!   starter.
+//!   starter. Forever reports that argument as 0; there the item is an Item GUID on questnpc,
+//!   whose id is C_Item.GetItemIDByGUID[guid].
 //! - QUEST_ACCEPTED: the quest id from the event. Only a fallback for quests no QUEST_DETAIL showed
 //!   earlier in the session: the server confirms the accept asynchronously, so by then questnpc can
 //!   be the next giver the player opened (quest 928 attributed to a Lost Journal, say).
@@ -21,6 +22,7 @@ use super::interaction::{quest_event_lookup, InteractionLookup, InteractionValue
 use crate::guid::{parse_guid, GuidKind};
 use crate::observation::{Confidence, Observation};
 use std::collections::HashSet;
+use trace_data::stream::{entry_v, get_stream};
 use trace_data::{KeyRef, Session, Value};
 
 /// One starter seen for a quest (TS `StartedByStarter`, which sets exactly one of its fields).
@@ -44,7 +46,7 @@ fn quest_id_at(lookup: &InteractionLookup) -> Option<f64> {
 
 /// The quest's giver on the first of `tokens` that identifies one. An ambiguous token ends the
 /// search: falling back to the next token could pick another interaction's giver.
-fn push_giver(quest_id: f64, t: f64, lookup: &InteractionLookup, tokens: &[&str], observations: &mut Vec<Observation<StartedByStarter>>) {
+fn push_giver(session: &Session, quest_id: f64, t: f64, lookup: &InteractionLookup, tokens: &[&str], observations: &mut Vec<Observation<StartedByStarter>>) {
     for &token in tokens {
         let guid = match lookup.get("UnitGUID", &[KeyRef::Str(token)]) {
             InteractionValue::Ambiguous => return,
@@ -52,6 +54,13 @@ fn push_giver(quest_id: f64, t: f64, lookup: &InteractionLookup, tokens: &[&str]
         };
         let Some(guid) = guid else { continue };
         let parsed = parse_guid(Some(guid));
+        if parsed.kind == GuidKind::Item && token == "questnpc" {
+            if let Some(item_id) = item_id_of(session, guid) {
+                observations.push(Observation::new(quest_id as i64, StartedByStarter::Item(item_id), Confidence::High, t));
+            }
+            // The item is the giver: npc would be whatever else the player is using.
+            return;
+        }
         let Some(id) = parsed.id.filter(|&id| id != 0.0) else { continue };
         match parsed.kind {
             GuidKind::Npc => {
@@ -65,6 +74,16 @@ fn push_giver(quest_id: f64, t: f64, lookup: &InteractionLookup, tokens: &[&str]
             _ => {}
         }
     }
+}
+
+/// The item a questnpc Item GUID belongs to. The GUID holds no item id; the addon records it once
+/// per GUID, and it never changes, so the time of the sample does not matter.
+fn item_id_of(session: &Session, guid: &str) -> Option<i64> {
+    get_stream(session, "C_Item.GetItemIDByGUID", &[KeyRef::Str(guid)])?
+        .iter()
+        .find_map(|entry| entry_v(entry).and_then(Value::as_num))
+        .filter(|&id| id > 0.0)
+        .map(|id| id as i64)
 }
 
 pub fn observe(session: &Session) -> Vec<Observation<StartedByStarter>> {
@@ -84,7 +103,7 @@ pub fn observe(session: &Session) -> Vec<Observation<StartedByStarter>> {
             if let InteractionValue::Known(Some(quests)) = lookup.get("C_GossipInfo.GetAvailableQuests", &[]) {
                 for quest in quests.as_array().unwrap_or(&[]) {
                     if let Some(quest_id) = quest.get("questID").and_then(Value::as_num).filter(|&id| id > 0.0) {
-                        push_giver(quest_id, event.t(), &lookup, &GOSSIP_TOKENS, &mut observations);
+                        push_giver(session, quest_id, event.t(), &lookup, &GOSSIP_TOKENS, &mut observations);
                     }
                 }
             }
@@ -115,7 +134,7 @@ pub fn observe(session: &Session) -> Vec<Observation<StartedByStarter>> {
         };
         let Some(quest_id) = quest_id else { continue };
 
-        push_giver(quest_id, event.t(), &lookup, &QUEST_DIALOG_TOKENS, &mut observations);
+        push_giver(session, quest_id, event.t(), &lookup, &QUEST_DIALOG_TOKENS, &mut observations);
 
         if let Some(item_id) = starter_item_id.filter(|&id| id > 0.0) {
             observations.push(Observation::new(
@@ -175,6 +194,47 @@ mod tests {
             vec![trace_event("QUEST_DETAIL", 3.0, 3.0, &[json!(750)])],
         );
         assert_eq!(observed(&session), [(96659, Item(750), Confidence::High, 3.0)]);
+    }
+
+    #[test]
+    fn should_capture_an_item_starter_from_the_item_guid_on_questnpc() {
+        // Forever's QUEST_DETAIL reports questStartItemID 0; the item is questnpc's GUID.
+        let item_guid = "Item-5826-0-4000000C9BC29D8A";
+        let session = session_json(
+            json!({
+                "GetQuestID": [sample(3.0, 3.0, json!(87494))],
+                "UnitGUID": { "questnpc": [sample(3.0, 3.0, json!(item_guid))] },
+                "C_Item.GetItemIDByGUID": { item_guid: [sample(1.0, 1.0, json!(280459))] },
+            }),
+            vec![trace_event("QUEST_DETAIL", 3.0, 3.0, &[json!(0)])],
+        );
+        assert_eq!(observed(&session), [(87494, Item(280459), Confidence::High, 3.0)]);
+    }
+
+    #[test]
+    fn should_capture_an_item_starter_whose_item_id_was_sampled_after_the_quest_event() {
+        let item_guid = "Item-5826-0-4000000C9BC29D8A";
+        let session = session_json(
+            json!({
+                "GetQuestID": [sample(3.0, 3.0, json!(87494))],
+                "UnitGUID": { "questnpc": [sample(3.0, 3.0, json!(item_guid))] },
+                "C_Item.GetItemIDByGUID": { item_guid: [sample(9.0, 9.0, json!(280459))] },
+            }),
+            vec![trace_event("QUEST_DETAIL", 3.0, 3.0, &[json!(0)])],
+        );
+        assert_eq!(observed(&session), [(87494, Item(280459), Confidence::High, 3.0)]);
+    }
+
+    #[test]
+    fn should_not_capture_an_item_starter_from_an_item_guid_without_its_item_id() {
+        let session = session_json(
+            json!({
+                "GetQuestID": [sample(3.0, 3.0, json!(87494))],
+                "UnitGUID": { "questnpc": [sample(3.0, 3.0, json!("Item-5826-0-4000000C9BC29D8A"))] },
+            }),
+            vec![trace_event("QUEST_DETAIL", 3.0, 3.0, &[json!(0)])],
+        );
+        assert_eq!(observed(&session), []);
     }
 
     #[test]
