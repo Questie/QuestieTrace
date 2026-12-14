@@ -16,6 +16,12 @@
 //!   cap) still count against it.
 //! - A faction recorded as capped (at the bottom of hated or the top of exalted) has no change
 //!   to merge, and its turn-ins do not count against its presence.
+//! - Blizzard changes rewards (Craftsman's Writs went from 200 to 300 on Dec 9, 2026), and the
+//!   amount most sessions saw is the old one for a long time after. When two amounts that are no
+//!   bonus of each other are each seen in MIN_SESSIONS sessions, and the newer one's sessions begin
+//!   after the others end, only the sessions after the last session of the others count (see
+//!   [`change_cutoffs`]). Amounts cut off at a reputation cap do not count as an amount, and
+//!   sessions without a server time are no longer counted once a change is found.
 //! - A quest is dropped when both Alliance and Horde turned it in and their results differ,
 //!   including when one side has too little data to decide. When both sides decided,
 //!   [`merge_by_faction`] gives their rewards for the Dynamic Corrections (see faction_split.rs).
@@ -48,11 +54,12 @@ const MIN_PRESENCE_SHARE: f64 = 0.5;
 const MAX_BONUS_FACTOR: f64 = 1.1;
 
 /// Whether an amount is the base amount raised by a bonus, which never lowers a gain or a loss.
+/// Amounts are whole numbers, so the largest bonus is rounded: 175 raised by 10% shows as 193.
 fn is_bonus(amount: f64, base: f64) -> bool {
     if js::sign(amount) != js::sign(base) {
         return false;
     }
-    amount.abs() > base.abs() && amount.abs() <= base.abs() * MAX_BONUS_FACTOR
+    amount.abs() > base.abs() && amount.abs() <= js::round(base.abs() * MAX_BONUS_FACTOR)
 }
 
 /// The first entry with the largest `size`, as a stable descending sort puts first.
@@ -66,18 +73,104 @@ fn first_largest<K, V>(entries: &IndexMap<K, V>, size: impl Fn(&V) -> usize) -> 
     best
 }
 
-fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]) -> Option<QuestReputationRewardValue> {
+/// The sessions that saw an amount, with each one's server time.
+type Seen = HashMap<SessionId, Option<f64>>;
+
+/// A session's server time; None when it was not recorded.
+pub type ServerTime<'t> = &'t dyn Fn(SessionId) -> Option<f64>;
+
+/// Per faction whose reward changed, the server time of the last session of the amounts before the
+/// change. Of the amounts seen in at least MIN_SESSIONS sessions (turn-ins at a reputation limit
+/// left out, as they may be cut off), those that are no bonus of another are the bases; a bonus
+/// belongs to the largest base it is a bonus of. The base of the newest session is the current
+/// one, and the newest session of any other ends the period before, when the two periods do not
+/// overlap: at most 1 - MIN_AMOUNT_SHARE of the current base's sessions are of that period. A
+/// reward that alternates with the player's state has no change. A faction with one base, with a
+/// base without a server time, or with bases whose newest sessions are alike, has none.
+fn change_cutoffs(observations: &[&Observation<ReputationTurnInValue>], server_time: ServerTime) -> HashMap<Num, f64> {
+    // factionID -> amount -> its sessions.
+    let mut seen: IndexMap<Num, IndexMap<Num, Seen>> = IndexMap::new();
+    for obs in observations {
+        for (faction_id, amount) in obs.value.gains.iter() {
+            if !obs.value.capped.contains(&faction_id) {
+                seen.entry(Num(faction_id))
+                    .or_default()
+                    .entry(Num(amount + 0.0))
+                    .or_default()
+                    .insert(obs.session, server_time(obs.session));
+            }
+        }
+    }
+    let mut cutoffs = HashMap::new();
+    for (faction_id, amounts) in &seen {
+        let supported: Vec<f64> = amounts
+            .iter()
+            .filter(|(_, sessions)| sessions.len() >= MIN_SESSIONS)
+            .map(|(amount, _)| amount.0)
+            .collect();
+        let bases: Vec<f64> = supported
+            .iter()
+            .copied()
+            .filter(|&amount| !supported.iter().any(|&other| is_bonus(amount, other)))
+            .collect();
+        if bases.len() < 2 {
+            continue;
+        }
+        // Per base, the sessions of its amounts and its bonuses.
+        let mut groups: Vec<Seen> = vec![Seen::new(); bases.len()];
+        for (amount, sessions) in amounts {
+            let owners = (0..bases.len()).filter(|&at| bases[at] == amount.0 || is_bonus(amount.0, bases[at]));
+            if let Some(owner) = owners.max_by(|&a, &b| bases[a].total_cmp(&bases[b])) {
+                groups[owner].extend(sessions);
+            }
+        }
+        let newest: Vec<Option<f64>> = groups.iter().map(|group| group.values().flatten().copied().reduce(f64::max)).collect();
+        if newest.iter().any(Option::is_none) {
+            continue;
+        }
+        let newest: Vec<f64> = newest.into_iter().flatten().collect();
+        let current_time = newest.iter().copied().reduce(f64::max).expect("two bases");
+        let current: Vec<usize> = (0..bases.len()).filter(|&at| newest[at] == current_time).collect();
+        let [current] = current[..] else { continue };
+        let Some(cutoff) = (0..bases.len()).filter(|&at| at != current).map(|at| newest[at]).reduce(f64::max) else {
+            continue;
+        };
+        let timed: Vec<f64> = groups[current].values().flatten().copied().collect();
+        let before = timed.iter().filter(|&&time| time <= cutoff).count();
+        if before as f64 <= timed.len() as f64 * (1.0 - MIN_AMOUNT_SHARE) + 1e-9 {
+            cutoffs.insert(*faction_id, cutoff);
+        }
+    }
+    cutoffs
+}
+
+fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>], server_time: ServerTime) -> Option<QuestReputationRewardValue> {
     if observations.is_empty() {
         return None;
     }
+    let cutoffs = change_cutoffs(observations, server_time);
+    // Whether a turn-in is of the period a faction's reward is judged by: after its last change.
+    let is_current = |obs: &Observation<ReputationTurnInValue>, faction_id: &Num| {
+        cutoffs
+            .get(faction_id)
+            .is_none_or(|&cutoff| server_time(obs.session).is_some_and(|time| time > cutoff))
+    };
     // Turn-ins that could show a faction's change: those where it was not at a reputation limit.
-    let presence_needed = |faction_id: &Num| observations.iter().filter(|obs| !obs.value.capped.contains(&faction_id.0)).count() as f64 * MIN_PRESENCE_SHARE;
+    let presence_needed = |faction_id: &Num| {
+        let showing = observations
+            .iter()
+            .filter(|obs| !obs.value.capped.contains(&faction_id.0) && is_current(obs, faction_id));
+        showing.count() as f64 * MIN_PRESENCE_SHARE
+    };
 
     // factionID -> amount -> sessions; JS Map keys turn -0 into 0.
     let mut sessions_by_faction: IndexMap<Num, IndexMap<Num, IndexSet<SessionId>>> = IndexMap::new();
     let mut turn_ins_by_faction: HashMap<Num, usize> = HashMap::new();
     for obs in observations {
         for (faction_id, amount) in obs.value.gains.iter() {
+            if !is_current(obs, &Num(faction_id)) {
+                continue;
+            }
             *turn_ins_by_faction.entry(Num(faction_id)).or_default() += 1;
             sessions_by_faction
                 .entry(Num(faction_id))
@@ -193,10 +286,10 @@ pub fn print_alike(a: &QuestReputationRewardValue, b: &QuestReputationRewardValu
 }
 
 /// The quest's reputation reward; None when no reliable reward could be derived.
-pub fn merge(observations: &[Observation<ReputationTurnInValue>]) -> Option<QuestReputationRewardValue> {
+pub fn merge(observations: &[Observation<ReputationTurnInValue>], server_time: ServerTime) -> Option<QuestReputationRewardValue> {
     let (alliance_observations, horde_observations) = (of_faction(observations, Faction::Alliance), of_faction(observations, Faction::Horde));
-    let alliance = merge_for_player_faction(&alliance_observations);
-    let horde = merge_for_player_faction(&horde_observations);
+    let alliance = merge_for_player_faction(&alliance_observations, server_time);
+    let horde = merge_for_player_faction(&horde_observations, server_time);
     if !alliance_observations.is_empty() && !horde_observations.is_empty() && !json_equal(&alliance, &horde) {
         return None;
     }
@@ -205,10 +298,10 @@ pub fn merge(observations: &[Observation<ReputationTurnInValue>]) -> Option<Ques
 
 /// TS `mergeReputationRewardByFaction`: the reward of each player faction on its own, for quests
 /// that reward different factions per side.
-pub fn merge_by_faction(observations: &[Observation<ReputationTurnInValue>]) -> FactionValues<QuestReputationRewardValue> {
+pub fn merge_by_faction(observations: &[Observation<ReputationTurnInValue>], server_time: ServerTime) -> FactionValues<QuestReputationRewardValue> {
     FactionValues {
-        alliance: merge_for_player_faction(&of_faction(observations, Faction::Alliance)),
-        horde: merge_for_player_faction(&of_faction(observations, Faction::Horde)),
+        alliance: merge_for_player_faction(&of_faction(observations, Faction::Alliance), server_time),
+        horde: merge_for_player_faction(&of_faction(observations, Faction::Horde), server_time),
     }
 }
 
@@ -245,6 +338,123 @@ mod tests {
 
     const H: Faction = Faction::Horde;
     const A: Faction = Faction::Alliance;
+
+    /// The merges of sessions whose server time is not known.
+    fn merge(observations: &[Observation<ReputationTurnInValue>]) -> Option<QuestReputationRewardValue> {
+        super::merge(observations, &|_| None)
+    }
+
+    fn merge_by_faction(observations: &[Observation<ReputationTurnInValue>]) -> FactionValues<QuestReputationRewardValue> {
+        super::merge_by_faction(observations, &|_| None)
+    }
+
+    /// Horde votes of sessions `first..first + count` at server time `first` (a session each second),
+    /// each giving `amount` of faction 2587.
+    fn writs(first: u32, count: u32, amount: f64) -> Vec<Observation<ReputationTurnInValue>> {
+        (first..first + count).map(|session| vote(session, H, [(2587.0, amount)], [])).collect()
+    }
+
+    /// A session's server time is its number.
+    fn numbered(session: SessionId) -> Option<f64> {
+        Some(f64::from(session.0))
+    }
+
+    #[test]
+    fn merge_takes_the_reward_of_the_newest_sessions_when_blizzard_raised_it() {
+        // Craftsman's Writs went from 200 to 300 on Dec 9: the old amount has the most sessions.
+        let votes: Vec<_> = writs(1, 20, 200.0).into_iter().chain(writs(100, 3, 300.0)).collect();
+        assert_eq!(super::merge(&votes, &numbered), Some(vec![(2587.0, 300.0)]));
+        // Without server times, the old amount has 80% and wins.
+        assert_eq!(merge(&votes), Some(vec![(2587.0, 200.0)]));
+        // So does a quest with so few old sessions that it was dropped for the two amounts.
+        let votes: Vec<_> = writs(1, 5, 200.0).into_iter().chain(writs(100, 3, 300.0)).collect();
+        assert_eq!(super::merge(&votes, &numbered), Some(vec![(2587.0, 300.0)]));
+        assert_eq!(merge(&votes), None);
+    }
+
+    #[test]
+    fn merge_counts_a_bonus_rounded_up_to_a_whole_number_as_a_bonus() {
+        // 175 with a 10% bonus is 192.5, which the client shows as 193; 75 gets 83.
+        for (base, bonus) in [(175.0, 192.0), (175.0, 193.0), (75.0, 83.0)] {
+            let votes: Vec<_> = writs(1, 3, base).into_iter().chain(writs(10, 2, bonus)).collect();
+            assert_eq!(merge(&votes), Some(vec![(2587.0, base)]), "{base} {bonus}");
+        }
+        // 194 is no bonus of 175 any more.
+        let votes: Vec<_> = writs(1, 3, 175.0).into_iter().chain(writs(10, 2, 194.0)).collect();
+        assert_eq!(merge(&votes), None);
+    }
+
+    #[test]
+    fn merge_keeps_the_reward_when_a_single_newer_session_differs() {
+        let votes: Vec<_> = writs(1, 5, 200.0).into_iter().chain(writs(100, 1, 300.0)).collect();
+        assert_eq!(super::merge(&votes, &numbered), Some(vec![(2587.0, 200.0)]));
+    }
+
+    #[test]
+    fn merge_counts_a_bonus_of_the_new_amount_as_that_amount() {
+        let votes: Vec<_> = writs(1, 10, 200.0)
+            .into_iter()
+            .chain(writs(100, 4, 300.0))
+            .chain(writs(110, 2, 330.0))
+            .collect();
+        assert_eq!(super::merge(&votes, &numbered), Some(vec![(2587.0, 300.0)]));
+    }
+
+    #[test]
+    fn merge_ignores_amounts_cut_off_at_a_reputation_cap_when_looking_for_a_change() {
+        let capped = |session: u32| {
+            let mut vote = vote(session, H, [(2587.0, 150.0)], []);
+            vote.value.capped = vec![2587.0];
+            vote
+        };
+        let votes: Vec<_> = writs(1, 15, 200.0).into_iter().chain([capped(100), capped(101), capped(102)]).collect();
+        assert_eq!(super::merge(&votes, &numbered), Some(vec![(2587.0, 200.0)]));
+    }
+
+    #[test]
+    fn merge_finds_no_change_when_a_base_has_no_server_time() {
+        let time = |session: SessionId| (session.0 >= 100).then_some(f64::from(session.0));
+        let votes: Vec<_> = writs(1, 3, 300.0).into_iter().chain(writs(100, 2, 300.0)).chain(writs(50, 2, 200.0)).collect();
+        // The 200s have no time: nothing says they are older, so the amounts contradict.
+        assert_eq!(super::merge(&votes, &time), None);
+    }
+
+    #[test]
+    fn merge_leaves_out_sessions_without_a_server_time_once_it_found_a_change() {
+        let time = |session: SessionId| (session.0 != 7).then_some(f64::from(session.0));
+        // Session 7 saw 200 and has no time: it may be as old as the other 200s, so it is no 300.
+        let votes: Vec<_> = writs(1, 6, 200.0).into_iter().chain(writs(7, 1, 200.0)).chain(writs(100, 3, 300.0)).collect();
+        assert_eq!(super::merge(&votes, &time), Some(vec![(2587.0, 300.0)]));
+    }
+
+    #[test]
+    fn merge_finds_no_change_in_amounts_that_alternate_over_time() {
+        // A reward of 100 or 150 by the player's state, not by the time: the newest sessions alone
+        // must not decide.
+        let votes: Vec<_> = (1..=22)
+            .map(|session| vote(session, H, [(2587.0, if session % 2 == 0 || session > 20 { 150.0 } else { 100.0 })], []))
+            .collect();
+        assert_eq!(super::merge(&votes, &numbered), None);
+    }
+
+    #[test]
+    fn merge_credits_a_bonus_to_the_largest_amount_it_is_a_bonus_of() {
+        // 110 is a bonus of 100 and of 105; the sessions at 110 are the newest of the old amounts.
+        let votes: Vec<_> = writs(1, 5, 100.0)
+            .into_iter()
+            .chain(writs(10, 5, 105.0))
+            .chain(writs(20, 2, 110.0))
+            .chain(writs(100, 4, 300.0))
+            .collect();
+        assert_eq!(super::merge(&votes, &numbered), Some(vec![(2587.0, 300.0)]));
+    }
+
+    #[test]
+    fn merge_takes_a_bonus_seen_twice_as_the_new_amount_when_the_plain_amount_was_never_seen() {
+        // A known limit: 330 is 300 with a 10% bonus, but 300 itself was not seen yet.
+        let votes: Vec<_> = writs(1, 5, 200.0).into_iter().chain(writs(100, 2, 330.0)).collect();
+        assert_eq!(super::merge(&votes, &numbered), Some(vec![(2587.0, 330.0)]));
+    }
 
     #[test]
     fn merge_returns_the_reward_agreed_on_by_at_least_two_sessions() {
