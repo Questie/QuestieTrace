@@ -1269,7 +1269,7 @@ mod tests {
         let finisher = record(module(&bundle, "foreverNpcTraces.lua"), 20003).expect("the finisher's record");
         let spawns = finisher.lines().find(|line| line.contains("[npcKeys.spawns]")).expect("spawns");
         assert!(spawns.contains("[zoneIDs.STORMWIND_CITY]={{45.5,60.25}}"), "{finisher}");
-        assert!(!spawns.contains("[12]="), "{finisher}");
+        assert!(!spawns.contains("[zoneIDs.ELWYNN_FOREST]="), "{finisher}");
     }
 
     #[test]
