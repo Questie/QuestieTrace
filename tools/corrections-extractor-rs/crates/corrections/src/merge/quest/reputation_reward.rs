@@ -79,6 +79,12 @@ type Seen = HashMap<SessionId, Option<f64>>;
 /// A session's server time; None when it was not recorded.
 pub type ServerTime<'t> = &'t dyn Fn(SessionId) -> Option<f64>;
 
+/// The server time of a turn-in: its session's, plus the seconds into the session it was made at
+/// (a session can last hours and span a change). None when the session has no server time.
+fn turn_in_time(obs: &Observation<ReputationTurnInValue>, server_time: ServerTime) -> Option<f64> {
+    server_time(obs.session).map(|start| if obs.t.is_finite() { start + obs.t } else { start })
+}
+
 /// Per faction whose reward changed, the server time of the last session of the amounts before the
 /// change. Of the amounts seen in at least MIN_SESSIONS sessions (turn-ins at a reputation limit
 /// left out, as they may be cut off), those that are no bonus of another are the bases; a bonus
@@ -93,11 +99,14 @@ fn change_cutoffs(observations: &[&Observation<ReputationTurnInValue>], server_t
     for obs in observations {
         for (faction_id, amount) in obs.value.gains.iter() {
             if !obs.value.capped.contains(&faction_id) {
-                seen.entry(Num(faction_id))
-                    .or_default()
-                    .entry(Num(amount + 0.0))
-                    .or_default()
-                    .insert(obs.session, server_time(obs.session));
+                let time = turn_in_time(obs, server_time);
+                let sessions = seen.entry(Num(faction_id)).or_default().entry(Num(amount + 0.0)).or_default();
+                // The newest turn-in of the session.
+                let newest = sessions.entry(obs.session).or_insert(time);
+                *newest = match (*newest, time) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
             }
         }
     }
@@ -153,7 +162,7 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
     let is_current = |obs: &Observation<ReputationTurnInValue>, faction_id: &Num| {
         cutoffs
             .get(faction_id)
-            .is_none_or(|&cutoff| server_time(obs.session).is_some_and(|time| time > cutoff))
+            .is_none_or(|&cutoff| turn_in_time(obs, server_time).is_some_and(|time| time > cutoff))
     };
     // Turn-ins that could show a faction's change: those where it was not at a reputation limit.
     let presence_needed = |faction_id: &Num| {
@@ -229,6 +238,11 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
     let mut spillover_sessions: HashMap<Num, HashSet<SessionId>> = HashMap::new();
     for obs in observations {
         for (faction_id, source) in obs.value.spillover.iter() {
+            // A spillover follows the reward it spills over from, so only turn-ins of the current
+            // periods of both count.
+            if !is_current(obs, &Num(faction_id)) || !is_current(obs, &Num(source)) {
+                continue;
+            }
             *spillover_sources.entry(Num(faction_id)).or_default().entry(Num(source + 0.0)).or_default() += 1;
             spillover_sessions.entry(Num(faction_id)).or_default().insert(obs.session);
         }
@@ -382,6 +396,34 @@ mod tests {
         // 194 is no bonus of 175 any more.
         let votes: Vec<_> = writs(1, 3, 175.0).into_iter().chain(writs(10, 2, 194.0)).collect();
         assert_eq!(merge(&votes), None);
+    }
+
+    #[test]
+    fn merge_orders_turn_ins_by_their_own_time_not_their_sessions_start() {
+        // Session 11 started before the old sessions ended and turned in 100 seconds later, after the
+        // change; with its start as its time, the amounts would overlap and no change be found.
+        let long = |session: u32, amount: f64, t: f64| Observation {
+            t,
+            ..vote(session, H, [(2587.0, amount)], [])
+        };
+        let votes: Vec<_> = writs(1, 10, 200.0)
+            .into_iter()
+            .chain([long(11, 300.0, 100.0), long(12, 300.0, 0.0), long(13, 300.0, 0.0)])
+            .collect();
+        let time = |session: SessionId| Some(if session.0 == 11 { 5.0 } else { f64::from(session.0) * 10.0 });
+        assert_eq!(super::merge(&votes, &time), Some(vec![(2587.0, 300.0)]));
+    }
+
+    #[test]
+    fn merge_counts_only_the_spillover_of_the_period_after_a_change() {
+        // Until the change the reward spilled over to faction 2588; after it, it did not.
+        let old = (1..=10).map(|session| vote(session, H, [(2587.0, 200.0)], [(2588.0, 2587.0)]));
+        let new = (100..104).map(|session| vote(session, H, [(2587.0, 300.0)], []));
+        let votes: Vec<_> = old.chain(new).collect();
+        assert_eq!(super::merge(&votes, &numbered), Some(vec![(2587.0, 300.0)]));
+        // Without a change, the spillover counts: it is a quarter of the reward.
+        let votes: Vec<_> = (1..=10).map(|session| vote(session, H, [(2587.0, 200.0)], [(2588.0, 2587.0)])).collect();
+        assert_eq!(super::merge(&votes, &numbered), Some(vec![(2587.0, 200.0), (2588.0, 50.0)]));
     }
 
     #[test]
