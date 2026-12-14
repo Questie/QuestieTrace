@@ -15,6 +15,7 @@ pub mod pipeline;
 pub mod run;
 pub mod spilled;
 pub mod store;
+pub mod zone_names;
 
 #[cfg(test)]
 pub(crate) use corrections_observe::test_support;
