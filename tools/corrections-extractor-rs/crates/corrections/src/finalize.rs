@@ -1268,7 +1268,7 @@ mod tests {
         let bundle = finalized(sessions);
         let finisher = record(module(&bundle, "foreverNpcTraces.lua"), 20003).expect("the finisher's record");
         let spawns = finisher.lines().find(|line| line.contains("[npcKeys.spawns]")).expect("spawns");
-        assert!(spawns.contains("[1519]={{45.5,60.25}}"), "{finisher}");
+        assert!(spawns.contains("[zoneIDs.STORMWIND_CITY]={{45.5,60.25}}"), "{finisher}");
         assert!(!spawns.contains("[12]="), "{finisher}");
     }
 
@@ -1588,7 +1588,7 @@ mod tests {
             })
             .collect();
         let quest = record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
-        assert!(quest.contains("[questKeys.zoneOrSort] = 38,"), "{quest}");
+        assert!(quest.contains("[questKeys.zoneOrSort] = zoneIDs.LOCH_MODAN,"), "{quest}");
     }
 
     #[test]
@@ -1826,7 +1826,7 @@ mod tests {
         }));
         let object = record(module(&bundle, "foreverObjectTraces.lua"), OBJECT).expect("the object's record");
         assert!(
-            object.contains("[objectKeys.spawns] = {[40]={{30.01,86.02}}}") && !object.contains("objectKeys.name"),
+            object.contains("[objectKeys.spawns] = {[zoneIDs.WESTFALL]={{30.01,86.02}}}") && !object.contains("objectKeys.name"),
             "{object}"
         );
     }
@@ -2149,7 +2149,7 @@ mod tests {
         let bundle = finalized(finisher_sessions(FinishedByFinisher::Creature(256386), MIN_GIVER_SESSIONS));
         let npcs = module(&bundle, "foreverNpcTraces.lua");
 
-        assert!(npcs.contains("[npcKeys.spawns] = {[12]={{43.79,65.9}}}"), "{npcs}");
+        assert!(npcs.contains("[npcKeys.spawns] = {[zoneIDs.ELWYNN_FOREST]={{43.79,65.9}}}"), "{npcs}");
     }
 
     #[test]

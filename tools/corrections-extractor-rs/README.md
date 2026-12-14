@@ -55,6 +55,12 @@ run that observes more of the archive than the current observer version has obse
 in the store what each run observed); the offline one refuses to run then. Further arguments go
 to the extractor.
 
+The modules name zones and quest sorts as QuestieDB does (`zoneIDs.LOCH_MODAN`, `sortKeys.WARLOCK`) for
+`zoneID`, `zoneOrSort` and the zones of `spawns`; an id without a name stays a number. The names are
+generated from QuestieDB's enums by `scripts/zone-names.py QUESTIE_DB_DIR` (into
+`crates/corrections/src/zone_names.rs`): run it again when those enums change, as a name QuestieDB no
+longer has breaks loading the generated modules. Zones elsewhere (the locations of `triggerEnd`, objective maps) stay numbers.
+
 ## Usage
 
 Besides the bucket, a run reads a copy of the archive on disk:
