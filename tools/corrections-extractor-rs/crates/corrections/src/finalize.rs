@@ -535,6 +535,33 @@ fn with_quest_relations(records: Records, relations: &IndexMap<i64, QuestRelatio
     merged.into_iter().collect()
 }
 
+/// A record per item, plus itemKeys.startQuest for every item that starts an exported new quest,
+/// also items below MAX_IDS. Questie has one quest per item: an item starting several takes the
+/// lowest.
+fn with_start_quests(
+    mut items: IndexMap<i64, Record>,
+    started_by: &IndexMap<i64, started_by::StartedByValue>,
+    exported: &IndexMap<i64, (Option<Relation>, Option<Relation>)>,
+    max_quest: i64,
+) -> Vec<(i64, Record)> {
+    let mut start_quests: BTreeMap<i64, i64> = BTreeMap::new();
+    for (&quest_id, value) in started_by {
+        if quest_id <= max_quest || !exported.contains_key(&quest_id) {
+            continue;
+        }
+        for &item_id in &value.items {
+            start_quests
+                .entry(item_id)
+                .and_modify(|lowest| *lowest = (*lowest).min(quest_id))
+                .or_insert(quest_id);
+        }
+    }
+    for (item_id, quest_id) in start_quests {
+        items.entry(item_id).or_default().push(("startQuest".to_owned(), Js::Num(quest_id as f64)));
+    }
+    items.into_iter().collect()
+}
+
 /// Merges every field and renders the modules. Each log of observations is read back (one segment
 /// at a time) where its field is merged; fields merged for two outputs are read once for both.
 pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) -> Result<Bundle> {
@@ -868,7 +895,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         .keys()
         .filter_map(|id| Some((*id, quest_names.get(id)?.clone())))
         .collect();
-    let exported_items: Vec<(i64, Record)> = items.below_max_dropped(max.item).into_iter().collect();
+    let exported_items: Vec<(i64, Record)> = with_start_quests(items.below_max_dropped(max.item), &started_by, &exported_relations, max.quest);
     let (lookups, lookup_items_missing) = finalize_lookups(&acc.lookups);
     let items_missing_from_csv = merge_items_missing_from_csv(
         exported_items
@@ -1236,6 +1263,22 @@ mod tests {
         assert!(starter.contains("[npcKeys.questStarts_add] = {96659}"), "{starter}");
         assert_eq!(record(npcs, 20002), None);
         assert_eq!(record(npcs, 20003), None);
+    }
+
+    #[test]
+    fn should_set_start_quest_on_the_items_that_start_an_exported_quest() {
+        // 5000 is an item Questie already knows: it keeps only the fields it lacks.
+        let mut sessions = started(QUEST, StartedByStarter::Item(280459), 5);
+        sessions.extend(started(QUEST + 1, StartedByStarter::Item(5000), 5));
+        let bundle = finalized(sessions);
+
+        let quest = record(module(&bundle, "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(quest.contains("[questKeys.startedBy_add] = {nil,nil,{280459}}"), "{quest}");
+        let items = module(&bundle, "foreverItemTraces.lua");
+        let starter = record(items, 280459).expect("the starter item's record");
+        assert!(starter.contains(&format!("[itemKeys.startQuest] = {QUEST},")), "{starter}");
+        let known = record(items, 5000).expect("the known starter item's record");
+        assert!(known.contains(&format!("[itemKeys.startQuest] = {},", QUEST + 1)), "{known}");
     }
 
     #[test]
