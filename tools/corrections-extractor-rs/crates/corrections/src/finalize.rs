@@ -716,11 +716,12 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     quests.field("requiredClasses", &required_classes, |mask| Js::Num(*mask));
     quests.field("requiredSkill", &required_skill, |required| Js::nums([required.skill_line, required.skill]));
     quests.field("finishedBy", &finished_by, finished_by_js);
+    let server_time = |session| sessions.server_time(session);
     let (reputation_reward, reputation_reward_factions) = unzip(acc.reputation_reward.finish()?.merge(|observations| {
         let new_quest = observations[0].entity_id > max.quest;
         (
-            reputation_reward::merge(observations),
-            new_quest.then(|| reputation_reward::merge_by_faction(observations)),
+            reputation_reward::merge(observations, &server_time),
+            new_quest.then(|| reputation_reward::merge_by_faction(observations, &server_time)),
         )
     })?);
     quests.field("reputationReward", &only_defined(reputation_reward), reputation_reward_js);
