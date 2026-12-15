@@ -52,6 +52,7 @@ Core.RegisterTracker({
     local prevGroup = streamInGroup[#streamInGroup]
     if not prevGroup or prevGroup.v ~= inGroup then
       streamInGroup[#streamInGroup + 1] = { t = t, tp = tp, v = inGroup }
+      Core.lastRecordAt = t
     end
 
     ---@type number
@@ -60,6 +61,7 @@ Core.RegisterTracker({
     local prevSize = streamGroupSize[#streamGroupSize]
     if not prevSize or prevSize.v ~= groupSize then
       streamGroupSize[#streamGroupSize + 1] = { t = t, tp = tp, v = groupSize }
+      Core.lastRecordAt = t
     end
   end,
 })

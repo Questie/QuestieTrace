@@ -91,11 +91,14 @@ local function GetOrCreate(parent, key)
   return child
 end
 
+---Every entry is recorded right away.
 ---@param capture CaptureState
 ---@param value any
 ---@return FunctionStreamEntry
 local function NewEntry(capture, value)
-  return { t = GetTime() - capture.startedAt, tp = GetTimePreciseSec() - capture.startedAtPrecise, v = value }
+  local t = GetTime() - capture.startedAt
+  Core.lastRecordAt = t
+  return { t = t, tp = GetTimePreciseSec() - capture.startedAtPrecise, v = value }
 end
 
 ---@param capture CaptureState

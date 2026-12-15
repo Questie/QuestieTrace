@@ -43,11 +43,13 @@ local function RecordCast(unit, target, spellID)
   local name = Readable(target, "string")
   if (not name) or name == "" then return end
 
+  local t = GetTime() - capture.startedAt
   castStream[#castStream + 1] = {
-    t = GetTime() - capture.startedAt,
+    t = t,
     tp = GetTimePreciseSec() - capture.startedAtPrecise,
     v = { spellID = castSpellID, target = Core.SanitizeText(name) },
   }
+  Core.lastRecordAt = t
 end
 
 -- A private frame, as tracked events are recorded with their arguments.
