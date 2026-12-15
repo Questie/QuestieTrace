@@ -17,7 +17,14 @@ pub struct ObjectDrop {
 pub fn observe(session: &Session) -> Vec<Observation<ObjectDrop>> {
     loot_sources(session, GuidKind::Object)
         .into_iter()
-        .map(|source| Observation::new(source.item_id, ObjectDrop { object_id: source.source_id }, Confidence::High, source.t))
+        .filter_map(|source| {
+            Some(Observation::new(
+                source.item_id?,
+                ObjectDrop { object_id: source.source_id },
+                Confidence::High,
+                source.t,
+            ))
+        })
         .collect()
 }
 
