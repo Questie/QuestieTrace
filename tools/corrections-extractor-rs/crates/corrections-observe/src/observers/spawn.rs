@@ -12,6 +12,10 @@ pub enum SpawnToken {
     QuestPoi,
     /// A loot of an object: the player stood next to it. Only objects are looted.
     Loot,
+    /// An npc looted inside a dungeon or raid, whose GUID and name the client hides from unit
+    /// tokens there. It says the dungeon, not a position: the spawn is `-1, -1`, as Questie writes
+    /// dungeon spawns.
+    Instance,
 }
 
 impl SpawnToken {
@@ -33,7 +37,7 @@ impl SpawnToken {
             SpawnToken::QuestPoi => 4,
             SpawnToken::QuestNpc | SpawnToken::Loot => 3,
             SpawnToken::Npc => 2,
-            SpawnToken::Target => 1,
+            SpawnToken::Target | SpawnToken::Instance => 1,
         }
     }
 }

@@ -54,7 +54,25 @@ const CELLS_PER_RADIUS: f64 = 5.0;
 /// Clusters seen in a single session are dropped when the NPC's strongest cluster was seen in
 /// many (see `min_cluster_sessions`). With `single_spawn_per_zone` (quest givers and enders,
 /// which stand still) only the remaining cluster with the most observations is kept per zone.
+///
+/// The dungeons an NPC was looted in (`instance` observations) are added to the zones it was seen
+/// in: it can be in both, as the creatures of a dungeon that also stand outside.
 pub fn merge_spawns(observations: &[Observation<SpawnObservation>], single_spawn_per_zone: bool) -> Spawns {
+    if !observations.iter().any(|obs| obs.value.token == SpawnToken::Instance) {
+        return merge_positions(observations, single_spawn_per_zone);
+    }
+    let (dungeons, seen): (Vec<_>, Vec<_>) = observations.iter().cloned().partition(|obs| obs.value.token == SpawnToken::Instance);
+    let mut spawns = merge_positions(&seen, single_spawn_per_zone);
+    for dungeon in dungeons {
+        if !spawns.iter().any(|(zone, _)| *zone == dungeon.value.zone_id) {
+            spawns.push((dungeon.value.zone_id, vec![[-1.0, -1.0]]));
+        }
+    }
+    spawns.sort_by(|a, b| compare_numbers(a.0, b.0));
+    spawns
+}
+
+fn merge_positions(observations: &[Observation<SpawnObservation>], single_spawn_per_zone: bool) -> Spawns {
     let exclusive_token = find_exclusive_token(observations, &EXCLUSIVE_TOKENS);
     // An NPC the player opened an interaction window with (gossip, vendor, innkeeper, ...) has a
     // single spawn per zone: where it was interacted with, else its strongest cluster. A zone
@@ -430,7 +448,7 @@ pub(crate) fn cluster_by_zone(
 mod tests {
     use super::*;
     use crate::observation::Confidence;
-    use SpawnToken::{Npc, QuestNpc, QuestPoi, Target};
+    use SpawnToken::{Instance, Npc, QuestNpc, QuestPoi, Target};
 
     /// An observation of npc 823. Observations left without a session all count as one.
     fn obs(zone_id: f64, x: f64, y: f64, t: f64, token: SpawnToken) -> Observation<SpawnObservation> {
@@ -452,6 +470,44 @@ mod tests {
             .find(|(id, _)| *id == zone_id)
             .map(|(_, points)| points.clone())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn places_an_npc_looted_in_a_dungeon_at_minus_one_in_that_dungeon() {
+        let observations = [obs(16871.0, -1.0, -1.0, 1.0, Instance), obs(16871.0, -1.0, -1.0, 2.0, Instance)];
+        assert_eq!(merge_spawns(&observations, false), [(16871.0, vec![[-1.0, -1.0]])]);
+        assert_eq!(merge_zone_id(&observations), 16871.0);
+    }
+
+    #[test]
+    fn keeps_the_zones_an_npc_looted_in_a_dungeon_was_seen_in() {
+        let observations = [
+            obs(16554.0, -1.0, -1.0, 1.0, Instance),
+            obs(16.0, 34.2, 25.1, 2.0, Target),
+            obs(16.0, 34.2, 25.1, 3.0, Target),
+        ];
+        assert_eq!(merge_spawns(&observations, false), [(16.0, vec![[34.2, 25.1]]), (16554.0, vec![[-1.0, -1.0]])]);
+        assert_eq!(
+            merge_zone_id(&observations),
+            16.0,
+            "the seen zone outweighs a dungeon the npc was only looted in"
+        );
+    }
+
+    #[test]
+    fn keeps_the_seen_positions_of_a_zone_that_is_also_the_dungeon_it_was_looted_in() {
+        let observations = [obs(40.0, -1.0, -1.0, 1.0, Instance), obs(40.0, 30.01, 86.02, 2.0, Target)];
+        assert_eq!(merge_spawns(&observations, false), [(40.0, vec![[30.01, 86.02]])]);
+    }
+
+    #[test]
+    fn writes_the_dungeons_in_zone_order_each_once() {
+        let observations = [
+            obs(16871.0, -1.0, -1.0, 1.0, Instance),
+            obs(1581.0, -1.0, -1.0, 2.0, Instance),
+            obs(16871.0, -1.0, -1.0, 3.0, Instance),
+        ];
+        assert_eq!(merge_spawns(&observations, true), [(1581.0, vec![[-1.0, -1.0]]), (16871.0, vec![[-1.0, -1.0]])]);
     }
 
     #[test]

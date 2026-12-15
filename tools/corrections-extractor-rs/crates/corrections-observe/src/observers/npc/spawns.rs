@@ -6,11 +6,19 @@
 //! fires on quest interactions, which need the player next to the NPC. `npc` and `target` can
 //! see the NPC from a distance. The merge (spawns_merge.rs) ranks positions by token. A target
 //! further away than ~28 yards is left out, when the session recorded the distance.
+//!
+//! Inside a dungeon or raid the client hides the GUID of every unit token, so an npc is only
+//! known from the loot windows: each npc looted there is observed once per session in its
+//! dungeon (the map of its GUID, see `resources::instance_area_id`) at `-1, -1`.
 
+use crate::guid::GuidKind;
 use crate::observation::{Confidence, Observation};
+use crate::observers::item::npc_drops::loot_sources;
 use crate::observers::npc::encounters::npc_encounters;
 use crate::observers::spawn::{SpawnObservation, SpawnToken};
 use crate::probes::{player_pos_at, player_zone_at, to_questie_map_position};
+use crate::resources::instance_area_id;
+use rustc_hash::FxHashSet;
 use trace_data::stream::{get_stream, value_at};
 use trace_data::{KeyRef, Session, Value};
 
@@ -37,6 +45,19 @@ pub fn observe(session: &Session) -> Vec<Observation<SpawnObservation>> {
             token,
         };
         observations.push(Observation::new(encounter.npc_id, value, Confidence::High, encounter.t));
+    }
+    let mut looted_in_instance = FxHashSet::default();
+    for source in loot_sources(session, GuidKind::Npc) {
+        let Some(zone_id) = source.map_id.and_then(instance_area_id) else { continue };
+        if looted_in_instance.insert((source.source_id, zone_id.to_bits())) {
+            let value = SpawnObservation {
+                zone_id,
+                x: -1.0,
+                y: -1.0,
+                token: SpawnToken::Instance,
+            };
+            observations.push(Observation::new(source.source_id, value, Confidence::High, source.t));
+        }
     }
     observations
 }
@@ -109,6 +130,43 @@ mod tests {
                 (823, spawn(12.0, 47.46, 62.18, SpawnToken::Npc), Confidence::High, 20.0),
             ]
         );
+    }
+
+    #[test]
+    fn places_an_npc_looted_in_a_dungeon_at_minus_one_in_the_dungeon_of_its_guid() {
+        // Map 3052 is The Barrow Deeps, area 16871. The npc was never seen on a unit token.
+        let functions = json!({
+            "GetLootSlotLink": { "1": [{ "t": 5, "tp": 5, "v": "|Hitem:275985::::::::1::::::::::|h[Unsullied Owl Statuette]|h[|r" }] },
+            "GetLootSourceInfo": { "1": [{ "t": 5, "tp": 5, "v": { "1": "Creature-0-3-3052-27655-266586-0000A1B2C3", "2": 1, "n": 2 } }] },
+        });
+        assert_eq!(
+            observed(functions),
+            [(266586, spawn(16871.0, -1.0, -1.0, SpawnToken::Instance), Confidence::High, 5.0)]
+        );
+    }
+
+    #[test]
+    fn observes_an_npc_looted_in_a_dungeon_once() {
+        let functions = json!({
+            "GetLootSlotLink": {
+                "1": [{ "t": 5, "tp": 5, "v": "|Hitem:275985::::::::1::::::::::|h[A]|h[|r" }],
+                "2": [{ "t": 5, "tp": 5, "v": "|Hitem:275986::::::::1::::::::::|h[B]|h[|r" }],
+            },
+            "GetLootSourceInfo": {
+                "1": [{ "t": 5, "tp": 5, "v": { "1": "Creature-0-3-3052-27655-266586-0000A1B2C3", "2": 1, "n": 2 } }],
+                "2": [{ "t": 5, "tp": 5, "v": { "1": "Creature-0-3-3052-27655-266586-0000A1B2C3", "2": 1, "n": 2 } }],
+            },
+        });
+        assert_eq!(observed(functions).len(), 1);
+    }
+
+    #[test]
+    fn leaves_an_npc_looted_in_the_open_world_to_its_encounters() {
+        let functions = json!({
+            "GetLootSlotLink": { "1": [{ "t": 5, "tp": 5, "v": "|Hitem:12345::::::::1::::::::::|h[Feather]|h[|r" }] },
+            "GetLootSourceInfo": { "1": [{ "t": 5, "tp": 5, "v": { "1": "Creature-0-5208-0-7-823-000031", "2": 1, "n": 2 } }] },
+        });
+        assert_eq!(observed(functions), []);
     }
 
     #[test]
