@@ -22,19 +22,30 @@ pub struct NpcDrop {
 pub fn observe(session: &Session) -> Vec<Observation<NpcDrop>> {
     loot_sources(session, GuidKind::Npc)
         .into_iter()
-        .map(|source| Observation::new(source.item_id, NpcDrop { npc_id: source.source_id }, Confidence::High, source.t))
+        .filter_map(|source| {
+            Some(Observation::new(
+                source.item_id?,
+                NpcDrop { npc_id: source.source_id },
+                Confidence::High,
+                source.t,
+            ))
+        })
         .collect()
 }
 
 /// An item looted from an npc or object at `t`.
 pub(crate) struct LootSource {
-    pub item_id: i64,
+    /// None when the slot's link is missing or invalid: the source is still a source.
+    pub item_id: Option<i64>,
     pub source_id: i64,
+    /// The map in the source's GUID.
+    pub map_id: Option<i64>,
     pub t: f64,
 }
 
 /// Every (item, source of `kind`) pair of the session: slot by slot, link sample by link
-/// sample, the sources in the order GetLootSourceInfo returned them. Shared with
+/// sample, the sources in the order GetLootSourceInfo returned them. A sample whose link cannot
+/// be read still yields its sources, without an item. Shared with
 /// object_drops.rs, whose TS twin differs from npcDrops.ts only in the GUID kind.
 pub(crate) fn loot_sources(session: &Session, kind: GuidKind) -> Vec<LootSource> {
     let mut sources = Vec::new();
@@ -48,9 +59,7 @@ pub(crate) fn loot_sources(session: &Session, kind: GuidKind) -> Vec<LootSource>
             continue;
         };
         for link_entry in link_entries {
-            let Some(link) = parse_item_link(entry_v(link_entry).and_then(Value::as_str)) else {
-                continue;
-            };
+            let link = parse_item_link(entry_v(link_entry).and_then(Value::as_str));
             // `e.t === t`: an entry without `t` matches another without one, NaN matches nothing.
             let t = link_entry.get("t").and_then(Value::as_num);
             let Some(source_at) = source_entries.iter().find(|entry| entry.get("t").and_then(Value::as_num) == t) else {
@@ -67,8 +76,9 @@ pub(crate) fn loot_sources(session: &Session, kind: GuidKind) -> Vec<LootSource>
                     let parsed = parse_guid(Some(guid));
                     if let (true, Some(id)) = (parsed.kind == kind, parsed.id) {
                         sources.push(LootSource {
-                            item_id: link.item_id as i64,
+                            item_id: link.as_ref().map(|link| link.item_id as i64),
                             source_id: id as i64,
+                            map_id: parsed.map_id.map(|map| map as i64),
                             t: entry_t(link_entry),
                         });
                     }
@@ -119,6 +129,22 @@ mod tests {
             "GetLootSourceInfo": { "1": [{ "t": 5, "tp": 5, "v": { "1": "GameObject-0-5208-0-7-2843-0000399", "2": 1, "n": 2 } }] },
         });
         assert_eq!(observed(functions), []);
+    }
+
+    #[test]
+    fn keeps_the_source_of_a_slot_whose_link_is_invalid_but_observes_no_drop() {
+        let functions = json!({
+            "GetLootSlotLink": { "1": [{ "t": 5, "tp": 5, "v": "not an item link" }] },
+            "GetLootSourceInfo": { "1": [{ "t": 5, "tp": 5, "v": { "1": "Creature-0-5208-36-7-823-000031", "2": 1, "n": 2 } }] },
+        });
+        assert_eq!(observed(functions.clone()), []);
+        let sources = with_session(&session_json(functions, vec![]), |s| {
+            loot_sources(s, GuidKind::Npc)
+                .into_iter()
+                .map(|source| (source.item_id, source.source_id, source.map_id))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(sources, [(None, 823, Some(36))]);
     }
 
     #[test]

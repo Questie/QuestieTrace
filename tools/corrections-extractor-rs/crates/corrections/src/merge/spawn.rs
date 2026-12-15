@@ -44,6 +44,26 @@ pub fn merge_zone_id(observations: &[Observation<SpawnObservation>]) -> f64 {
     best_zone
 }
 
+/// `merge` over the positions seen, plus each dungeon the entity was looted in (`instance`
+/// observations) as `[-1, -1]`, unless it was seen in that zone: it can be in a dungeon and
+/// outside of it. Zones stay in JS property order. A single looting is enough for an instance
+/// spawn: it is not clustered or held to the minimum of sessions the seen positions are, as the
+/// loot itself shows the entity is in that dungeon.
+pub(crate) fn with_instances(observations: &[Observation<SpawnObservation>], merge: impl FnOnce(&[Observation<SpawnObservation>]) -> Spawns) -> Spawns {
+    if !observations.iter().any(|obs| obs.value.token == SpawnToken::Instance) {
+        return merge(observations);
+    }
+    let (instances, seen): (Vec<_>, Vec<_>) = observations.iter().cloned().partition(|obs| obs.value.token == SpawnToken::Instance);
+    let mut spawns = merge(&seen);
+    for instance in instances {
+        if !spawns.iter().any(|(zone, _)| *zone == instance.value.zone_id) {
+            spawns.push((instance.value.zone_id, vec![[-1.0, -1.0]]));
+        }
+    }
+    spawns.sort_by(|a, b| compare_numbers(a.0, b.0));
+    spawns
+}
+
 /// The first of `tokens` (in priority order) any observation has: its coordinates replace all
 /// other sources.
 pub(crate) fn find_exclusive_token(observations: &[Observation<SpawnObservation>], tokens: &[SpawnToken]) -> Option<SpawnToken> {
