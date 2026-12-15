@@ -112,6 +112,14 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
         }
     }
 
+    /// Drops the values `keep` rejects, and the entities left without a value.
+    pub fn retain(&mut self, keep: impl Fn(&T) -> bool) {
+        self.entities.retain(|_, groups| {
+            groups.retain(|value, _| keep(value));
+            !groups.is_empty()
+        });
+    }
+
     /// aggregate.ts `aggregateScalarSummary`: one fact per entity by the default policy.
     pub fn aggregate(&self) -> IndexMap<i64, T> {
         self.entities
