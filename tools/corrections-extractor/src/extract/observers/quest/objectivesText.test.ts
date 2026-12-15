@@ -111,6 +111,22 @@ describe("observeObjectivesText", () => {
     expect(observeObjectivesText(session).map((observation) => observation.provenance.t)).toEqual([10, 40]);
   });
 
+  it("should skip objectives text with a redacted player name, keeping a clean sample", () => {
+    const redacted = makeSession({
+      "GetQuestLogQuestText": {
+        "93788": [{ t: 10, tp: 10, v: questText("d", "Retrieve 10 Woodworker's <name> from the lumberjacks.") }],
+      },
+    });
+    const clean = makeSession({
+      "GetQuestLogQuestText": {
+        "93788": [{ t: 20, tp: 20, v: questText("d", "Retrieve 10 Woodworker's Axe from the lumberjacks.") }],
+      },
+    });
+
+    expect(observeObjectivesText(redacted)).toEqual([]);
+    expect(observeObjectivesText(clean).map((observation) => observation.value)).toEqual([["Retrieve 10 Woodworker's Axe from the lumberjacks."]]);
+  });
+
   it("should return an empty array when no GetQuestLogQuestText stream exists", () => {
     expect(observeObjectivesText(makeSession({}))).toEqual([]);
   });

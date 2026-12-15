@@ -22,6 +22,7 @@
 
 import { emulate, getParamKeys, getStream } from "../../../core/emulator";
 import { getLocaleAt } from "../../probes";
+import { REDACTED_NAME } from "./objectives";
 import { onlyLocale, sessionLabel, type FieldObserver, type Localized, type Observation } from "../../observation";
 
 /** Questie's objectivesText value: the summary split into lines. */
@@ -68,7 +69,7 @@ export const observeLocalizedObjectivesText: FieldObserver<Localized<QuestObject
       const locale = getLocaleAt(session, entry.t) ?? "enUS";
 
       const text = readObjectivesText(entry.v);
-      if (text === null) continue;
+      if (text === null || text.includes(REDACTED_NAME)) continue;
 
       const lines = splitLines(text);
       if (lines.length === 0) continue;

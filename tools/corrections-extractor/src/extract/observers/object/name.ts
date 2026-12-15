@@ -10,6 +10,7 @@ import { getStream, valueAt } from "../../../core/emulator";
 import { getLocaleAt, unitNameAt } from "../../probes";
 import { onlyLocale, sessionLabel, type FieldObserver, type Localized, type Observation } from "../../observation";
 import { objectEncounters } from "./_encounters";
+import { REDACTED_NAME } from "../quest/objectives";
 import { objectLoots } from "./_loots";
 
 export const observeLocalizedName: FieldObserver<Localized<string>> = (session) => {
@@ -32,7 +33,7 @@ export const observeLocalizedName: FieldObserver<Localized<string>> = (session) 
   if (tooltips) {
     for (const loot of objectLoots(session)) {
       const name = valueAt(tooltips, loot.t);
-      observe(loot.objectID, loot.t, typeof name === "string" ? name : null);
+      observe(loot.objectID, loot.t, typeof name === "string" && !name.includes(REDACTED_NAME) ? name : null);
     }
   }
   return observations;
