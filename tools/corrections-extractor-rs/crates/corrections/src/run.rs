@@ -17,6 +17,7 @@
 use crate::accumulator::Accumulator;
 use crate::finalize::{finalize, Bundle, ItemMissingFromCsv};
 use crate::lua::iso_timestamp;
+use crate::merge::blocked_contributors::blocked_contributor;
 use crate::merge::unofficial::unofficial_reasons;
 use crate::pipeline::process_in_order;
 use crate::store::{self, Reader, Store};
@@ -260,6 +261,15 @@ fn fold(name: &str, submission: ObservedSubmission, acc: &mut Accumulator, tally
             name: name.to_owned(),
             contributor,
             reasons,
+        });
+        keep_copies_out(&submission, used);
+        return Ok(());
+    }
+    if let Some(contributor) = blocked_contributor(&submission) {
+        tally.unofficial_files.push(UnofficialFile {
+            name: name.to_owned(),
+            contributor: Some(contributor),
+            reasons: vec!["blocked contributor".to_owned()],
         });
         keep_copies_out(&submission, used);
         return Ok(());
@@ -1378,6 +1388,27 @@ mod tests {
 
         assert_eq!((meta.session_count, meta.submission_count), (0, 1));
         assert_eq!(meta.unofficial_files.len(), 1);
+    }
+
+    #[test]
+    fn leaves_out_every_submission_of_a_blocked_contributor_even_when_it_saw_nothing_unofficial() {
+        use crate::merge::blocked_contributors::BLOCKED_CONTRIBUTORS;
+        let checkout = Checkout::new();
+        let from = |contributor: &str, key: &str, title: &str| {
+            let export_string = export_string(&[titled_session(100.0, 96659, title)]);
+            checkout.write(key, json!({ "id": key, "contributor_id": contributor, "export_string": export_string }));
+        };
+        from("0123456789abcdef0123456789abcdef", "2026-10/2026-10-01_000000Z_other.json", "Other");
+        from(BLOCKED_CONTRIBUTORS[0], "2026-10/2026-10-02_000000Z_blocked.json", "Blocked");
+        let output = TempDir::new("output");
+
+        let meta = checkout.run(&output.0, 2).unwrap();
+
+        assert_eq!(meta.submission_count, 1);
+        assert_eq!(meta.unofficial_files.len(), 1);
+        assert_eq!(meta.unofficial_files[0].name, "2026-10/2026-10-02_000000Z_blocked.json");
+        assert_eq!(meta.unofficial_files[0].contributor.as_deref(), Some(BLOCKED_CONTRIBUTORS[0]));
+        assert_eq!(meta.unofficial_files[0].reasons, ["blocked contributor"]);
     }
 
     #[test]
