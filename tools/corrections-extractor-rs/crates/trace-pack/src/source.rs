@@ -679,8 +679,7 @@ pub(crate) mod tests {
         assert!(read(&from_packs[0].read(&mut inflater)).3.is_some() || !read(&from_packs[0].read(&mut inflater)).4.is_empty());
     }
 
-    /// What `trace-pack unpack` writes: files the extractors read as they read the packs, so the
-    /// TypeScript extractor, which reads files only, can be compared with the Rust one.
+    /// Unpacked files must decode to the same submissions as their packed originals.
     #[test]
     fn a_submission_written_back_from_its_pack_reads_as_its_file_and_one_kept_whole_is_its_file() {
         let scratch = Scratchpad::new("written-back");

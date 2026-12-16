@@ -44,7 +44,7 @@ list    prints a pack's index. With --trace-data, every submission of DIR (packs
         checkout the id is the one in the file's name, and the last two are empty: files
         are not opened.
 unpack  writes the submissions of DIR (packs/ or a checkout, as the extractors' TRACE_DATA_DIR)
-        to OUT/submissions/<key>, a checkout the TypeScript extractor can read. Each file reads
+        to OUT/submissions/<key>, a checkout the trace analyzer can read. Each file reads
         as the submission does from its pack: tp rounded where the pack rounded it. It never
         replaces a file: one that is there with the same bytes is left as it is, so a run can be
         repeated into OUT to add to it, and one with other bytes is an error.

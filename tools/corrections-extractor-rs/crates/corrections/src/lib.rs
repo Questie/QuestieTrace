@@ -1,5 +1,5 @@
-//! Extracts Questie DB corrections and translations from QuestieTrace submissions. A port of
-//! `tools/corrections-extractor`; see DESIGN.md.
+//! Extracts Questie DB corrections and translations from QuestieTrace submissions. Ported
+//! from a TypeScript tool this repository held until December 2026; see DESIGN.md.
 //!
 //! What is observed in a submission is the `corrections-observe` crate; its modules are named
 //! here as if they were this crate's.

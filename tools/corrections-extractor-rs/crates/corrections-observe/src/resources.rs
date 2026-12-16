@@ -1,5 +1,4 @@
-//! The DB2 CSV exports the observers read, which the TypeScript tool ships in
-//! `extract/resources/`, compiled in from there so both tools read one copy. A newer build means a
+//! The DB2 CSV exports the observers read, in `resources/` of this crate. A newer build means a
 //! new file name: update the paths here (the build fails until then).
 //!
 //! The tables only a merge reads are `merge/resources.rs` of the `corrections` crate.
@@ -10,10 +9,10 @@ use std::sync::LazyLock;
 
 // Each by its whole name, from this file: the observer version hashes the files it finds named
 // so (`build/observer_version.rs`), and refuses a name that is put together.
-const AREA_TABLE: &str = include_str!("../../../../corrections-extractor/src/extract/resources/AreaTable.1.60.1.70009.csv");
-const FACTION: &str = include_str!("../../../../corrections-extractor/src/extract/resources/Faction.1.60.1.71139.csv");
-const QUEST_SORT: &str = include_str!("../../../../corrections-extractor/src/extract/resources/QuestSort.1.60.1.70009.csv");
-const UI_MAP: &str = include_str!("../../../../corrections-extractor/src/extract/resources/UiMap.1.60.1.70009.csv");
+const AREA_TABLE: &str = include_str!("../resources/AreaTable.1.60.1.70009.csv");
+const FACTION: &str = include_str!("../resources/Faction.1.60.1.71139.csv");
+const QUEST_SORT: &str = include_str!("../resources/QuestSort.1.60.1.70009.csv");
+const UI_MAP: &str = include_str!("../resources/UiMap.1.60.1.70009.csv");
 
 /// csv.ts `parseCsv`: the subset of CSV the DB2 exports use (quoted fields, "" escapes).
 pub fn parse_csv(csv: &str) -> Vec<Vec<String>> {

@@ -1,6 +1,8 @@
 # 0007: The Rust extractor is the primary extractor
 
-Status: Accepted · 2026-12-08
+Status: Accepted · 2026-12-08 · the TypeScript tool was removed since, see the note
+
+> **Since then** the TypeScript tool is no longer in the repository. The DB2 exports it held are in the Rust crates, and the trace analyzer has the decoder and the bucket source it used from it. The tool's last state is commit `7f427da`.
 
 ## Context
 The TypeScript extractor no longer fits the archive. On a 1% sample (6,697 submissions) it takes 11 minutes and 17.7 GB; the archive holds more than 667,000 submissions and grows by about 15 GB a day. Since 2026-12-03 the archive is kept in packs in the London bucket, which the TypeScript tool cannot read, and a local copy of it takes 425 GiB.
@@ -20,4 +22,4 @@ The Rust tool has its own observation store, which replaces the store of [0001](
 - A run that finds nothing new takes about 6 minutes on the whole archive, and `--offline`, after a change to a merge or a writer, about 5. The store takes 14 GB.
 - A change to an observer still means reading the whole archive again; develop on a sample ([0004](0004-develop-observers-on-a-sample.md)).
 - The observations can no longer be queried with DuckDB ([0005](0005-observation-token-column.md)): the Rust store holds bytes only the tool reads.
-- The TypeScript tool's directory stays: the Rust tool compiles in the DB2 exports from it, and `scripts/parity.sh` compares the two tools for a change that should not alter the output.
+- The Rust tool initially depended on the TypeScript directory for DB2 exports. Moving those files into the Rust crates allowed us to remove the directory and retire the comparison script.

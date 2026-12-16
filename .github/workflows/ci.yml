@@ -80,7 +80,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tool: [trace-analyzer, corrections-extractor]
+        tool: [trace-analyzer]
     defaults:
       run:
         working-directory: tools/${{ matrix.tool }}

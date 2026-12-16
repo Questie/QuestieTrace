@@ -125,6 +125,7 @@ Tests/
     Empty.lua             - Empty test file
 tools/
     trace-analyzer/       - TypeScript/React trace analysis tool
+    corrections-extractor-rs/ - Rust tools for the trace archive: corrections extractor, relations, packs
 Traces/                   - Example trace files
 Libs/                     - Third-party libraries
 ```
@@ -469,15 +470,12 @@ All design decisions are documented in `specs/`. Before implementing significant
 - What was tried on a live Forever client (tooltips, objects, lookups): `docs/forever-client-findings.md`
 - Local: `./Documentation/WoW-API/Functions-AI/` and `./Documentation/WoW-Event/`
 
-## Rust extractor parity
+## Corrections extractor
 
-`tools/corrections-extractor-rs` is the corrections extractor. It was ported from
-`tools/corrections-extractor` (TypeScript), which is deprecated: new rules go into the Rust tool,
-and the TypeScript one is not changed. The two write the same output as of the parity point in
-`tools/corrections-extractor-rs/PARITY.md`; a change to the Rust tool that is meant to keep the
-output is checked with `scripts/parity.sh`. If the TypeScript tool was changed after that point
-and you are asked to bring the Rust extractor up to parity with it, follow PARITY.md. It covers
-the scope, the TypeScript output to compare with, porting rules and the gate.
+`tools/corrections-extractor-rs` is the corrections extractor, in Rust. Its `README.md` says how
+to run it, `DESIGN.md` how it is built and `OUTPUT.md` what it writes and by which rules. It was
+ported from a TypeScript tool that was removed in December 2026: a comment that names a `.ts`
+file refers to that tool's sources in the git history (`7f427da`).
 
 ## Rust tools: keep them fast and lean
 

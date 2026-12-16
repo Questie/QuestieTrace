@@ -8,3 +8,5 @@ output/
 /relations-output*/
 # What the corrections extractor observed, kept between runs (--store).
 /observation-store/
+# Temporary observations beside the output directory during a run (--spill-dir).
+/output.spill/

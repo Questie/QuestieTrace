@@ -1,8 +1,7 @@
-//! The DB2 CSV exports only a merge reads, which the TypeScript tool ships in
-//! `extract/merge/resources/`: ItemSparse (item names) and QuestXP. Compiled in from there so both
-//! tools read one copy. A newer build means a new file name: update the paths here (the build fails
-//! until then). Replacing one changes no observation. Ports `extract/merge/resources/item-names.ts`
-//! and `quest-xp.ts`.
+//! The DB2 CSV exports only a merge reads, in `resources/` of this crate: ItemSparse (item names)
+//! and QuestXP. A newer build means a new file name: update the paths here (the build fails until
+//! then). Replacing one changes no observation. Ports `extract/merge/resources/item-names.ts` and
+//! `quest-xp.ts`.
 
 use crate::js;
 use crate::resources::{column, parse_csv};
@@ -11,25 +10,25 @@ use std::sync::{LazyLock, OnceLock};
 
 macro_rules! resource {
     ($file:literal) => {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../corrections-extractor/src/extract/", $file))
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/", $file))
     };
 }
 
 /// item-names.ts: one ItemSparse export per locale, which only the merge reads.
 const ITEM_SPARSE: [(&str, &str); 10] = [
-    ("deDE", resource!("merge/resources/ItemSparse.1.60.1.71139.deDE.csv")),
-    ("enUS", resource!("merge/resources/ItemSparse.1.60.1.71139.enUS.csv")),
-    ("esES", resource!("merge/resources/ItemSparse.1.60.1.71139.esES.csv")),
-    ("esMX", resource!("merge/resources/ItemSparse.1.60.1.71139.esMX.csv")),
-    ("frFR", resource!("merge/resources/ItemSparse.1.60.1.71139.frFR.csv")),
-    ("koKR", resource!("merge/resources/ItemSparse.1.60.1.71139.koKR.csv")),
-    ("ptBR", resource!("merge/resources/ItemSparse.1.60.1.71139.ptBR.csv")),
-    ("ruRU", resource!("merge/resources/ItemSparse.1.60.1.71139.ruRU.csv")),
-    ("zhCN", resource!("merge/resources/ItemSparse.1.60.1.71139.zhCN.csv")),
-    ("zhTW", resource!("merge/resources/ItemSparse.1.60.1.71139.zhTW.csv")),
+    ("deDE", resource!("ItemSparse.1.60.1.71139.deDE.csv")),
+    ("enUS", resource!("ItemSparse.1.60.1.71139.enUS.csv")),
+    ("esES", resource!("ItemSparse.1.60.1.71139.esES.csv")),
+    ("esMX", resource!("ItemSparse.1.60.1.71139.esMX.csv")),
+    ("frFR", resource!("ItemSparse.1.60.1.71139.frFR.csv")),
+    ("koKR", resource!("ItemSparse.1.60.1.71139.koKR.csv")),
+    ("ptBR", resource!("ItemSparse.1.60.1.71139.ptBR.csv")),
+    ("ruRU", resource!("ItemSparse.1.60.1.71139.ruRU.csv")),
+    ("zhCN", resource!("ItemSparse.1.60.1.71139.zhCN.csv")),
+    ("zhTW", resource!("ItemSparse.1.60.1.71139.zhTW.csv")),
 ];
 
-const QUEST_XP: &str = resource!("merge/resources/QuestXP.1.60.1.70862.csv");
+const QUEST_XP: &str = resource!("QuestXP.1.60.1.70862.csv");
 
 /// Per locale of [`ITEM_SPARSE`], item id -> name, read when the locale is first asked for.
 static ITEM_NAMES: [OnceLock<HashMap<i64, String>>; ITEM_SPARSE.len()] = [const { OnceLock::new() }; ITEM_SPARSE.len()];

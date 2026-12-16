@@ -1,13 +1,13 @@
 # corrections-extractor-rs: design
 
-The corrections extractor, in Rust. It reads every submission of the trace archive and writes
-`forever{Npc,Quest,Item,Object}Traces.lua`, `xpDB-traces.lua`,
-`lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`.
+The Rust extractor reads the trace archive and writes Questie corrections, translations and
+review files. [OUTPUT.md](OUTPUT.md) describes the files and the rules behind them.
 
-It was ported from the TypeScript tool in `tools/corrections-extractor`, which is deprecated, and
-writes what that tool writes as of the parity point named in [PARITY.md](PARITY.md). The rules
-change here from then on. A change that is meant to keep the output can still be checked by
-running both on the same sample and diffing what they write (`scripts/parity.sh`).
+When Rust became the primary extractor ([ADR 0007](../../docs/adr/0007-rust-extractor-is-primary.md)),
+its output matched the TypeScript version at `7f427da` apart from generation timestamps. The
+comparison covered a 1% sample and the files published from the whole archive in QuestieDB #316.
+New rules have since been added in Rust. For comments that refer to a TypeScript source file,
+use `git show 7f427da:tools/corrections-extractor/src/<path>`.
 
 ## Why a port, and what changes
 
@@ -57,8 +57,6 @@ crates/
   corrections/   The rest of the extraction: the fold (session order and dedupe), the merges
                  (one module per field, as the observers), finalize, Lua writers, lookups, CLI.
                  It names the modules of corrections-observe as its own.
-scripts/
-  parity.sh      Runs both tools on a sample and diffs their outputs.
 ```
 
 ## Pipeline
@@ -147,7 +145,7 @@ keep the names of their TS counterparts (`probes`, `correlate`, `guid`, `item_li
 
 A field with a custom merge has it in the module of the same name under
 `corrections/src/merge/<entity>/`, next to its tests. The two crates are the line between what
-is observed and what is made of it: the TypeScript tool draws it between `extract/observers/`
+is observed and what is made of it: the TypeScript tool drew it between `extract/observers/`
 and `extract/merge/`, and hashes the first to know when its stored observations are stale.
 
 Tests are ported from the `.test.ts` next to each observer, keeping their expectations. A test

@@ -74,10 +74,10 @@ would change the output without a test noticing.
 
 ## The layer that imitates JavaScript
 
-**What it fixes.** `crates/corrections` was ported to write byte for byte what the TypeScript tool writes, down to
-error texts, so it carries a layer that imitates JavaScript. Since the Rust extractor is the primary one
-([ADR 0007](../../docs/adr/0007-rust-extractor-is-primary.md)), an output may differ from the TypeScript tool's where
-the difference is understood, and the layer can go. Counted in November 2026:
+**What it fixes.** `crates/corrections` was ported to write byte for byte what the TypeScript tool wrote, down to
+error texts, so it carries a layer that imitates JavaScript. That tool is gone
+([ADR 0007](../../docs/adr/0007-rust-extractor-is-primary.md)): an output may change where the change is
+understood, and the layer can go. Counted in November 2026:
 - `js.rs` (196 lines, in `corrections-observe`): `js::number` (JS `Number()` on strings, 16 call sites), `js::trim`
   and `js::is_whitespace` (11), `js::round` (`Math.round`, 6), `js::to_fixed_4` (spawn dedupe keys, 2), V8's `hypot`
   (1), and `min`, `max`, `sign`, `string`, `format_number`, `is_integer`;
@@ -103,9 +103,9 @@ read by both pipelines, and relations' parity rests on them. The arena, lazy dec
 as they are ([HISTORY.md](HISTORY.md)).
 
 **What it costs.** Each item is checked against the output before it: the same values, or a difference that is
-understood and counted in the commit message. `scripts/parity.sh` compares bytes; it would first have to compare
-values (Lua modules line by line with timestamps masked, JSON by value, `meta.json`'s skipped and partial files by
-name and count, not by reason text). An item in `corrections` is checked on the whole archive with `--offline`. One
+understood and counted in the commit message. That needs a tool that compares two outputs by value (Lua modules
+line by line with timestamps masked, JSON by value, `meta.json`'s skipped and partial files by name and count, not
+by reason text); relations has one (`scripts/relations-compare.sh`). An item in `corrections` is checked on the whole archive with `--offline`. One
 in `corrections-observe` or `trace-data` gives the store another version, so the whole archive is read again.
 
 **When.** It was the next step of the plan the Rust tools were built by, and byte parity kept it out until now. It
@@ -113,16 +113,15 @@ has no date: nothing in it changes what the output means.
 
 ## Audits of what was observed
 
-**What it fixes.** The TypeScript tool keeps every observation in Parquet and writes `views.sql`, so "which sessions
-saw this spawn, and through which unit token" is one DuckDB query
-([docs/data-flow.md](../../docs/data-flow.md#querying-observations), ADR 0005). The Rust store holds bytes only the
+**What it fixes.** The TypeScript tool kept every observation in Parquet and wrote `views.sql`, so "which sessions
+saw this spawn, and through which unit token" was one DuckDB query (ADR 0005). The Rust store holds bytes only the
 tool reads, and the unit token of each `startedBy` and `finishedBy` observation (TypeScript `62cad93`) is not
 observed at all.
 
 **The idea.** One of:
 - write the observations a run made as JSON lines, which DuckDB reads directly (`read_json`), one file per run and
   no new dependency, and port the useful `views.sql` queries;
-- write Parquet as the TypeScript store does (the `arrow` and `parquet` crates are large);
+- write Parquet as the TypeScript store did (the `arrow` and `parquet` crates are large);
 - no audit output.
 
 The first was the recommendation when this was last discussed (November 2026). Observing the unit token changes
@@ -134,18 +133,13 @@ for one quest or NPC.
 
 ## One home for the extraction rules
 
-**What it fixes.** Two more copies of the rules are alive: the deprecated TypeScript extractor in
-`tools/corrections-extractor`, and an older copy of it in the Exporters repository, whose dump also spawns the
-TypeScript relations pipeline.
+**What it fixes.** An older copy of the TypeScript extractor is still alive in the Exporters repository, whose dump
+also spawns the TypeScript relations pipeline. The copy this repository held was removed in December 2026.
 
-**The idea.**
-- Exporters: point its dump at the Rust binaries, which read the same environment variables, or move the Rust tools
-  there.
-- `tools/corrections-extractor`: delete it once the first release was built from the Rust output. The DB2 exports
-  the Rust tool compiles in (`src/extract/resources/`, `src/extract/merge/resources/`) have to move first, and
-  `scripts/parity.sh` goes with it.
+**The idea.** Point Exporters' dump at the Rust binaries, which read the same environment variables, or move the
+Rust tools there.
 
-**When.** Exporters early: its copy drifts further with every rule that changes here.
+**When.** Early: that copy drifts further with every rule that changes here.
 
 ## Smaller things
 
