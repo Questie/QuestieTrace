@@ -24,9 +24,10 @@ pub struct ObservedSubmission {
 pub struct ObservedSession {
     /// None for a session that cannot be told from its copies.
     pub key: Option<SessionKey>,
-    /// The submission held this session earlier already: only the first copy is observed.
+    /// The submission held this session earlier already: only the first copy is folded, but every
+    /// copy is observed, as a later export may hold what the first does not (an unofficial id).
     pub repeated: bool,
-    /// None for a session that is not observed: not Forever, or repeated.
+    /// None for a session that is not observed: not Forever.
     pub staged: Option<StagedSession>,
 }
 
@@ -50,14 +51,10 @@ pub fn observe_submission(submission: Submission, inflater: &mut Inflater, arena
         for session in trace.sessions() {
             let key = session.key();
             let repeated = key.is_some_and(|key| !seen.insert(key));
-            let staged = if repeated {
-                None
-            } else {
-                observe_session(&session).map(|staged| StagedSession {
-                    contributor_id: contributor_id.clone(),
-                    ..staged
-                })
-            };
+            let staged = observe_session(&session).map(|staged| StagedSession {
+                contributor_id: contributor_id.clone(),
+                ..staged
+            });
             sessions.push(ObservedSession { key, repeated, staged });
         }
     }
