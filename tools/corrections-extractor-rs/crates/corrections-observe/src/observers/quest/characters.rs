@@ -6,14 +6,18 @@
 //! - Quest characters: the characters that saw a quest. A quest is only offered to, accepted,
 //!   carried or turned in by characters that may take it, so every sighting proves its race and
 //!   class allowed. entityId: the quest; once per quest and session.
-//! - Character levels: the characters played at each level, against which a race or class that
-//!   never saw a quest is told from one that may not take it. entityId: the character's level;
+//! - Character levels: the characters played at each level. Their classes together are every
+//!   class, and each race's share of them tells a race that never saw a quest from one that may
+//!   not take it (classes are only the ones seen). entityId: the character's level;
 //!   once per level the session's UnitLevel("player") stream had.
+//! - Quest professions: the professions and their skill of the characters that accepted a quest,
+//!   for questKeys.requiredSkill. Only acceptance proves a profession: a character can drop it
+//!   after accepting and still turn the quest in. entityId: the quest; once per quest and session.
 
-use super::required_races::quest_sightings;
+use super::required_races::{accepted_quest_id, quest_sightings};
 use crate::aggregate::Num;
 use crate::observation::{Confidence, Observation};
-use crate::probes::player_character_at;
+use crate::probes::{player_character_at, stream_value_at};
 use rustc_hash::FxHashSet;
 use trace_data::stream::{entry_t, entry_v, get_stream};
 use trace_data::{KeyRef, Session, Value};
@@ -55,6 +59,62 @@ pub fn observe_character_levels(session: &Session) -> Vec<Observation<CharacterV
         };
         seen.insert(level as i64);
         observations.push(Observation::new(level as i64, (Num(race_id), Num(class_id)), Confidence::High, t));
+    }
+    observations
+}
+
+/// The character's level and professions when it accepted a quest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfessionsValue {
+    /// `UnitLevel("player")`.
+    pub level: Num,
+    /// (skillLine, skill level) of each profession, in `GetProfessions` order.
+    pub skills: Vec<(Num, Num)>,
+}
+
+/// The professions of the character at `t` (`GetProfessions` and `GetProfessionInfo`, whose third
+/// value is the skill level and seventh the skill line); None when they were not sampled yet.
+fn professions_at(session: &Session, t: f64) -> Option<Vec<(Num, Num)>> {
+    let indices = stream_value_at(session, "GetProfessions", &[], t).filter(|value| value.is_table())?;
+    let count = indices.get("n").and_then(Value::as_num).unwrap_or(0.0) as usize;
+    let mut professions = Vec::new();
+    for position in 1..=count {
+        let Some(index) = indices.get(position as f64).and_then(Value::as_num) else {
+            continue;
+        };
+        let info = stream_value_at(session, "GetProfessionInfo", &[KeyRef::Num(index)], t).filter(|value| value.is_table())?;
+        let (Some(level), Some(skill_line)) = (info.get(3).and_then(Value::as_num), info.get(7).and_then(Value::as_num)) else {
+            return None;
+        };
+        professions.push((Num(skill_line), Num(level)));
+    }
+    Some(professions)
+}
+
+/// The character's professions whenever it accepted a quest, once per quest.
+pub fn observe_quest_professions(session: &Session) -> Vec<Observation<ProfessionsValue>> {
+    let mut observations = Vec::new();
+    let mut seen: FxHashSet<Num> = FxHashSet::default();
+    for event in session.events() {
+        if !event.is("QUEST_ACCEPTED") {
+            continue;
+        }
+        let Some(quest_id) = accepted_quest_id(event.args()) else { continue };
+        if seen.contains(&Num(quest_id)) {
+            continue;
+        }
+        let t = event.t();
+        let level = stream_value_at(session, "UnitLevel", &[KeyRef::Str("player")], t).and_then(Value::as_num);
+        let (Some(level), Some(skills)) = (level.filter(|&level| level > 0.0), professions_at(session, t)) else {
+            continue;
+        };
+        seen.insert(Num(quest_id));
+        observations.push(Observation::new(
+            quest_id as i64,
+            ProfessionsValue { level: Num(level), skills },
+            Confidence::High,
+            t,
+        ));
     }
     observations
 }
@@ -114,6 +174,53 @@ mod tests {
             ids(with_session(&session_json(functions, vec![]), observe_character_levels)),
             [(11, (5.0, 2.0)), (12, (5.0, 2.0)), (13, (5.0, 2.0))]
         );
+    }
+
+    fn leatherworker() -> Json {
+        json!({
+            "UnitLevel": { "player": stream([(0.0, json!(30))]) },
+            "GetProfessions": stream([(0.0, json!({ "n": 5, "1": 3, "4": 5 }))]),
+            "GetProfessionInfo": {
+                "3": stream([(0.0, json!({ "n": 10, "1": "Leatherworking", "3": 226, "4": 300, "7": 165 }))]),
+                "5": stream([(0.0, json!({ "n": 10, "1": "Fishing", "3": 12, "4": 75, "7": 356 }))])}})
+    }
+
+    /// (quest, character level, (skill line, skill) of each profession).
+    type Accepted = (i64, f64, Vec<(f64, f64)>);
+
+    fn professions(session: &Json) -> Vec<Accepted> {
+        with_session(session, |s| {
+            observe_quest_professions(s)
+                .into_iter()
+                .map(|obs| {
+                    let skills = obs.value.skills.iter().map(|(line, level)| (line.0, level.0)).collect();
+                    (obs.entity_id, obs.value.level.0, skills)
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn records_the_professions_of_the_character_once_for_every_quest_it_accepted() {
+        let accepted = |t| event(t, "QUEST_ACCEPTED", packed(&[json!(90854)]));
+        let session = session_json(leatherworker(), vec![accepted(5.0), accepted(9.0)]);
+        assert_eq!(professions(&session), [(90854, 30.0, vec![(165.0, 226.0), (356.0, 12.0)])]);
+    }
+
+    #[test]
+    fn records_no_professions_of_quests_only_seen_and_not_accepted() {
+        let functions = with(leatherworker(), json!({ "QuestLog": stream([(4.0, json!([90854]))]) }));
+        assert_eq!(professions(&session_json(functions, vec![])), []);
+    }
+
+    #[test]
+    fn records_a_character_without_professions_and_none_before_they_were_sampled() {
+        let functions = json!({
+            "UnitLevel": { "player": stream([(0.0, json!(12))]) },
+            "GetProfessions": stream([(3.0, json!({ "n": 5 }))])});
+        let accepted = |t, quest| event(t, "QUEST_ACCEPTED", packed(&[json!(quest)]));
+        let session = session_json(functions, vec![accepted(1.0, 1), accepted(5.0, 2)]);
+        assert_eq!(professions(&session), [(2, 12.0, vec![])]);
     }
 
     #[test]

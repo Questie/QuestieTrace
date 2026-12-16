@@ -92,108 +92,24 @@ pub(crate) fn best_coordinates_by_zone<'o>(spawns: impl Iterator<Item = &'o Spaw
     by_zone
 }
 
-/// Max distance (Questie 0-100 map units) from a cluster's centroid. Covers the spread of
-/// recording the player's position within interaction range.
-const SPAWN_CLUSTER_THRESHOLD: f64 = 0.5;
+/// A cluster must be seen in at least this share of the sessions that saw the NPC, which drops
+/// stray points from players passing by. Once 20 sessions saw it, single-session
+/// clusters are dropped too. The strongest cluster is always kept, so NPCs seen only a few times
+/// keep all their spawns.
+const MIN_CLUSTER_SESSION_SHARE: f64 = 0.0025;
+const MIN_SESSIONS_TO_DROP_SINGLE_SESSION_CLUSTERS: usize = 20;
 
-/// Capital city maps are small, so the same interaction range covers more map units.
-const CAPITAL_CITY_CLUSTER_THRESHOLD: f64 = 1.0;
-
-/// Stormwind, Ironforge, Darnassus, Orgrimmar, Thunder Bluff, Undercity.
-const CAPITAL_CITY_ZONE_IDS: [f64; 6] = [1519.0, 1537.0, 1657.0, 1637.0, 1638.0, 1497.0];
-
-/// Tolerance for floating point comparisons.
-pub(crate) const CLUSTER_EPSILON: f64 = 1e-9;
-
-/// The clustering radius in a zone.
-pub(crate) fn cluster_threshold(zone_id: f64) -> f64 {
-    if CAPITAL_CITY_ZONE_IDS.contains(&zone_id) {
-        CAPITAL_CITY_CLUSTER_THRESHOLD
+/// The sessions a cluster must be seen in to be kept: a share of the sessions that saw the
+/// entity, which drops stray points from players passing by. Once 20 sessions saw it,
+/// single-session clusters are dropped too. The strongest cluster (`strongest` sessions) is always
+/// kept, so entities seen only a few times keep all their spawns.
+pub(crate) fn min_cluster_sessions(entity_sessions: usize, strongest: usize) -> f64 {
+    let single_session_floor = if entity_sessions >= MIN_SESSIONS_TO_DROP_SINGLE_SESSION_CLUSTERS {
+        2.0
     } else {
-        SPAWN_CLUSTER_THRESHOLD
-    }
-}
-
-/// A cluster of nearby coordinates. The sums are kept as TS accumulates them: a centroid
-/// recomputed from the members could differ in the last bit.
-pub(crate) struct CoordCluster {
-    pub members: Vec<[f64; 2]>,
-    count: usize,
-    sum_x: f64,
-    sum_y: f64,
-}
-
-impl CoordCluster {
-    pub fn centroid(&self) -> [f64; 2] {
-        [self.sum_x / self.count as f64, self.sum_y / self.count as f64]
-    }
-}
-
-/// Clusters nearby coordinates. A point joins the nearest cluster whose centroid is within
-/// `threshold`, which avoids chaining a line of points (a patrol) into one cluster.
-pub(crate) fn cluster_coordinates(coords: &[[f64; 2]], threshold: f64) -> Vec<CoordCluster> {
-    // Sorted first for a consistent clustering order.
-    let mut coords = coords.to_vec();
-    coords.sort_by(compare_coords);
-
-    let mut clusters: Vec<CoordCluster> = Vec::new();
-    for [x, y] in coords {
-        let mut nearest = None;
-        let mut nearest_dist = f64::INFINITY;
-        for (index, cluster) in clusters.iter().enumerate() {
-            let [cx, cy] = cluster.centroid();
-            let (dx, dy) = (x - cx, y - cy);
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < nearest_dist {
-                nearest_dist = dist;
-                nearest = Some(index);
-            }
-        }
-        match nearest {
-            Some(index) if nearest_dist <= threshold + CLUSTER_EPSILON => {
-                let cluster = &mut clusters[index];
-                cluster.members.push([x, y]);
-                cluster.count += 1;
-                cluster.sum_x += x;
-                cluster.sum_y += y;
-            }
-            _ => clusters.push(CoordCluster {
-                members: vec![[x, y]],
-                count: 1,
-                sum_x: x,
-                sum_y: y,
-            }),
-        }
-    }
-
-    merge_close_clusters(&mut clusters, threshold);
-    clusters
-}
-
-/// Greedy clustering can leave two clusters whose centroids are closer than the threshold.
-/// Merges the first such pair until none is left.
-fn merge_close_clusters(clusters: &mut Vec<CoordCluster>, threshold: f64) {
-    while let Some((i, j)) = first_close_pair(clusters, threshold) {
-        let b = clusters.remove(j);
-        let a = &mut clusters[i];
-        a.members.extend(b.members);
-        a.count += b.count;
-        a.sum_x += b.sum_x;
-        a.sum_y += b.sum_y;
-    }
-}
-
-fn first_close_pair(clusters: &[CoordCluster], threshold: f64) -> Option<(usize, usize)> {
-    for i in 0..clusters.len() {
-        for j in i + 1..clusters.len() {
-            let ([ax, ay], [bx, by]) = (clusters[i].centroid(), clusters[j].centroid());
-            let (dx, dy) = (ax - bx, ay - by);
-            if (dx * dx + dy * dy).sqrt() <= threshold + CLUSTER_EPSILON {
-                return Some((i, j));
-            }
-        }
-    }
-    None
+        1.0
+    };
+    (strongest as f64).min((entity_sessions as f64 * MIN_CLUSTER_SESSION_SHARE).max(single_session_floor))
 }
 
 /// `Math.round(value * 100) / 100`: spawn coordinates have 2 decimals.

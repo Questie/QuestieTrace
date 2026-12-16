@@ -6,7 +6,7 @@ use crate::js::{self, format_number};
 use crate::observation::{Localized, Observation};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
-use crate::observers::quest::characters::CharacterValue;
+use crate::observers::quest::characters::{CharacterValue, ProfessionsValue};
 use crate::observers::quest::finished_by::FinishedByFinisher;
 use crate::observers::quest::objectives::ObjectiveSlot;
 use crate::observers::quest::objectives_text::QuestObjectivesTextValue;
@@ -21,9 +21,10 @@ use crate::probes::{session_server_time, Faction};
 use std::hash::Hash;
 use trace_data::{Session, Value};
 
-/// The highest ids Classic knows per entity. The corrections only export ids above them, so npc,
-/// item and object observations at or below them are dropped right away. Quest XP and the
-/// lookups are exported for every id.
+/// The highest ids Classic knows per entity. The corrections export most fields only for ids
+/// above them, so those npc, item and object observations at or below them are dropped right
+/// away. Names, quest objectives texts and reputation rewards, quest XP and the lookups are
+/// exported for every id.
 #[derive(Clone, Copy, Debug)]
 pub struct MaxIds {
     pub npc: i64,
@@ -91,6 +92,7 @@ pub struct StagedSession {
     // Fields with a custom merge.
     pub quest_characters: Vec<Observation<CharacterValue>>,
     pub character_levels: Vec<Observation<CharacterValue>>,
+    pub quest_professions: Vec<Observation<ProfessionsValue>>,
     pub required_level: Vec<Observation<f64>>,
     pub objectives: Vec<Observation<Vec<ObjectiveSlot>>>,
     pub trigger_end: Vec<Observation<QuestTriggerEndValue>>,
@@ -126,7 +128,7 @@ pub struct StagedLookups {
 /// Lookups are translations: enUS names already go into forever*Traces.lua.
 pub const SKIPPED_LOCALE: &str = "enUS";
 
-/// Entities at or below `max_id` are never exported: their observations are dropped right away.
+/// For fields exported only for new entities: observations at or below `max_id` are dropped right away.
 fn above<T>(observations: Vec<Observation<T>>, max_id: i64) -> Vec<Observation<T>> {
     observations.into_iter().filter(|obs| obs.entity_id > max_id).collect()
 }
@@ -158,6 +160,7 @@ pub fn observe_session(session: &Session) -> Option<StagedSession> {
         object_name: SessionScalars::new(object::name::observe(session)),
         quest_characters: quest::characters::observe_quest_characters(session),
         character_levels: quest::characters::observe_character_levels(session),
+        quest_professions: quest::characters::observe_quest_professions(session),
         required_level: quest::required_level::observe(session),
         objectives: quest::objectives::per_session(quest::objectives::observe(session)),
         trigger_end: quest::trigger_end::observe(session),

@@ -18,6 +18,7 @@ use crate::merge::object::spawns as object_spawns;
 use crate::merge::quest::character_requirements::{merge_character_requirements, CharacterCounts, CharacterRequirements};
 use crate::merge::quest::characters::CharacterTally;
 use crate::merge::quest::faction_split::{givers_by_faction, is_faction_split, FactionValues, SessionFactions};
+use crate::merge::quest::required_skill::RequiredSkill;
 use crate::merge::quest::turn_in_poi::{turn_in_poi_spawn, TurnInSpawn};
 use crate::merge::quest::{finished_by, objectives, quest_xp, reputation_reward, required_level, started_by, trigger_end};
 use crate::merge::resources::item_name_for;
@@ -80,9 +81,24 @@ impl Records {
         }
     }
 
+    /// Entities at or below `max_id` keep only the fields Forever changes on Classic data too.
     fn below_max_dropped(self, max_id: i64) -> IndexMap<i64, Record> {
-        self.0.into_iter().filter(|(id, _)| *id > max_id).collect()
+        self.0
+            .into_iter()
+            .filter_map(|(id, record)| {
+                let record = if id > max_id { record } else { classic_fields(record) };
+                (!record.is_empty()).then_some((id, record))
+            })
+            .collect()
     }
+}
+
+/// Fields exported for entities Classic already knows as well: Forever renamed and reworded
+/// some of them.
+const CLASSIC_FIELDS: [&str; 3] = ["name", "objectivesText", "reputationReward"];
+
+fn classic_fields(record: Record) -> Record {
+    record.into_iter().filter(|(field, _)| CLASSIC_FIELDS.contains(&field.as_str())).collect()
 }
 
 fn ids(values: &[i64]) -> Js {
@@ -406,6 +422,58 @@ fn kill_credit_review(quests: &[(i64, Record)], objectives: &IndexMap<i64, objec
     serde_json::to_string_pretty(&entries).expect("the review is JSON-representable")
 }
 
+/// requiredSkill-review.json: per exported requiredSkill, what decided it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequiredSkillReviewEntry {
+    quest_id: i64,
+    #[serde(serialize_with = "js_number")]
+    skill_line: f64,
+    #[serde(serialize_with = "js_number")]
+    skill: f64,
+    acceptances: usize,
+    contributors: usize,
+    expected_without: f64,
+    levels: Vec<LevelShareEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LevelShareEntry {
+    level: i64,
+    acceptances: usize,
+    share_with: f64,
+}
+
+/// The review of the requiredSkill of `quests` (`JSON.stringify(entries, null, 2)`).
+fn required_skill_review(quests: &[(i64, Record)], required_skill: &IndexMap<i64, RequiredSkill>) -> String {
+    let entries: Vec<RequiredSkillReviewEntry> = quests
+        .iter()
+        .filter(|(_, record)| record.iter().any(|(field, _)| field == "requiredSkill"))
+        .filter_map(|&(quest_id, _)| {
+            let required = required_skill.get(&quest_id)?;
+            Some(RequiredSkillReviewEntry {
+                quest_id,
+                skill_line: required.skill_line,
+                skill: required.skill,
+                acceptances: required.acceptances,
+                contributors: required.contributors,
+                expected_without: required.expected_without,
+                levels: required
+                    .levels
+                    .iter()
+                    .map(|share| LevelShareEntry {
+                        level: share.level,
+                        acceptances: share.acceptances,
+                        share_with: share.share_with,
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&entries).expect("the review is JSON-representable")
+}
+
 /// A quest's starters or finishers as exported: creatures and objects (starters also items).
 struct Relation {
     creatures: Vec<i64>,
@@ -457,8 +525,8 @@ fn invert_quest_relations(exported: &IndexMap<i64, (Option<Relation>, Option<Rel
     (npcs, objects)
 }
 
-/// A record per entity above `max_id`, plus the quest relations of every entity: quests always
-/// resolve their starters and finishers, even those below MAX_IDS.
+/// A record per entity (only its Classic fields at or below `max_id`), plus the quest relations
+/// of every entity: quests always resolve their starters and finishers, even those below MAX_IDS.
 fn with_quest_relations(records: Records, relations: &IndexMap<i64, QuestRelations>, max_id: i64) -> Vec<(i64, Record)> {
     let mut merged = records.below_max_dropped(max_id);
     for (&id, relation) in relations {
@@ -477,7 +545,9 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         generated_at,
     };
 
-    let zone_or_sort = acc.zone_or_sort.aggregate();
+    // Blizzard moves quests to other zones (Loch Modan took over some of Dun Morogh's in November
+    // 2026): the newest zone wins.
+    let zone_or_sort = acc.zone_or_sort.aggregate_newest();
     // For the quests above the Classic maximum, the faction each session saw it as: their starters
     // and finishers are merged once per faction too, for the Dynamic Corrections. Quests known from
     // Classic already have their faction corrections in QuestieDB.
@@ -524,7 +594,8 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     })?);
     let started_by = only_defined(started_by);
     let friendly_to_faction = acc.npc_friendly_to_faction.finish()?.merge(friendly_to_faction::merge)?;
-    let character_requirements = merge_all_character_requirements(&acc.quest_characters, &acc.character_levels);
+    let mut required_skill = acc.quest_professions.required_skills();
+    let character_requirements = merge_all_character_requirements(&acc.quest_characters, &acc.character_levels, &mut required_skill);
     let required_races: IndexMap<i64, f64> = character_requirements
         .iter()
         .filter_map(|(&id, value)| Some((id, value.required_races?)))
@@ -643,12 +714,14 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     quests.field("startedBy", &started_by, started_by_js);
     quests.field("requiredRaces", &required_races, |mask| Js::Num(*mask));
     quests.field("requiredClasses", &required_classes, |mask| Js::Num(*mask));
+    quests.field("requiredSkill", &required_skill, |required| Js::nums([required.skill_line, required.skill]));
     quests.field("finishedBy", &finished_by, finished_by_js);
+    let server_time = |session| sessions.server_time(session);
     let (reputation_reward, reputation_reward_factions) = unzip(acc.reputation_reward.finish()?.merge(|observations| {
         let new_quest = observations[0].entity_id > max.quest;
         (
-            reputation_reward::merge(observations),
-            new_quest.then(|| reputation_reward::merge_by_faction(observations)),
+            reputation_reward::merge(observations, &server_time),
+            new_quest.then(|| reputation_reward::merge_by_faction(observations, &server_time)),
         )
     })?);
     quests.field("reputationReward", &only_defined(reputation_reward), reputation_reward_js);
@@ -741,8 +814,9 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
     // Nothing of an ignored object is exported: TS emit/object.ts leaves it out of every field.
     objects.0 = without_ignored_entities(objects.0, &IGNORED_OBJECT_IDS);
 
-    // Quests below MAX_IDS are already known to Questie, but may be started or finished by new
-    // npcs/objects: those relations are exported on the quest, and below on the entity.
+    // Quests below MAX_IDS are already known to Questie: they keep only their name, objectives text
+    // and reputation reward, but may be started or finished by new npcs/objects: those relations
+    // are exported on the quest, and below on the entity.
     let mut exported_quests: Vec<(i64, Record)> = Vec::new();
     let mut exported_relations: IndexMap<i64, (Option<Relation>, Option<Relation>)> = IndexMap::new();
     for (id, record) in quests.0 {
@@ -759,11 +833,14 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
             });
             (record, starts, ends)
         } else {
-            relations_to_new_entities(
+            let (relations, starts, ends) = relations_to_new_entities(
                 starters.map(|v| (&v.creatures, &v.objects)),
                 finishers.map(|v| (&v.creatures, &v.objects)),
                 &max,
-            )
+            );
+            let mut record = classic_fields(record);
+            record.extend(relations);
+            (record, starts, ends)
         };
         if !record.is_empty() {
             exported_quests.push((id, record));
@@ -837,6 +914,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
                 ),
             ),
             ("killCredit-review.json", kill_credit_review(&static_quests, &quest_objectives)),
+            ("requiredSkill-review.json", required_skill_review(&static_quests, &required_skill)),
         ],
         lookups,
         items_missing_from_csv,
@@ -887,12 +965,35 @@ fn played_counts(character_levels: &CharacterTally) -> CharacterCounts {
 }
 
 /// index.ts `mergeAllCharacterRequirements`: requiredRaces and requiredClasses of every quest the
-/// characters of the sessions saw, counted by their distinct contributors.
-fn merge_all_character_requirements(quest_characters: &CharacterTally, character_levels: &CharacterTally) -> IndexMap<i64, CharacterRequirements> {
+/// characters of the sessions saw, counted by their distinct contributors. Quests that need a
+/// profession (`required_skill`) are open to every class and to the races of the factions seen,
+/// unless a single class took them: no quest needs both, and a class often takes up the same
+/// profession, so the profession is dropped from `required_skill`. Characters of several classes
+/// are no such sign: some classes rarely take up a profession.
+fn merge_all_character_requirements(
+    quest_characters: &CharacterTally,
+    character_levels: &CharacterTally,
+    required_skill: &mut IndexMap<i64, RequiredSkill>,
+) -> IndexMap<i64, CharacterRequirements> {
     let played = played_counts(character_levels);
     quest_characters
         .counts()
-        .map(|(quest_id, sightings)| (quest_id, merge_character_requirements(&sightings, &played)))
+        .map(|(quest_id, sightings)| {
+            let by_class = merge_character_requirements(&sightings, &played, false);
+            // Counted, not read off the mask: one that every class played took reads every class.
+            let mut classes = sightings.iter().filter(|&(_, &count)| count > 0).map(|(&(_, class_id), _)| class_id);
+            let one_class = classes.next().is_some_and(|first| classes.all(|class_id| class_id == first));
+            if one_class {
+                required_skill.shift_remove(&quest_id);
+            }
+            let profession = required_skill.contains_key(&quest_id);
+            let requirements = if profession {
+                merge_character_requirements(&sightings, &played, true)
+            } else {
+                by_class
+            };
+            (quest_id, requirements)
+        })
         .collect()
 }
 
@@ -1010,6 +1111,7 @@ mod tests {
     use crate::observe::StagedSession;
     use crate::observers::item::npc_drops::NpcDrop;
     use crate::observers::item::object_drops::ObjectDrop;
+    use crate::observers::quest::characters::ProfessionsValue;
     use crate::observers::quest::finished_by::FinishedByFinisher;
     use crate::observers::quest::objectives::{per_session, ObjectiveKind, ObjectiveMatch, ObjectiveSlot};
     use crate::observers::quest::reputation_reward::ReputationTurnInValue;
@@ -1166,8 +1268,8 @@ mod tests {
         let bundle = finalized(sessions);
         let finisher = record(module(&bundle, "foreverNpcTraces.lua"), 20003).expect("the finisher's record");
         let spawns = finisher.lines().find(|line| line.contains("[npcKeys.spawns]")).expect("spawns");
-        assert!(spawns.contains("[1519]={{45.5,60.25}}"), "{finisher}");
-        assert!(!spawns.contains("[12]="), "{finisher}");
+        assert!(spawns.contains("[zoneIDs.STORMWIND_CITY]={{45.5,60.25}}"), "{finisher}");
+        assert!(!spawns.contains("[zoneIDs.ELWYNN_FOREST]="), "{finisher}");
     }
 
     #[test]
@@ -1182,6 +1284,8 @@ mod tests {
             value: None,
             index: 0,
             progress: true,
+            tied: false,
+            unshared: false,
         };
         let mut session = credit_session(1.0, vec![]);
         session.objectives = per_session(vec![obs(QUEST, vec![rejected])]);
@@ -1193,7 +1297,7 @@ mod tests {
     // describe("kill credit objectives")
 
     /// The bundle after 8 contributors' "Lost One slain" objective of quest 93429 progressed with
-    /// NPC 759, 6 with 760 and one with 757.
+    /// NPC 759, 6 with 760 and one with 757, where another NPC scored as high.
     fn lost_ones_progressed() -> Bundle {
         lost_ones_progressed_by(|i| format!("h{i}"))
     }
@@ -1201,6 +1305,7 @@ mod tests {
     /// As [`lost_ones_progressed`], the sessions of NPC 759 by the contributors `hunter_key` names.
     fn lost_ones_progressed_by(hunter_key: impl Fn(usize) -> String) -> Bundle {
         let progressed = |key: String, id: f64, name: &str| {
+            let tied = id == 757.0;
             let lost_one = ObjectiveMatch {
                 kind: ObjectiveKind::Monster,
                 name: name.into(),
@@ -1209,6 +1314,8 @@ mod tests {
                 value: None,
                 index: 0,
                 progress: true,
+                tied,
+                unshared: false,
             };
             StagedSession {
                 contributor_id: Some(key),
@@ -1236,7 +1343,7 @@ mod tests {
 
     #[test]
     fn counts_the_sessions_of_one_contributor_once_for_a_kill_credit() {
-        // One contributor's 8 sessions with 759 are under a quarter of 760's 6 contributors.
+        // One contributor's 8 sessions with 759 are too few for a kill credit beside 760.
         let quests = module(&lost_ones_progressed_by(|_| "hunter".into()), "foreverQuestTraces.lua").to_owned();
         assert!(quests.contains("[questKeys.objectives] = {{{760}}},"), "{quests}");
     }
@@ -1292,6 +1399,8 @@ mod tests {
                     value: None,
                     index: 0,
                     progress: true,
+                    tied: false,
+                    unshared: false,
                 };
                 StagedSession {
                     objective_count: SessionScalars::new(vec![obs(QUEST, Num(1.0))]),
@@ -1364,6 +1473,122 @@ mod tests {
             quests.contains("[questKeys.requiredRaces] = raceIDs.ALL_HORDE,\n            [questKeys.requiredClasses] = classIDs.PALADIN,"),
             "{quests}"
         );
+    }
+
+    #[test]
+    fn requires_no_profession_for_a_quest_only_one_class_took_also_when_only_that_class_was_played() {
+        let professions = |line: f64, skill: f64| {
+            let skills = vec![(Num(line), Num(skill))];
+            vec![obs(QUEST, ProfessionsValue { level: Num(10.0), skills })]
+        };
+        let sessions: Vec<StagedSession> = (0..40)
+            .map(|i| StagedSession {
+                contributor_id: Some(format!("c{i}")),
+                quest_professions: if i < 20 {
+                    professions(165.0, 226.0 + i as f64)
+                } else {
+                    vec![obs(
+                        QUEST + 1,
+                        ProfessionsValue {
+                            level: Num(10.0),
+                            skills: vec![],
+                        },
+                    )]
+                },
+                ..character(UNDEAD, WARRIOR, Some(QUEST))
+            })
+            .collect();
+        let bundle = finalized(sessions);
+        let quest = record(module(&bundle, "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        // Every class played took it, so the mask still reads every class.
+        assert!(quest.contains("[questKeys.requiredClasses] = classIDs.NONE,"), "{quest}");
+        assert!(!quest.contains("requiredSkill"), "{quest}");
+        assert!(!module(&bundle, "requiredSkill-review.json").contains("\"skillLine\": 165"));
+    }
+
+    #[test]
+    fn exports_the_class_and_no_profession_for_a_quest_only_one_class_took() {
+        // 84124 Legacy of Valor: every warrior that took it mined, as many warriors do.
+        let mining = vec![(Num(186.0), Num(155.0))];
+        let mut sessions: Vec<StagedSession> = (0..40)
+            .map(|i| StagedSession {
+                contributor_id: Some(format!("w{i}")),
+                quest_professions: vec![obs(
+                    QUEST,
+                    ProfessionsValue {
+                        level: Num(10.0),
+                        skills: mining.clone(),
+                    },
+                )],
+                ..character(UNDEAD, WARRIOR, Some(QUEST))
+            })
+            .collect();
+        sessions.extend((0..40).map(|i| StagedSession {
+            contributor_id: Some(format!("o{i}")),
+            quest_professions: vec![obs(
+                QUEST + 1,
+                ProfessionsValue {
+                    level: Num(10.0),
+                    skills: vec![],
+                },
+            )],
+            ..character(UNDEAD, [PALADIN, MAGE][i % 2], Some(QUEST + 1))
+        }));
+        let bundle = finalized(sessions);
+        let quest = record(module(&bundle, "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(quest.contains("[questKeys.requiredClasses] = classIDs.WARRIOR,"), "{quest}");
+        assert!(!quest.contains("requiredSkill"), "{quest}");
+        assert!(!module(&bundle, "requiredSkill-review.json").contains(&QUEST.to_string()));
+    }
+
+    #[test]
+    fn keeps_the_profession_of_a_quest_several_classes_but_not_every_one_took() {
+        // 90854 Leather for Inclement Weather: no paladin took up leatherworking.
+        let leatherworking = vec![(Num(165.0), Num(226.0))];
+        let mut sessions: Vec<StagedSession> = (0..40)
+            .map(|i| StagedSession {
+                contributor_id: Some(format!("l{i}")),
+                quest_professions: vec![obs(
+                    QUEST,
+                    ProfessionsValue {
+                        level: Num(10.0),
+                        skills: leatherworking.clone(),
+                    },
+                )],
+                ..character(UNDEAD, [WARRIOR, MAGE][i % 2], Some(QUEST))
+            })
+            .collect();
+        sessions.extend((0..60).map(|i| StagedSession {
+            contributor_id: Some(format!("o{i}")),
+            quest_professions: vec![obs(
+                QUEST + 1,
+                ProfessionsValue {
+                    level: Num(10.0),
+                    skills: vec![],
+                },
+            )],
+            ..character(UNDEAD, [WARRIOR, PALADIN, MAGE][i % 3], Some(QUEST + 1))
+        }));
+        let quest = record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(quest.contains("[questKeys.requiredClasses] = classIDs.NONE,"), "{quest}");
+        assert!(quest.contains("[questKeys.requiredSkill] = {165,225},"), "{quest}");
+    }
+
+    #[test]
+    fn exports_the_newest_zone_of_a_quest_blizzard_moved() {
+        // 414 moved from Dun Morogh (1) to Loch Modan (38) in November 2026; the old zone was seen
+        // in more sessions.
+        let zones = [(1.0, 1000.0), (1.0, 1001.0), (1.0, 1002.0), (38.0, 2000.0), (38.0, 2001.0)];
+        let sessions = zones
+            .iter()
+            .map(|&(zone, server_time)| StagedSession {
+                server_time: Some(server_time),
+                zone_or_sort: SessionScalars::new(vec![obs(QUEST, Num(zone))]),
+                ..StagedSession::default()
+            })
+            .collect();
+        let quest = record(module(&finalized(sessions), "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(quest.contains("[questKeys.zoneOrSort] = zoneIDs.LOCH_MODAN,"), "{quest}");
     }
 
     #[test]
@@ -1601,7 +1826,7 @@ mod tests {
         }));
         let object = record(module(&bundle, "foreverObjectTraces.lua"), OBJECT).expect("the object's record");
         assert!(
-            object.contains("[objectKeys.spawns] = {[40]={{30.01,86.02}}}") && !object.contains("objectKeys.name"),
+            object.contains("[objectKeys.spawns] = {[zoneIDs.WESTFALL]={{30.01,86.02}}}") && !object.contains("objectKeys.name"),
             "{object}"
         );
     }
@@ -1787,9 +2012,13 @@ mod tests {
     }
 
     fn writ_turned_in(alliance: (i64, f64), horde: (i64, f64), quest: i64) -> Bundle {
+        finalized(writ_turned_in_sessions(alliance, horde, quest))
+    }
+
+    fn writ_turned_in_sessions(alliance: (i64, f64), horde: (i64, f64), quest: i64) -> Vec<StagedSession> {
         let mut sessions = turn_ins(Faction::Alliance, alliance.0, alliance.1, quest);
         sessions.extend(turn_ins(Faction::Horde, horde.0, horde.1, quest));
-        finalized(sessions)
+        sessions
     }
 
     #[test]
@@ -1920,7 +2149,7 @@ mod tests {
         let bundle = finalized(finisher_sessions(FinishedByFinisher::Creature(256386), MIN_GIVER_SESSIONS));
         let npcs = module(&bundle, "foreverNpcTraces.lua");
 
-        assert!(npcs.contains("[npcKeys.spawns] = {[12]={{43.79,65.9}}}"), "{npcs}");
+        assert!(npcs.contains("[npcKeys.spawns] = {[zoneIDs.ELWYNN_FOREST]={{43.79,65.9}}}"), "{npcs}");
     }
 
     #[test]
@@ -1981,5 +2210,46 @@ mod tests {
     fn exports_no_dynamic_corrections_of_quests_known_from_classic() {
         let bundle = writ_turned_in((256390, 2566.0), (256386, 2587.0), 1393);
         assert!(!module(&bundle, "foreverQuestDynamicTraces.lua").contains("[1393] = {"));
+    }
+
+    #[test]
+    fn exports_names_objectives_texts_and_reputation_rewards_of_entities_known_from_classic() {
+        let spawn = SpawnObservation {
+            zone_id: 40.0,
+            x: 30.01,
+            y: 86.02,
+            token: SpawnToken::Target,
+        };
+        let mut sessions = writ_turned_in_sessions((256390, 2566.0), (256390, 2566.0), 1393);
+        sessions.push(StagedSession {
+            quest_name: SessionScalars::new(vec![obs(1393, "Renamed Quest".to_owned())]),
+            quest_level: SessionScalars::new(vec![obs(1393, Num(30.0))]),
+            objectives_text: SessionScalars::new(vec![obs(1393, vec!["Reworded.".to_owned()])]),
+            npc_name: SessionScalars::new(vec![obs(299, "Renamed Npc".to_owned())]),
+            npc_level: vec![obs(299, 5.0)],
+            npc_spawns: vec![obs(299, spawn)],
+            item_name: SessionScalars::new(vec![obs(25000, "Renamed Item".to_owned())]),
+            npc_drops: vec![obs(25000, NpcDrop { npc_id: 20000 })],
+            object_name: SessionScalars::new(vec![obs(1000, "Renamed Object".to_owned())]),
+            object_spawns: vec![obs(1000, spawn)],
+            ..StagedSession::default()
+        });
+        let bundle = finalized(sessions);
+
+        let quest = record(module(&bundle, "foreverQuestTraces.lua"), 1393).expect("the quest's record");
+        assert!(quest.contains("[questKeys.name] = \"Renamed Quest\","), "{quest}");
+        assert!(quest.contains("[questKeys.objectivesText] = {\"Reworded.\"},"), "{quest}");
+        assert!(quest.contains("[questKeys.reputationReward] = {{2566,75}},"), "{quest}");
+        assert!(quest.contains("[questKeys.finishedBy_add] = {{256390}},"), "{quest}");
+        assert!(!quest.contains("questLevel"), "{quest}");
+        let npc = record(module(&bundle, "foreverNpcTraces.lua"), 299).expect("the npc's record");
+        assert!(npc.contains("[npcKeys.name] = \"Renamed Npc\""), "{npc}");
+        assert!(!npc.contains("Level") && !npc.contains("spawns"), "{npc}");
+        let item = record(module(&bundle, "foreverItemTraces.lua"), 25000).expect("the item's record");
+        assert!(item.contains("[itemKeys.name] ="), "{item}");
+        assert!(!item.contains("Drops"), "{item}");
+        let object = record(module(&bundle, "foreverObjectTraces.lua"), 1000).expect("the object's record");
+        assert!(object.contains("[objectKeys.name] = \"Renamed Object\""), "{object}");
+        assert!(!object.contains("spawns"), "{object}");
     }
 }

@@ -6,6 +6,7 @@
 use crate::aggregate::{Num, SessionScalars};
 use crate::memory::FieldMemory;
 use crate::merge::quest::characters::CharacterTally;
+use crate::merge::quest::required_skill::ProfessionTally;
 use crate::merge::scalars::ScalarSummary;
 use crate::merge::sessions::{ContributorId, Sessions};
 use crate::observation::{Localized, Observation, SessionId};
@@ -43,6 +44,7 @@ pub struct Accumulator {
     pub object_name: ScalarSummary<String>,
     pub quest_characters: CharacterTally,
     pub character_levels: CharacterTally,
+    pub quest_professions: ProfessionTally,
     /// Contributors by their pseudonymous id, and the number of contributors so far, sessions
     /// without one included.
     contributors: FxHashMap<String, ContributorId>,
@@ -125,6 +127,7 @@ impl Accumulator {
             object_name: ScalarSummary::default(),
             quest_characters: CharacterTally::default(),
             character_levels: CharacterTally::default(),
+            quest_professions: ProfessionTally::default(),
             contributors: FxHashMap::default(),
             contributor_count: 0,
             required_level: ObservationLog::create(dir, "requiredLevel", segment_bytes)?,
@@ -182,6 +185,7 @@ impl Accumulator {
             object_name,
             quest_characters,
             character_levels,
+            quest_professions,
             required_level,
             objectives,
             trigger_end,
@@ -214,6 +218,7 @@ impl Accumulator {
         self.object_name.add_session(object_name, s, sessions);
         self.quest_characters.add(quest_characters, contributor);
         self.character_levels.add(character_levels, contributor);
+        self.quest_professions.add(quest_professions, contributor);
 
         self.lookups.add(lookups, s, sessions);
 
@@ -253,6 +258,7 @@ impl Accumulator {
         add("objectName (scalar)", self.object_name.memory());
         add("questCharacters (scalar)", self.quest_characters.memory());
         add("characterLevels (scalar)", self.character_levels.memory());
+        add("questProfessions", self.quest_professions.memory());
         let lookups = [
             ("lookup npcName", sum_locales(&self.lookups.npc_name)),
             ("lookup npcSubName", sum_locales(&self.lookups.npc_sub_name)),

@@ -101,15 +101,20 @@ fn ends_with_whitespace_and(s: &str, word: &str) -> bool {
         && s[..s.len() - word.len()].chars().next_back().is_some_and(js::is_whitespace)
 }
 
-/// Kill objectives, which keep Questie's default kill icon:
-/// `/^(kill|slay|destroy|defeat) |\s(slain|killed|destroyed|defeated)$/i`.
+/// Kill objectives, which keep Questie's default kill icon: they start with a kill verb ("Kill",
+/// "Exterminate", ...) or have a kill word after the first word, last or followed by a preposition
+/// ("Enchanted Skyhopper Exterminated", "Shen'dralas wildlife slain with the blade").
 fn is_kill_objective(name: &str) -> bool {
-    ["kill ", "slay ", "destroy ", "defeat "]
-        .iter()
-        .any(|prefix| starts_with_ascii_ci(name, prefix))
-        || ["slain", "killed", "destroyed", "defeated"]
-            .iter()
-            .any(|word| ends_with_whitespace_and(name, word))
+    const KILL_VERBS: [&str; 5] = ["kill ", "slay ", "destroy ", "defeat ", "exterminate "];
+    const KILL_WORDS: [&str; 5] = ["slain", "killed", "destroyed", "defeated", "exterminated"];
+    if KILL_VERBS.iter().any(|prefix| starts_with_ascii_ci(name, prefix)) {
+        return true;
+    }
+    let parts: Vec<&str> = name.split(js::is_whitespace).filter(|part| !part.is_empty()).collect();
+    (1..parts.len()).any(|at| {
+        KILL_WORDS.iter().any(|word| parts[at].eq_ignore_ascii_case(word))
+            && (at == parts.len() - 1 || PREPOSITIONS.contains(&parts[at + 1].to_lowercase().as_str()))
+    })
 }
 
 /// Objectives that have the player watch something happen, which get the event icon like "Listen
@@ -184,10 +189,26 @@ const PROGRESS_MIN_EXPLAINED: f64 = 0.2;
 /// Contributors a progress-matched objective needs when how many completed it is not known.
 const PROGRESS_MIN_CONTRIBUTORS: usize = 5;
 
-/// Share of the most common NPC's contributors an NPC needs to be part of a kill credit. A stopgap:
-/// an NPC targeted right after the one that made the objective progress is sometimes taken for it,
-/// and rare NPCs that do credit the objective are left out with them.
-const KILL_CREDIT_MIN_SHARE: f64 = 0.25;
+/// Contributors with an unambiguous match (no other NPC scored as high) an NPC needs to be part of
+/// a kill credit, at least.
+const KILL_CREDIT_MIN_UNAMBIGUOUS: usize = 2;
+
+/// Share of the most unambiguously matched NPC's unambiguous contributors an NPC needs to be part
+/// of a kill credit: a unit that does not give credit is still matched alone now and then, when
+/// the one that does was killed without being targeted (93949: 251314 beside 251727).
+const KILL_CREDIT_MIN_UNAMBIGUOUS_SHARE: f64 = 0.1;
+
+/// Contributors an NPC whose name shares no word with its objective needs: it is only the target
+/// at the step, which any unit the player had targeted can be.
+const UNSHARED_MIN_CONTRIBUTORS: usize = 10;
+
+/// Share of the contributors whose objective progressed with an NPC sharing no word with it that
+/// one such NPC must account for, when how many completed the objective is not known.
+const UNSHARED_MIN_SHARE: f64 = 0.25;
+
+/// Share of the contributors who completed an objective an NPC sharing no word with it must
+/// account for, when that is known.
+const UNSHARED_MIN_EXPLAINED: f64 = 0.5;
 
 /// One NPC an objective slot was matched to, across sessions.
 #[derive(Clone)]
@@ -200,8 +221,13 @@ struct Candidate {
     exact: bool,
     /// Matched by the objective's progress.
     progressed: bool,
+    /// Every progress match of it was the target at the step, its name sharing no word with the
+    /// objective.
+    unshared: bool,
     sessions: HashSet<SessionId>,
     contributors: HashSet<ContributorId>,
+    /// The contributors with a progress match where no other NPC scored as high.
+    unambiguous: HashSet<ContributorId>,
 }
 
 /// Matched ids with their candidates.
@@ -230,15 +256,37 @@ struct ProgressCandidates {
     /// Most contributors first: several make a kill credit.
     kept: Candidates,
     /// Weak ones explaining too few completions are not listed; ones sharing fewer of the
-    /// objective's words than others, and ones below a quarter of the most common one's
-    /// contributors, are, most contributors first.
+    /// objective's words than others, and ones only matched where another NPC scored as high, are,
+    /// most contributors first.
     dropped: Candidates,
 }
 
-/// TS `progressCandidates`: the creatures of `candidates`, matched by an objective's progress alone,
-/// that are what it is about, and those left out. None when those left explain too few completions.
-/// `completed` are the contributors who completed the objective, when known.
-fn progress_candidates(mut candidates: Candidates, text: &str, completed: Option<usize>) -> Option<ProgressCandidates> {
+/// The creatures of `candidates`, matched by an objective's progress alone, that are what it is
+/// about, and those left out. None when those left explain too few completions. `completed` are
+/// the contributors who completed the objective, when known. NPCs whose names share no word with
+/// the objective are only taken, under a stricter rule, when none of the others is.
+fn progress_candidates(candidates: Candidates, text: &str, completed: Option<usize>) -> Option<ProgressCandidates> {
+    let (unshared, shared): (Candidates, Candidates) = candidates.into_iter().partition(|(_, candidate)| candidate.unshared);
+    shared_progress_candidates(shared, text, completed).or_else(|| unshared_progress_candidates(unshared, completed))
+}
+
+/// Ranked by contributors, the candidates enough contributors matched unambiguously (no other NPC
+/// scored as high): [`KILL_CREDIT_MIN_UNAMBIGUOUS`], and [`KILL_CREDIT_MIN_UNAMBIGUOUS_SHARE`] of
+/// the most unambiguously matched one's. They alone make a kill credit. Without any, the most
+/// common one.
+fn split_unambiguous(mut ranked: Candidates) -> (Candidates, Candidates) {
+    ranked.sort_by(by_contributors);
+    let most = ranked.iter().map(|(_, candidate)| candidate.unambiguous.len()).max().unwrap_or(0);
+    let needed = KILL_CREDIT_MIN_UNAMBIGUOUS.max((most as f64 * KILL_CREDIT_MIN_UNAMBIGUOUS_SHARE).ceil() as usize);
+    let (mut kept, mut dropped): (Candidates, Candidates) = ranked.into_iter().partition(|(_, candidate)| candidate.unambiguous.len() >= needed);
+    if kept.is_empty() && !dropped.is_empty() {
+        kept.push(dropped.remove(0));
+    }
+    (kept, dropped)
+}
+
+/// TS `progressCandidates`, of the NPCs whose names share a word with the objective.
+fn shared_progress_candidates(mut candidates: Candidates, text: &str, completed: Option<usize>) -> Option<ProgressCandidates> {
     // An NPC named only partly after what the objective did must explain half its completions.
     candidates.retain(|(_, candidate)| {
         !candidate.weak || completed.is_some_and(|completed| candidate.contributors.len() as f64 >= completed as f64 * PARTLY_NAMED_MIN_EXPLAINED)
@@ -257,15 +305,7 @@ fn progress_candidates(mut candidates: Candidates, text: &str, completed: Option
                 .retain(|(_, candidate)| names_npc(text, &candidate.name) || candidate.contributors.len() as f64 >= completed as f64 * PROGRESS_MIN_EXPLAINED);
         }
     }
-    ranked.sort_by(by_contributors);
-    let most = ranked[0].1.contributors.len() as f64;
-    // Ranked by contributors, so the NPCs kept come first.
-    let kept_count = ranked
-        .iter()
-        .take_while(|(_, candidate)| candidate.contributors.len() as f64 >= most * KILL_CREDIT_MIN_SHARE)
-        .count();
-    let mut dropped = ranked.split_off(kept_count);
-    let kept = ranked;
+    let (kept, mut dropped) = split_unambiguous(ranked);
     // What is exported must explain the completions, not what was left out.
     let contributors = kept.iter().flat_map(|(_, candidate)| &candidate.contributors).collect::<HashSet<_>>().len();
     let named = kept.iter().any(|(_, candidate)| names_npc(text, &candidate.name));
@@ -277,6 +317,32 @@ fn progress_candidates(mut candidates: Candidates, text: &str, completed: Option
         return None;
     }
     dropped.extend(less_shared);
+    dropped.sort_by(by_contributors);
+    Some(ProgressCandidates { kept, dropped })
+}
+
+/// The NPCs whose names share no word with the objective, the targets at its steps: each must
+/// have [`UNSHARED_MIN_CONTRIBUTORS`] and explain [`UNSHARED_MIN_EXPLAINED`] of the completions, or when those are not
+/// known, [`UNSHARED_MIN_SHARE`] of the contributors whose objective progressed with such an NPC.
+fn unshared_progress_candidates(candidates: Candidates, completed: Option<usize>) -> Option<ProgressCandidates> {
+    let progressed = candidates
+        .iter()
+        .flat_map(|(_, candidate)| &candidate.contributors)
+        .collect::<HashSet<_>>()
+        .len();
+    let needed = match completed {
+        Some(completed) => completed as f64 * UNSHARED_MIN_EXPLAINED,
+        None => progressed as f64 * UNSHARED_MIN_SHARE,
+    };
+    let (passing, mut dropped): (Candidates, Candidates) = candidates.into_iter().partition(|(_, candidate)| {
+        let contributors = candidate.contributors.len();
+        contributors >= UNSHARED_MIN_CONTRIBUTORS && contributors as f64 >= needed
+    });
+    if passing.is_empty() {
+        return None;
+    }
+    let (kept, ambiguous) = split_unambiguous(passing);
+    dropped.extend(ambiguous);
     dropped.sort_by(by_contributors);
     Some(ProgressCandidates { kept, dropped })
 }
@@ -322,11 +388,17 @@ pub fn merge(
                 weak: objective.progress.as_ref().is_some_and(|progress| progress.weak),
                 exact: false,
                 progressed: false,
+                unshared: objective.progress.as_ref().is_some_and(|progress| progress.unshared),
                 sessions: HashSet::new(),
                 contributors: HashSet::new(),
+                unambiguous: HashSet::new(),
             });
-            if objective.progress.is_some() {
+            if let Some(progress) = &objective.progress {
                 candidate.progressed = true;
+                candidate.unshared &= progress.unshared;
+                if !progress.tied {
+                    candidate.unambiguous.insert(contributor);
+                }
             } else {
                 candidate.exact = true;
             }
@@ -443,6 +515,8 @@ mod tests {
             value: None,
             index,
             progress: false,
+            tied: false,
+            unshared: false,
         }
     }
 
@@ -502,6 +576,9 @@ mod tests {
             ("Poultice Delivered to Maruke: 0/1", "Maruke", Some(CreatureIcon::Interact)),
             ("0/8 Scourge Invaders slain", "Scourge Invader", None),
             ("0/3 Destroy the Gnoll Tents", "Gnoll Tent", None),
+            ("0/8 Enchanted Skyhopper Exterminated", "Skyhopper", None),
+            ("0/6 Shen'dralas wildlife slain with the blade", "Shen'dralas Bear", None),
+            ("0/1 Bones of the Slain gathered", "Slain Bones", Some(CreatureIcon::Interact)),
             ("0/1 Watch Ott craft the blade", "Ott", Some(CreatureIcon::Event)),
             ("0/1 Witness the Stormpike Apocalypse", "Stormpike Apocalypse", Some(CreatureIcon::Event)),
             ("0/5 Ogre Miners recruited", "Ogre Miner", Some(CreatureIcon::Talk)),
@@ -790,9 +867,31 @@ mod tests {
     /// `contributors` sessions of different contributors whose objective at `index` progressed with
     /// NPC `id`; sessions numbered from `first_session`.
     fn progressed(id: f64, name: &str, text: &str, contributors: u32, index: usize, first_session: u32) -> Vec<Observation<Vec<ObjectiveSlot>>> {
+        progressed_as(by_progress(name, text, id, index), contributors, first_session)
+    }
+
+    /// As [`progressed`], but another NPC always scored as high.
+    fn progressed_tied(id: f64, name: &str, text: &str, contributors: u32, first_session: u32) -> Vec<Observation<Vec<ObjectiveSlot>>> {
+        let tied = ObjectiveMatch {
+            tied: true,
+            ..by_progress(name, text, id, 0)
+        };
+        progressed_as(tied, contributors, first_session)
+    }
+
+    /// As [`progressed`], with its NPC's name sharing no word with the text.
+    fn progressed_unshared(id: f64, name: &str, text: &str, contributors: u32, first_session: u32) -> Vec<Observation<Vec<ObjectiveSlot>>> {
+        let unshared = ObjectiveMatch {
+            unshared: true,
+            ..by_progress(name, text, id, 0)
+        };
+        progressed_as(unshared, contributors, first_session)
+    }
+
+    fn progressed_as(found: ObjectiveMatch, contributors: u32, first_session: u32) -> Vec<Observation<Vec<ObjectiveSlot>>> {
         (0..contributors)
             .map(|i| {
-                let slots = [by_progress(name, text, id, index)].iter().filter_map(ObjectiveMatch::slot).collect();
+                let slots = [found.clone()].iter().filter_map(ObjectiveMatch::slot).collect();
                 Observation {
                     session: SessionId(first_session + i),
                     ..Observation::new(93429, slots, Confidence::Low, 1.0)
@@ -808,7 +907,7 @@ mod tests {
             progressed(760.0, "Lost One Muckdweller", text, 39, 0, 100),
             progressed(762.0, "Lost One Riftseeker", text, 22, 0, 200),
             progressed(761.0, "Lost One Seer", text, 19, 0, 300),
-            progressed(757.0, "Lost One Fisherman", text, 5, 0, 400),
+            progressed_tied(757.0, "Lost One Fisherman", text, 30, 400),
         ]
         .concat()
     }
@@ -824,7 +923,7 @@ mod tests {
     #[test]
     fn credits_an_objective_that_progressed_with_several_npcs_to_each_of_them_the_most_common_as_base() {
         let value = merged(&lost_ones());
-        // Fewer than a quarter of the most common one's contributors saw the Fisherman (757).
+        // The Fisherman (757) was only matched where another Lost One scored as high.
         assert_eq!(value.kill_credits, [credit(&[759.0, 760.0, 761.0, 762.0], 759.0, Some(ObjectiveIcon::Slay))]);
         assert_eq!(value.creatures, Vec::<f64>::new());
     }
@@ -848,16 +947,117 @@ mod tests {
     }
 
     #[test]
-    fn counts_the_contributors_not_the_sessions_of_each_npc() {
-        // 40 sessions of one contributor saw 760, 8 contributors 759: 760 is under a quarter.
+    fn makes_a_kill_credit_of_rare_npcs_that_were_matched_unambiguously() {
+        // The stopgap left out NPCs below a quarter of the most common one's contributors.
         let text = "0/10 Lost One slain";
         let quest = [
-            progressed(759.0, "Lost One Hunter", text, 8, 0, 0),
-            progressed(760.0, "Lost One Muckdweller", text, 40, 0, 100),
+            progressed(759.0, "Lost One Hunter", text, 40, 0, 0),
+            progressed(757.0, "Lost One Fisherman", text, 4, 0, 100),
         ]
         .concat();
-        let value = merge(&quest, |session| ContributorId(if session.0 >= 100 { 100 } else { session.0 }), &HashMap::new());
+        assert_eq!(merged(&quest).kill_credits, [credit(&[757.0, 759.0], 759.0, Some(ObjectiveIcon::Slay))]);
+    }
+
+    #[test]
+    fn leaves_an_npc_out_of_a_kill_credit_that_a_single_contributor_matched_unambiguously() {
+        let text = "0/10 Lost One slain";
+        let quest = [
+            progressed(759.0, "Lost One Hunter", text, 40, 0, 0),
+            progressed(757.0, "Lost One Fisherman", text, 1, 0, 100),
+        ]
+        .concat();
+        let value = merged(&quest);
         assert_eq!((value.creatures, value.kill_credits), (vec![759.0], vec![]));
+    }
+
+    #[test]
+    fn exports_a_single_creature_when_the_other_npc_of_its_name_was_only_matched_in_a_tie() {
+        // 93949: two NPC ids are named Skyhopper; only 251727 gives credit.
+        let text = "0/8 Enchanted Skyhopper Exterminated";
+        let quest = [
+            progressed(251727.0, "Skyhopper", text, 40, 0, 0),
+            progressed_tied(251314.0, "Skyhopper", text, 15, 100),
+        ]
+        .concat();
+        let value = merged(&quest);
+        assert_eq!((value.creatures, value.kill_credits), (vec![251727.0], vec![]));
+    }
+
+    #[test]
+    fn leaves_an_npc_out_of_a_kill_credit_below_a_tenth_of_the_most_unambiguous_ones_contributors() {
+        // 93949: 251314 is matched alone now and then, when 251727 was killed untargeted.
+        let text = "0/8 Enchanted Skyhopper Exterminated";
+        let quest = [
+            progressed(251727.0, "Skyhopper", text, 70, 0, 0),
+            progressed(251314.0, "Skyhopper", text, 6, 0, 100),
+        ]
+        .concat();
+        let value = merged(&quest);
+        assert_eq!((value.creatures, value.kill_credits), (vec![251727.0], vec![]));
+    }
+
+    #[test]
+    fn exports_the_most_common_npc_when_every_match_was_a_tie() {
+        let text = "0/1 Carry Fillion Flamebreeze to safety";
+        let quest = [
+            progressed_tied(253002.0, "Fillion Flamebreeze", text, 20, 0),
+            progressed_tied(253281.0, "Fillion Flamebreeze", text, 6, 100),
+        ]
+        .concat();
+        let value = merged(&quest);
+        assert_eq!((value.creatures, value.kill_credits), (vec![253002.0], vec![]));
+    }
+
+    #[test]
+    fn keeps_npcs_sharing_no_word_with_the_objective_that_enough_contributors_progressed_with() {
+        // 96060: the wildlife shares no word with "Shen'dralas wildlife slain with the blade".
+        let text = "0/6 Shen'dralas wildlife slain with the blade";
+        let quest = [
+            progressed_unshared(1.0, "Moonglade Stag", text, 30, 0),
+            progressed_unshared(2.0, "Moonglade Owl", text, 20, 100),
+            progressed_unshared(3.0, "Wandering Guard", text, 9, 200),
+        ]
+        .concat();
+        assert_eq!(merged(&quest).kill_credits, [credit(&[1.0, 2.0], 1.0, Some(ObjectiveIcon::Slay))]);
+    }
+
+    #[test]
+    fn drops_npcs_sharing_no_word_with_the_objective_below_a_quarter_of_its_progress() {
+        let text = "0/5 Injured Druids healed";
+        let quest = [
+            progressed_unshared(1.0, "Wounded Keeper", text, 100, 0),
+            progressed_unshared(2.0, "Grove Attendant", text, 20, 1000),
+        ]
+        .concat();
+        let value = merged(&quest);
+        assert_eq!((value.creatures, value.kill_credits), (vec![1.0], vec![]));
+    }
+
+    #[test]
+    fn drops_npcs_sharing_no_word_with_the_objective_that_too_few_contributors_progressed_with() {
+        let quest = progressed_unshared(1.0, "Wounded Keeper", "0/5 Injured Druids healed", 9, 0);
+        assert_eq!(merged(&quest).creatures, Vec::<f64>::new());
+    }
+
+    #[test]
+    fn keeps_an_npc_sharing_no_word_with_the_objective_that_half_of_its_completions_were_made_with() {
+        let text = "0/1 Learn about the cultists' plans";
+        let completions = HashMap::from([(text[4..].to_owned(), 40)]);
+        let wardrobe = progressed_unshared(254128.0, "Wardrobe", text, 20, 0);
+        assert_eq!(merge(&wardrobe, |session| ContributorId(session.0), &completions).creatures, [254128.0]);
+        let wardrobe = progressed_unshared(254128.0, "Wardrobe", text, 19, 0);
+        assert_eq!(merge(&wardrobe, |session| ContributorId(session.0), &completions).creatures, Vec::<f64>::new());
+    }
+
+    #[test]
+    fn prefers_npcs_sharing_a_word_with_the_objective_over_those_sharing_none() {
+        let text = "0/5 Injured Druids healed";
+        let quest = [
+            progressed(1.0, "Injured Druid", text, 10, 0, 0),
+            progressed_unshared(2.0, "Wounded Keeper", text, 100, 1000),
+        ]
+        .concat();
+        assert_eq!(merged(&quest).creatures, [1.0]);
     }
 
     #[test]
@@ -878,7 +1078,7 @@ mod tests {
                     npc(762.0, "Lost One Riftseeker", 22),
                     npc(761.0, "Lost One Seer", 19),
                 ],
-                dropped: vec![npc(757.0, "Lost One Fisherman", 5)]
+                dropped: vec![npc(757.0, "Lost One Fisherman", 30)]
             }]
         );
     }

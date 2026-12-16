@@ -13,7 +13,7 @@ use trace_data::{KeyRef, Session, Value};
 
 /// QUEST_ACCEPTED's quest id: Era, TBC, Wrath and Mists send (questLogIndex, questID), Forever
 /// sends (questID) alone.
-fn accepted_quest_id(args: Option<&Value>) -> Option<f64> {
+pub(crate) fn accepted_quest_id(args: Option<&Value>) -> Option<f64> {
     let args = args.filter(|args| args.is_table())?;
     let value = if args.get("n").and_then(Value::as_num) == Some(1.0) {
         args.get(1)

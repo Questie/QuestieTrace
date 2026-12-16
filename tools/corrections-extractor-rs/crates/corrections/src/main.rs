@@ -57,7 +57,10 @@ observed in the store, and makes its output of the store.
                      (default: the output directory's name plus .spill, beside it)
   --spill-segment-mib N
                      MiB of a field's observations merged at a time: memory follows it, at a
-                     few times as much (default: 256)";
+                     few times as much (default: 256)
+
+Usage: corrections-extractor-rs --observer-version
+  prints the version of the code that observes, which names the store's file";
 
 struct Args {
     /// None with --offline.
@@ -191,6 +194,10 @@ fn default_spill_dir(output: &std::path::Path) -> Result<PathBuf, String> {
 fn main() -> ExitCode {
     // SAFETY: sets a process-wide allocator option before any other thread exists.
     unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS) };
+    if std::env::args().nth(1).as_deref() == Some("--observer-version") {
+        println!("{}", corrections_observe::OBSERVER_VERSION);
+        return ExitCode::SUCCESS;
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(message) => {

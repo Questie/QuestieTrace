@@ -203,6 +203,8 @@ mod tests {
                 progress: Some(Progress {
                     text: "Listen to Illaya".into(),
                     weak: true,
+                    tied: false,
+                    unshared: false,
                 }),
                 ..slot(ObjectiveKind::Monster, 4, 251902.0)
             },

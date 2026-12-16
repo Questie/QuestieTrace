@@ -6,6 +6,7 @@
 
 use crate::js::{self, format_number};
 use crate::merge::quest::character_requirements::{ALLIANCE, HORDE};
+use crate::zone_names::{sort_name, zone_name};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -130,20 +131,19 @@ pub fn lua_value(value: &Js) -> String {
             if entries.is_empty() {
                 return "nil".into();
             }
-            let rendered: Vec<String> = entries
-                .iter()
-                .map(|(key, entry)| {
-                    let inner = lua_value(entry);
-                    // Flat number arrays get an extra table layer: Questie reads {[idx] = {{id1, id2}}}.
-                    // (`[].every` is true, so an empty array renders as {nil}.)
-                    match entry {
-                        Js::Array(items) if items.iter().all(|v| matches!(v, Js::Num(_))) => format!("{}={{{inner}}}", lua_key(key)),
-                        _ => format!("{}={inner}", lua_key(key)),
-                    }
-                })
-                .collect();
+            let rendered: Vec<String> = entries.iter().map(|(key, entry)| keyed_entry(&lua_key(key), entry)).collect();
             format!("{{{}}}", rendered.join(","))
         }
+    }
+}
+
+/// `key=value` of a table entry. Flat number arrays get an extra table layer: Questie reads
+/// {[idx] = {{id1, id2}}}. (`[].every` is true, so an empty array renders as {nil}.)
+fn keyed_entry(key: &str, entry: &Js) -> String {
+    let inner = lua_value(entry);
+    match entry {
+        Js::Array(items) if items.iter().all(|v| matches!(v, Js::Num(_))) => format!("{key}={{{inner}}}"),
+        _ => format!("{key}={inner}"),
     }
 }
 
@@ -163,7 +163,7 @@ fn questie_field_name(field: &str) -> &str {
 
 /// Fields held back from export: the little data there is would produce too many wrong entries.
 fn is_field_excluded(field: &str) -> bool {
-    matches!(field, "requiredLevel" | "zoneOrSort")
+    matches!(field, "requiredLevel")
 }
 
 /// Header lines every generated module carries.
@@ -190,7 +190,7 @@ pub type Record = Vec<(String, Js)>;
 
 /// corrections-writer.ts `writeQuestieCorrectionsLua`. `records` need not be sorted: they are
 /// written in ascending id order. Entities without fields are skipped; an entity whose only
-/// fields are held back (requiredLevel, zoneOrSort) still gets an empty block, as in TS.
+/// fields are held back (requiredLevel) still gets an empty block, as in TS.
 pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record)], header: &Header) -> String {
     let mut lines: Vec<String> = vec![
         format!("---@class {module}"),
@@ -200,13 +200,28 @@ pub fn write_corrections(module: &str, keys_local: &str, records: &[(i64, Record
         "local QuestieDB = QuestieLoader:ImportModule(\"QuestieDB\")".into(),
         String::new(),
     ];
+    let body = render_records(records, keys_local, questie_field_name, &HashMap::new());
+    let uses = |symbol: &str| body.iter().any(|line| line.contains(symbol));
+    let (zones, sorts) = (uses("zoneIDs."), uses("sortKeys."));
+    if zones {
+        lines.splice(
+            5..5,
+            ["---@type ZoneDB".to_owned(), "local ZoneDB = QuestieLoader:ImportModule(\"ZoneDB\")".to_owned()],
+        );
+    }
     lines.extend(header.lines());
     lines.push(format!("function {module}:Load()"));
     lines.push(format!("    local {keys_local} = QuestieDB.{keys_local}"));
     lines.extend(mask_table_locals(keys_local));
+    if zones {
+        lines.push("    local zoneIDs = ZoneDB.zoneIDs".into());
+    }
+    if sorts {
+        lines.push("    local sortKeys = QuestieDB.sortKeys".into());
+    }
     lines.push(String::new());
     lines.push("    return {".into());
-    lines.extend(render_records(records, keys_local, questie_field_name, &HashMap::new()));
+    lines.extend(body);
     lines.push("    }".into());
     lines.push("end".into());
     lines.join("\n")
@@ -304,6 +319,9 @@ fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&s
                 },
                 ("requiredRaces", Js::Num(mask)) => render_mask(*mask, "raceIDs", &RACE_NAMES, &RACE_GROUPS),
                 ("requiredClasses", Js::Num(mask)) => render_mask(*mask, "classIDs", &CLASS_NAMES, &[(0.0, "NONE")]),
+                ("zoneID", Js::Num(zone)) => render_zone(*zone),
+                ("zoneOrSort", Js::Num(zone_or_sort)) => render_zone_or_sort(*zone_or_sort),
+                ("spawns", Js::Object(zones)) => render_spawns(zones),
                 _ => lua_value(value),
             };
             lines.push(format!("            [{keys_local}.{}] = {rendered},", field_name(field)));
@@ -311,6 +329,33 @@ fn render_records(records: &[(i64, Record)], keys_local: &str, field_name: fn(&s
         lines.push("        },".into());
     }
     lines
+}
+
+/// A zone id as QuestieDB names it (`zoneIDs.LOCH_MODAN`); one without a name stays a number.
+fn render_zone(id: f64) -> String {
+    let name = (id.fract() == 0.0 && id > 0.0).then(|| zone_name(id as i64)).flatten();
+    name.map_or_else(|| lua_value(&Js::Num(id)), |name| format!("zoneIDs.{name}"))
+}
+
+/// A quest's zone, or its sort when negative (`sortKeys.WARLOCK`).
+fn render_zone_or_sort(id: f64) -> String {
+    let name = (id.fract() == 0.0 && id < 0.0).then(|| sort_name(id as i64)).flatten();
+    name.map_or_else(|| render_zone(id), |name| format!("sortKeys.{name}"))
+}
+
+/// An object's or NPC's spawns, `{[zoneIDs.IRONFORGE]={{33,65},...},...}`: zones by name.
+fn render_spawns(zones: &[(String, Js)]) -> String {
+    if zones.is_empty() {
+        return "nil".into();
+    }
+    let rendered: Vec<String> = zones
+        .iter()
+        .map(|(zone, points)| {
+            let name = zone.parse::<i64>().ok().filter(|&id| id > 0).and_then(zone_name);
+            keyed_entry(&name.map_or_else(|| lua_key(zone), |name| format!("[zoneIDs.{name}]")), points)
+        })
+        .collect();
+    format!("{{{}}}", rendered.join(","))
 }
 
 /// QuestieDB.raceKeys of Forever (src/corrections/enum/expansions.lua), by mask bit.
@@ -549,6 +594,70 @@ mod tests {
 
     fn relation(fields: Vec<(&str, Js)>) -> Js {
         Js::object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)))
+    }
+
+    /// An NPC's spawns of zones `(id, points)`.
+    fn spawns(zones: &[(f64, &[[f64; 2]])]) -> Js {
+        Js::object(zones.iter().map(|&(zone, points)| {
+            let points = Js::Array(points.iter().map(|&[x, y]| Js::nums([x, y])).collect());
+            (format_number(zone), points)
+        }))
+    }
+
+    #[test]
+    fn writes_the_names_of_zones_and_quest_sorts_instead_of_numbers() {
+        let lua = quest_lua(&[
+            (1, record(vec![("name", Js::str("A")), ("zoneOrSort", Js::Num(38.0))])),
+            (2, record(vec![("zoneOrSort", Js::Num(-61.0))])),
+        ]);
+        assert!(lua.contains("            [questKeys.zoneOrSort] = zoneIDs.LOCH_MODAN,"), "{lua}");
+        assert!(lua.contains("            [questKeys.zoneOrSort] = sortKeys.WARLOCK,"), "{lua}");
+        assert!(lua.contains("---@type ZoneDB\nlocal ZoneDB = QuestieLoader:ImportModule(\"ZoneDB\")"), "{lua}");
+        assert!(
+            lua.contains("    local zoneIDs = ZoneDB.zoneIDs\n    local sortKeys = QuestieDB.sortKeys\n"),
+            "{lua}"
+        );
+
+        let npc = npc_lua(&[(
+            3,
+            record(vec![
+                ("spawns", spawns(&[(1537.0, &[[33.0, 65.0]]), (16593.0, &[[50.5, 82.29], [51.0, 80.0]])])),
+                ("zoneID", Js::Num(1537.0)),
+            ]),
+        )]);
+        assert!(
+            npc.contains("[npcKeys.spawns] = {[zoneIDs.IRONFORGE]={{33,65}},[zoneIDs.ZEPHRAS_ISLE]={{50.5,82.29},{51,80}}},"),
+            "{npc}"
+        );
+        assert!(npc.contains("[npcKeys.zoneID] = zoneIDs.IRONFORGE,"), "{npc}");
+        assert!(npc.contains("    local zoneIDs = ZoneDB.zoneIDs\n"), "{npc}");
+        assert!(!npc.contains("sortKeys"), "{npc}");
+    }
+
+    #[test]
+    fn leaves_ids_that_name_no_zone_or_sort_numbers() {
+        // Not whole, not a zone, a sort used as a zone id, a spawn zone that is no number.
+        for (zone, written) in [(38.5, "38.5"), (-61.0, "-61"), (0.0, "0"), (f64::NAN, "nil")] {
+            let npc = npc_lua(&[(1, record(vec![("zoneID", Js::Num(zone))]))]);
+            assert!(npc.contains(&format!("[npcKeys.zoneID] = {written},")), "{zone}: {npc}");
+        }
+        let quest = quest_lua(&[(1, record(vec![("zoneOrSort", Js::Num(-5000.0))]))]);
+        assert!(quest.contains("[questKeys.zoneOrSort] = -5000,"), "{quest}");
+        let npc = npc_lua(&[(
+            1,
+            record(vec![("spawns", Js::object([("Ship".to_owned(), Js::Array(vec![Js::nums([1.0, 2.0])]))]))]),
+        )]);
+        assert!(npc.contains("[npcKeys.spawns] = {[\"Ship\"]={{1,2}}},"), "{npc}");
+    }
+
+    #[test]
+    fn leaves_zones_without_a_name_numbers_and_adds_no_imports_without_names() {
+        let lua = quest_lua(&[(1, record(vec![("zoneOrSort", Js::Num(9999999.0))]))]);
+        assert!(lua.contains("[questKeys.zoneOrSort] = 9999999,"), "{lua}");
+        assert!(!lua.contains("ZoneDB") && !lua.contains("sortKeys"), "{lua}");
+        let npc = npc_lua(&[(1, record(vec![("spawns", spawns(&[(9999999.0, &[[1.0, 2.0]])]))]))]);
+        assert!(npc.contains("[npcKeys.spawns] = {[9999999]={{1,2}}},"), "{npc}");
+        assert!(!npc.contains("ZoneDB"), "{npc}");
     }
 
     #[test]
@@ -864,7 +973,8 @@ mod tests {
                 ("questLevel", Js::Num(6.0)),
             ]),
         )]);
-        assert!(!lua.contains("requiredLevel") && !lua.contains("zoneOrSort"));
+        assert!(!lua.contains("requiredLevel"));
+        assert!(lua.contains("[questKeys.zoneOrSort] = zoneIDs.ELWYNN_FOREST,"));
         assert!(lua.contains("[questKeys.questLevel] = 6,"));
     }
 

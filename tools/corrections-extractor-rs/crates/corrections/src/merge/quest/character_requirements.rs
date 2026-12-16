@@ -68,8 +68,10 @@ pub struct CharacterRequirements {
 
 /// TS `mergeCharacterRequirements`: from the races and classes of the characters that saw the
 /// quest (`sightings`) and the characters played of every race and class (`played`), whose
-/// classes together mean every class.
-pub fn merge_character_requirements(sightings: &CharacterCounts, played: &CharacterCounts) -> CharacterRequirements {
+/// classes together mean every class. A quest that needs a profession (`profession`) is open to
+/// every class and to every race of the factions seen: the characters that took it are only those
+/// that took up the profession.
+pub fn merge_character_requirements(sightings: &CharacterCounts, played: &CharacterCounts, profession: bool) -> CharacterRequirements {
     let mut races: IndexSet<Num> = IndexSet::new();
     let mut classes: IndexSet<Num> = IndexSet::new();
     let mut characters = 0;
@@ -88,7 +90,7 @@ pub fn merge_character_requirements(sightings: &CharacterCounts, played: &Charac
         };
     }
 
-    let every_class = played.keys().all(|(_, class_id)| classes.contains(class_id));
+    let every_class = profession || played.keys().all(|(_, class_id)| classes.contains(class_id));
     let required_classes = Some(if every_class {
         0.0
     } else {
@@ -126,7 +128,7 @@ pub fn merge_character_requirements(sightings: &CharacterCounts, played: &Charac
         .copied()
         .filter(|&(race, _)| {
             let share = if pool_total > 0 { played_of(race) as f64 / pool_total as f64 } else { 0.0 };
-            races.contains(&Num(race)) || pool_total == 0 || (share > 0.0 && characters as f64 * share < MIN_EXPECTED_SIGHTINGS)
+            profession || races.contains(&Num(race)) || pool_total == 0 || (share > 0.0 && characters as f64 * share < MIN_EXPECTED_SIGHTINGS)
         })
         .collect();
 
@@ -212,7 +214,7 @@ mod tests {
     }
 
     fn merge(seen: &CharacterCounts) -> CharacterRequirements {
-        merge_character_requirements(seen, &played())
+        merge_character_requirements(seen, &played(), false)
     }
 
     #[test]
@@ -286,6 +288,13 @@ mod tests {
     }
 
     #[test]
+    fn allows_every_class_and_the_faction_of_a_quest_that_needs_a_profession() {
+        let seen = sightings(&[HUMAN], &[WARRIOR, HUNTER], 100);
+        let merged = merge_character_requirements(&seen, &played(), true);
+        assert_eq!((merged.required_classes, merged.required_races), (Some(0.0), Some(ALL_ALLIANCE)));
+    }
+
+    #[test]
     fn decides_no_race_mask_when_a_race_seen_with_the_quest_has_no_questiedb_race_bit() {
         assert_eq!(merge(&sightings(&[HUMAN, 70.0], &[MAGE], 1)).required_races, None);
     }
@@ -302,6 +311,9 @@ mod tests {
     #[test]
     fn allows_the_faction_when_no_character_was_played() {
         let seen = sightings(&[TAUREN], &[WARRIOR], 100);
-        assert_eq!(merge_character_requirements(&seen, &CharacterCounts::new()).required_races, Some(ALL_HORDE));
+        assert_eq!(
+            merge_character_requirements(&seen, &CharacterCounts::new(), false).required_races,
+            Some(ALL_HORDE)
+        );
     }
 }

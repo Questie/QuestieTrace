@@ -11,6 +11,7 @@ use crate::observation::{Confidence, Localized, Observation, SessionId};
 use crate::observe::{StagedLookups, StagedSession};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
+use crate::observers::quest::characters::ProfessionsValue;
 use crate::observers::quest::finished_by::FinishedByFinisher;
 use crate::observers::quest::objectives::{ObjectiveKind, ObjectiveSlot, Progress};
 use crate::observers::quest::quest_xp::QuestXpValue;
@@ -47,7 +48,8 @@ codec_struct!(ObjectiveSlot {
     name,
     progress
 });
-codec_struct!(Progress { text, weak });
+codec_struct!(ProfessionsValue { level, skills });
+codec_struct!(Progress { text, weak, tied, unshared });
 codec_struct!(QuestTriggerEndValue { text, locations });
 codec_struct!(ReputationTurnInValue {
     player_faction,
@@ -176,6 +178,7 @@ codec_struct!(StagedSession {
     object_name,
     quest_characters,
     character_levels,
+    quest_professions,
     required_level,
     objectives,
     trigger_end,
