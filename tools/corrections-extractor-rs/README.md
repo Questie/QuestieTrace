@@ -75,6 +75,7 @@ cargo run --release -- --trace-data ../../../trace-data    # a trace-data JSON c
 | `--trace-data DIR` | `$TRACE_DATA_DIR` | The trace-data checkout to read, or a directory that holds `packs/` |
 | `--remote REMOTE:BUCKET` | `$TRACE_REMOTE` | Read the packs from the archive bucket instead, without storing them: an rclone remote and the bucket, such as `ovhcloud-uk:intake-archive-bucket` |
 | `--rclone-config FILE` | `$RCLONE_CONFIG`, or where rclone keeps it | The rclone configuration that holds the remote's key. rclone itself is not needed |
+| `--observer-version` | | Print the observer version and exit without opening the archive or store |
 | `--offline` | | Read no archive: make the output again of what the store holds, as the archive was last listed |
 | `--store DIR` | `$TRACE_STORE_DIR`, or `observation-store` | The observation store: where what is observed is kept between runs |
 | `--output DIR` | `output`, or `output/sample-<PERCENT>` | Where the modules go |
@@ -124,7 +125,7 @@ Every accepted submission is in `packs/` of the London archive bucket `intake-ar
 
 Traces the compactor has not packed yet, those of about the last 48 hours in `loose/`, are in neither.
 
-[OUTPUT.md](OUTPUT.md) says what each output file holds: `forever{Npc,Quest,Item,Object}Traces.lua`, `foreverQuestDynamicTraces.lua`, `killCredit-review.json`, `xpDB-traces.lua`, `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`, which is written last and marks a complete run.
+[OUTPUT.md](OUTPUT.md) says what each output file holds: `forever{Npc,Quest,Item,Object}Traces.lua`, `foreverQuestDynamicTraces.lua`, `killCredit-review.json`, `requiredSkill-review.json`, `xpDB-traces.lua`, `lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`, which is written last and marks a complete run.
 
 ## Development
 

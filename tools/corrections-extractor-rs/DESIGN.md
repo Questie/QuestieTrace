@@ -1,15 +1,13 @@
 # corrections-extractor-rs: design
 
-The corrections extractor, in Rust. It reads every submission of the trace archive and writes
-`forever{Npc,Quest,Item,Object}Traces.lua`, `xpDB-traces.lua`,
-`lookup{Npcs,Quests,Items,Objects}/<locale>.lua` and `meta.json`.
+The Rust extractor reads the trace archive and writes Questie corrections, translations and
+review files. [OUTPUT.md](OUTPUT.md) describes the files and the rules behind them.
 
-It was ported from a TypeScript tool that this repository held until December 2026
-([ADR 0007](../../docs/adr/0007-rust-extractor-is-primary.md)). When that tool was removed the
-two wrote the same files byte for byte, as of its last commit `7f427da`: on a 1% sample, and on
-the whole archive against its output in QuestieDB #316. Its sources are in the history of this
-repository (`git show 7f427da:tools/corrections-extractor/...`): a comment here that names a
-`.ts` file or a TypeScript function refers to them.
+When Rust became the primary extractor ([ADR 0007](../../docs/adr/0007-rust-extractor-is-primary.md)),
+its output matched the TypeScript version at `7f427da` apart from generation timestamps. The
+comparison covered a 1% sample and the files published from the whole archive in QuestieDB #316.
+New rules have since been added in Rust. For comments that refer to a TypeScript source file,
+use `git show 7f427da:tools/corrections-extractor/src/<path>`.
 
 ## Why a port, and what changes
 
