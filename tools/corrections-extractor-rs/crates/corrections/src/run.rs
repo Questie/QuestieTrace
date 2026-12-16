@@ -17,6 +17,7 @@
 use crate::accumulator::Accumulator;
 use crate::finalize::{finalize, Bundle, ItemMissingFromCsv};
 use crate::lua::iso_timestamp;
+use crate::merge::unofficial::unofficial_reasons;
 use crate::pipeline::process_in_order;
 use crate::store::{self, Reader, Store};
 use corrections_observe::submission::{observe_submission, ObservedSubmission};
@@ -64,12 +65,23 @@ pub struct Meta {
     pub skipped_files: Vec<SkippedFile>,
     /// Submission files of which only some exports could be decoded.
     pub partial_files: Vec<PartialFile>,
+    /// Submissions left out for an NPC or object only an unofficial server has, with who sent them.
+    pub unofficial_files: Vec<UnofficialFile>,
     /// Session copies skipped because a newer copy was already folded in.
     pub duplicate_sessions_skipped: usize,
     /// Exported items and the locales whose ItemSparse CSV (merge/resources) has no name for them:
     /// the CSVs may need an update. Ascending.
     pub items_missing_from_csv: Vec<ItemMissingFromCsv>,
     pub generated_at: String,
+}
+
+/// A submission left out because it was sent from an unofficial server.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct UnofficialFile {
+    pub name: String,
+    pub contributor: Option<String>,
+    pub reasons: Vec<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -225,7 +237,15 @@ struct Tally {
     export_count: usize,
     skipped_files: Vec<SkippedFile>,
     partial_files: Vec<PartialFile>,
+    unofficial_files: Vec<UnofficialFile>,
     duplicates: usize,
+}
+
+/// Marks the sessions of a submission that is left out as used, so that a copy of one in another
+/// submission is not folded either: an export taken earlier in the session may not hold the
+/// unofficial id yet.
+fn keep_copies_out(submission: &ObservedSubmission, used: &mut HashSet<SessionKey>) {
+    used.extend(submission.sessions.iter().filter_map(|session| session.key));
 }
 
 /// Folds what was observed in the submission `name`. `used` holds the sessions folded from
@@ -233,6 +253,15 @@ struct Tally {
 fn fold(name: &str, submission: ObservedSubmission, acc: &mut Accumulator, tally: &mut Tally, used: &mut HashSet<SessionKey>) -> spill::Result<()> {
     if let Some(error) = submission.error {
         tally.skipped_files.push(SkippedFile { name: name.to_owned(), error });
+        return Ok(());
+    }
+    if let Some((contributor, reasons)) = unofficial_reasons(&submission) {
+        tally.unofficial_files.push(UnofficialFile {
+            name: name.to_owned(),
+            contributor,
+            reasons,
+        });
+        keep_copies_out(&submission, used);
         return Ok(());
     }
     tally.submission_count += 1;
@@ -462,6 +491,7 @@ fn replay(options: &Options, store: &Path, names: &[String], spill_dir: &Path, l
         export_count: tally.export_count,
         skipped_files: tally.skipped_files,
         partial_files: tally.partial_files,
+        unofficial_files: tally.unofficial_files,
         duplicate_sessions_skipped: tally.duplicates,
         items_missing_from_csv: bundle.items_missing_from_csv.clone(),
         generated_at,
@@ -1289,6 +1319,65 @@ mod tests {
         // Batches of two: half as many of them.
         assert_eq!(batches_ahead(10, 500, 1000), 20);
         assert_eq!(batches_ahead(2, 0, 0), 2);
+    }
+
+    /// A session that targeted npc `npc_id`, called `name`.
+    fn npc_session(started_at: f64, npc_id: i64, name: &str) -> Json {
+        json!({
+            "startedAt": started_at,
+            "startedAtPrecise": started_at + 0.5,
+            "events": [],
+            "functions": {
+                "GetLocale": { "player": stream([(0.0, json!("enUS"))]) },
+                "UnitGUID": { "target": stream([(3.0, json!(format!("Creature-0-5208-0-7-{npc_id}-000031")))]) },
+                "UnitName": { "target": stream([(3.0, json!({ "1": name, "n": 2 }))]) },
+            },
+        })
+    }
+
+    #[test]
+    fn leaves_out_a_submission_that_saw_an_npc_only_an_unofficial_server_has_and_names_it() {
+        let checkout = Checkout::new();
+        checkout
+            .submission(
+                "2026-10/2026-10-01_000000Z_official.json",
+                &export_string(&[npc_session(100.0, 300000, "Official")]),
+            )
+            .submission(
+                "2026-10/2026-10-02_000000Z_private.json",
+                &export_string(&[titled_session(200.0, 96659, "Quest"), npc_session(300.0, 900100, "EverDawn")]),
+            );
+        let output = TempDir::new("output");
+
+        let meta = checkout.run(&output.0, 2).unwrap();
+
+        assert_eq!((meta.session_count, meta.submission_count), (1, 1));
+        assert_eq!(meta.unofficial_files.len(), 1);
+        assert_eq!(meta.unofficial_files[0].name, "2026-10/2026-10-02_000000Z_private.json");
+        assert_eq!(meta.unofficial_files[0].reasons, ["npc 900100"]);
+        let npcs = std::fs::read_to_string(output.0.join("foreverNpcTraces.lua")).unwrap();
+        assert!(npcs.contains("[300000] = {") && !npcs.contains("900100"), "{npcs}");
+    }
+
+    #[test]
+    fn leaves_out_the_copy_of_a_session_of_an_unofficial_submission_in_another_submission() {
+        let checkout = Checkout::new();
+        // The same session, exported twice: the newer export has met the unofficial npc, the older one not yet.
+        checkout
+            .submission(
+                "2026-10/2026-10-01_000000Z_early.json",
+                &export_string(&[npc_session(100.0, 300000, "Official")]),
+            )
+            .submission(
+                "2026-10/2026-10-02_000000Z_late.json",
+                &export_string(&[npc_session(100.0, 900100, "EverDawn")]),
+            );
+        let output = TempDir::new("output");
+
+        let meta = checkout.run(&output.0, 2).unwrap();
+
+        assert_eq!((meta.session_count, meta.submission_count), (0, 1));
+        assert_eq!(meta.unofficial_files.len(), 1);
     }
 
     #[test]
