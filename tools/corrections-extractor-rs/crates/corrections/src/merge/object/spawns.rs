@@ -10,7 +10,7 @@
 //! to it (token `questpoi`).
 
 use crate::merge::npc::spawns::{cluster_by_zone, CoordSupport};
-use crate::merge::spawn::{best_coordinates_by_zone, coord_key, distinct_coordinates_by_zone, find_exclusive_token, CoordKey};
+use crate::merge::spawn::{best_coordinates_by_zone, coord_key, distinct_coordinates_by_zone, find_exclusive_token, with_instances, CoordKey};
 use crate::observation::Observation;
 use crate::observers::spawn::{SpawnObservation, SpawnToken};
 use std::collections::HashMap;
@@ -34,12 +34,17 @@ const OBJECT_SPAWN_CLUSTER_RADIUS_YARDS: f64 = 10.0;
 ///
 /// questpoi observations overrule all others, then questnpc, then loot: when present, only that
 /// token's coordinates are kept. Without any, each coordinate keeps its highest-priority token.
+/// The dungeons an object was looted in are added as `[-1, -1]`, see `with_instances`.
 ///
 /// The positions are clustered and the clusters only a few of the object's sessions saw dropped,
 /// as npc spawns are. With `single_spawn_per_zone` (quest givers and enders, which stand still)
 /// only the cluster with the most observations is kept per zone. Unlike an npc, an object a
 /// window was opened for is not reduced to one spawn per zone: one id can stand in many places.
 pub fn merge_spawns(observations: &[Observation<SpawnObservation>], single_spawn_per_zone: bool) -> Spawns {
+    with_instances(observations, |seen| merge_positions(seen, single_spawn_per_zone))
+}
+
+fn merge_positions(observations: &[Observation<SpawnObservation>], single_spawn_per_zone: bool) -> Spawns {
     let exclusive_token = find_exclusive_token(observations, &EXCLUSIVE_TOKENS);
     let used: Vec<&Observation<SpawnObservation>> = observations
         .iter()
@@ -64,7 +69,7 @@ pub fn merge_spawns(observations: &[Observation<SpawnObservation>], single_spawn
 mod tests {
     use super::*;
     use crate::observation::{Confidence, SessionId};
-    use crate::observers::spawn::SpawnToken::{self, Loot, Npc, QuestNpc, QuestPoi, Target};
+    use crate::observers::spawn::SpawnToken::{self, Instance, Loot, Npc, QuestNpc, QuestPoi, Target};
 
     fn obs(zone_id: f64, x: f64, y: f64, t: f64, token: SpawnToken) -> Observation<SpawnObservation> {
         Observation::new(2843, SpawnObservation { zone_id, x, y, token }, Confidence::High, t)
@@ -77,6 +82,19 @@ mod tests {
             .find(|(id, _)| *id == zone_id)
             .map(|(_, points)| points.clone())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn places_an_object_looted_in_a_dungeon_at_minus_one_in_that_dungeon() {
+        let observations = [obs(16871.0, -1.0, -1.0, 1.0, Instance)];
+        assert_eq!(merge_spawns(&observations, false), [(16871.0, vec![[-1.0, -1.0]])]);
+        assert_eq!(merge_zone_id(&observations), 16871.0);
+    }
+
+    #[test]
+    fn keeps_the_positions_of_an_object_looted_in_a_dungeon_and_seen_outside_it() {
+        let observations = [obs(16871.0, -1.0, -1.0, 1.0, Instance), obs(40.0, 30.0, 30.0, 2.0, Loot)];
+        assert_eq!(merge_spawns(&observations, false), [(40.0, vec![[30.0, 30.0]]), (16871.0, vec![[-1.0, -1.0]])]);
     }
 
     #[test]

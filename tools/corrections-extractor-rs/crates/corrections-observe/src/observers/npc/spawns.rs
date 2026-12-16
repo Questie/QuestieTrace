@@ -13,12 +13,9 @@
 
 use crate::guid::GuidKind;
 use crate::observation::{Confidence, Observation};
-use crate::observers::item::npc_drops::loot_sources;
 use crate::observers::npc::encounters::npc_encounters;
-use crate::observers::spawn::{SpawnObservation, SpawnToken};
+use crate::observers::spawn::{instance_spawns, SpawnObservation, SpawnToken};
 use crate::probes::{player_pos_at, player_zone_at, to_questie_map_position};
-use crate::resources::instance_area_id;
-use rustc_hash::FxHashSet;
 use trace_data::stream::{get_stream, value_at};
 use trace_data::{KeyRef, Session, Value};
 
@@ -46,19 +43,7 @@ pub fn observe(session: &Session) -> Vec<Observation<SpawnObservation>> {
         };
         observations.push(Observation::new(encounter.npc_id, value, Confidence::High, encounter.t));
     }
-    let mut looted_in_instance = FxHashSet::default();
-    for source in loot_sources(session, GuidKind::Npc) {
-        let Some(zone_id) = source.map_id.and_then(instance_area_id) else { continue };
-        if looted_in_instance.insert((source.source_id, zone_id.to_bits())) {
-            let value = SpawnObservation {
-                zone_id,
-                x: -1.0,
-                y: -1.0,
-                token: SpawnToken::Instance,
-            };
-            observations.push(Observation::new(source.source_id, value, Confidence::High, source.t));
-        }
-    }
+    observations.extend(instance_spawns(session, GuidKind::Npc));
     observations
 }
 

@@ -12,7 +12,7 @@ use crate::js;
 use crate::merge::npc::zone_sizes::zone_size_yards;
 use crate::merge::spawn::{
     best_coordinates_by_zone, compare_coords, compare_numbers, coord_key, distinct_coordinates_by_zone, find_exclusive_token, in_js_property_order,
-    min_cluster_sessions, round_2_decimals, CoordKey,
+    min_cluster_sessions, round_2_decimals, with_instances, CoordKey,
 };
 use crate::observation::{Observation, SessionId};
 use crate::observers::spawn::{SpawnObservation, SpawnToken};
@@ -58,18 +58,7 @@ const CELLS_PER_RADIUS: f64 = 5.0;
 /// The dungeons an NPC was looted in (`instance` observations) are added to the zones it was seen
 /// in: it can be in both, as the creatures of a dungeon that also stand outside.
 pub fn merge_spawns(observations: &[Observation<SpawnObservation>], single_spawn_per_zone: bool) -> Spawns {
-    if !observations.iter().any(|obs| obs.value.token == SpawnToken::Instance) {
-        return merge_positions(observations, single_spawn_per_zone);
-    }
-    let (dungeons, seen): (Vec<_>, Vec<_>) = observations.iter().cloned().partition(|obs| obs.value.token == SpawnToken::Instance);
-    let mut spawns = merge_positions(&seen, single_spawn_per_zone);
-    for dungeon in dungeons {
-        if !spawns.iter().any(|(zone, _)| *zone == dungeon.value.zone_id) {
-            spawns.push((dungeon.value.zone_id, vec![[-1.0, -1.0]]));
-        }
-    }
-    spawns.sort_by(|a, b| compare_numbers(a.0, b.0));
-    spawns
+    with_instances(observations, |seen| merge_positions(seen, single_spawn_per_zone))
 }
 
 fn merge_positions(observations: &[Observation<SpawnObservation>], single_spawn_per_zone: bool) -> Spawns {
