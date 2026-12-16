@@ -13,10 +13,11 @@ Traces/*
 
 tools/decoder/input/*
 !tools/decoder/input/.gitkeep
-tools/decoder/output/*
-!tools/decoder/output/.gitkeep
 
-tools/trace-analyzer/node_modules/
+# Keep local dependencies and generated data ignored after a tool is removed.
+tools/*/node_modules/
+tools/*/output/*
+!tools/decoder/output/.gitkeep
 
 # Vendored Questie DB reference data, used only as a one-time manual reference
 # for deriving the Questie keys the extractor writes (tools/corrections-extractor-rs/crates/corrections/src/lua.rs).

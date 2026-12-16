@@ -5,18 +5,9 @@
 // receive time. Nothing else in a submission file (such as its free-text `nickname`) is read.
 
 import { existsSync, readdirSync, readFileSync } from "fs";
-import { basename, dirname, resolve } from "path";
-import { fileURLToPath } from "url";
+import { basename, resolve } from "path";
 import type { SessionRecord, TraceFile } from "../types";
 import { decodeExportString } from "./decode";
-
-const addonsDir = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../../..");
-
-/** TRACE_DATA_DIR, else the trace-data checkout next to the QuestieTrace checkout. */
-export function defaultTraceDataDir(): string {
-  const fromEnv = process.env.TRACE_DATA_DIR;
-  return fromEnv && fromEnv.length > 0 ? resolve(fromEnv) : resolve(addonsDir, "trace-data");
-}
 
 export interface SubmissionFile {
   path: string;
