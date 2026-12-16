@@ -13,3 +13,4 @@ pub mod resources;
 pub mod scalars;
 pub mod sessions;
 pub mod spawn;
+pub mod unofficial;

@@ -241,6 +241,16 @@ fn main() -> ExitCode {
             for skipped in &meta.skipped_files {
                 eprintln!("Skipped {}: {}", skipped.name, skipped.error);
             }
+            if !meta.unofficial_files.is_empty() {
+                let meta_path = args.output.join("meta.json");
+                let contributors: std::collections::HashSet<_> = meta.unofficial_files.iter().filter_map(|file| file.contributor.as_deref()).collect();
+                eprintln!(
+                    "{} submission(s) of {} contributor(s) left out as sent from an unofficial server (reasons in {})",
+                    meta.unofficial_files.len(),
+                    contributors.len(),
+                    std::path::absolute(&meta_path).unwrap_or(meta_path).display()
+                );
+            }
             if !meta.partial_files.is_empty() {
                 let meta_path = args.output.join("meta.json");
                 eprintln!(
