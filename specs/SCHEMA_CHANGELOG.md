@@ -17,6 +17,7 @@ Releases and their version: 9 = v1.0.0, v1.0.1 · 10 = v1.1.0, v1.1.1 · 11 = v1
 
 ## 22
 
+- **Added** `QuestLogZoneKey`, the `headerSortKey` of the quest-log header above each quest: `0x40000000` plus the area ID for zones, `0x20000000` plus the quest sort ID for sorts. **Consumers**: below this, only the header title (`QuestLogZone`) tells the zone, and areas with the same name cannot be told apart.
 - **Added** `PlayerKnownSpells` through `C_SpellBook` and `C_SkillInfo.GetSkillLineInfoByID` on Forever, where neither spells nor skills were recorded before. Skills are keyed by skill ID, also those under a collapsed header.
 - **Added** `C_Item.GetItemIDByGUID[itemGUID]` for item GUIDs in `UnitGUID`: the item that starts a quest. **Consumers**: Forever's `QUEST_DETAIL` reports `questStartItemID` 0, so this is the only source.
 - **Added** `UnitGUIDIsSecret[token]`: whether the client hid which unit a token was. **Consumers**: below 22 a hidden unit looks like no unit, or like the unit before it.
