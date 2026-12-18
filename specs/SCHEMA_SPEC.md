@@ -778,6 +778,14 @@ only observed raw API returns instead of those resets.
       },
     },
 
+    -- QuestLogZoneKey (scalar number): headerSortKey of that header. 0x40000000 + areaID
+    -- for zones, 0x20000000 + questSortID for sorts. Not recorded where headers have none.
+    ["QuestLogZoneKey"] = {
+      [56789] = {
+        { t = 0.500, tp = 0.50033, v = 1073741864 },
+      },
+    },
+
     ---- Parameterized by slot index ----
 
     -- GetLootSlotInfo (tuple, n=9; nil when loot window closed)
