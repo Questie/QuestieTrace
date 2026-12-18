@@ -32,6 +32,7 @@ local function LoadQuestLogTracker(env)
         title = row.title,
         isHeader = row.isHeader or false,
         questID = row.questID,
+        headerSortKey = row.headerSortKey,
       }
     end,
     GetLogIndexForQuestID = function(questID)
@@ -115,6 +116,34 @@ describe("QuestLog tracker", function()
     assert.are.equal("Westfall", zone[100][1].v)
     assert.are.equal("Westfall", zone[101][1].v)
     assert.are.equal("Loch Modan", zone[200][1].v)
+  end)
+
+  it("should record the header sort key as QuestLogZoneKey for each quest under it", function()
+    env.questLogRows = {
+      { title = "Ashenvale", isHeader = true, headerSortKey = 0x40000000 + 16169 },
+      { title = "A Quest", questID = 100 },
+      { title = "Cooking", isHeader = true, headerSortKey = 0x20000000 + 304 },
+      { title = "Third Quest", questID = 200 },
+    }
+
+    local capture = NewCapture()
+    InitAndSample(tracker, capture, env)
+
+    local key = capture.session.functions["QuestLogZoneKey"]
+    assert.are.equal(0x40000000 + 16169, key[100][1].v)
+    assert.are.equal(0x20000000 + 304, key[200][1].v)
+  end)
+
+  it("should not record QuestLogZoneKey when the headers have no sort key", function()
+    env.questLogRows = {
+      { title = "Westfall", isHeader = true },
+      { title = "A Quest", questID = 100 },
+    }
+
+    local capture = NewCapture()
+    InitAndSample(tracker, capture, env)
+
+    assert.is_nil(capture.session.functions["QuestLogZoneKey"])
   end)
 
   it("should not include header rows themselves in the QuestLog quest-ID stream", function()
