@@ -46,7 +46,9 @@ pub fn merge_zone_id(observations: &[Observation<SpawnObservation>]) -> f64 {
 
 /// `merge` over the positions seen, plus each dungeon the entity was looted in (`instance`
 /// observations) as `[-1, -1]`, unless it was seen in that zone: it can be in a dungeon and
-/// outside of it. Zones stay in JS property order.
+/// outside of it. Zones stay in JS property order. A single looting is enough for an instance
+/// spawn: it is not clustered or held to the minimum of sessions the seen positions are, as the
+/// loot itself shows the entity is in that dungeon.
 pub(crate) fn with_instances(observations: &[Observation<SpawnObservation>], merge: impl FnOnce(&[Observation<SpawnObservation>]) -> Spawns) -> Spawns {
     if !observations.iter().any(|obs| obs.value.token == SpawnToken::Instance) {
         return merge(observations);
