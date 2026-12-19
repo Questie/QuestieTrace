@@ -212,6 +212,20 @@ mod tests {
     }
 
     #[test]
+    fn should_capture_an_item_starter_whose_item_id_was_sampled_after_the_quest_event() {
+        let item_guid = "Item-5826-0-4000000C9BC29D8A";
+        let session = session_json(
+            json!({
+                "GetQuestID": [sample(3.0, 3.0, json!(87494))],
+                "UnitGUID": { "questnpc": [sample(3.0, 3.0, json!(item_guid))] },
+                "C_Item.GetItemIDByGUID": { item_guid: [sample(9.0, 9.0, json!(280459))] },
+            }),
+            vec![trace_event("QUEST_DETAIL", 3.0, 3.0, &[json!(0)])],
+        );
+        assert_eq!(observed(&session), [(87494, Item(280459), Confidence::High, 3.0)]);
+    }
+
+    #[test]
     fn should_not_capture_an_item_starter_from_an_item_guid_without_its_item_id() {
         let session = session_json(
             json!({
