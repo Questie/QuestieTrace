@@ -4,7 +4,7 @@
 use crate::js;
 use crate::resources::area_id_for_ui_map_id;
 use rustc_hash::FxHashSet;
-use trace_data::stream::{get_stream, nearest_by_time, unpack, value_at, DEFAULT_CORRELATION_WINDOW_SECONDS};
+use trace_data::stream::{entry_t, get_stream, nearest_by_time, unpack, value_at, DEFAULT_CORRELATION_WINDOW_SECONDS};
 use trace_data::{KeyRef, Session, Value};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -151,9 +151,13 @@ pub fn player_character_at(session: &Session, t: f64) -> Option<(f64, f64)> {
     Some((id_of("UnitRace")?, id_of("UnitClass")?))
 }
 
-/// The first `GetServerTime()` sample of the session: the realm time around its start.
+/// The realm time at the start of the session: its first `GetServerTime()` sample, less the
+/// seconds into the session it was taken at.
 pub fn session_server_time(session: &Session) -> Option<f64> {
-    get_stream(session, "GetServerTime", &[])?.first()?.get("v")?.as_num()
+    let sample = get_stream(session, "GetServerTime", &[])?.first()?;
+    let v = sample.get("v")?.as_num()?;
+    let t = entry_t(sample);
+    Some(if t.is_finite() { v - t } else { v })
 }
 
 /// Completed-quest streams in `functionsDelta`, preferred first (see CompletedQuests.lua).
