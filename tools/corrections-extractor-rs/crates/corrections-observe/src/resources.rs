@@ -9,7 +9,8 @@ use std::sync::LazyLock;
 
 // Each by its whole name, from this file: the observer version hashes the files it finds named
 // so (`build/observer_version.rs`), and refuses a name that is put together.
-const AREA_TABLE: &str = include_str!("../resources/AreaTable.1.60.1.70009.csv");
+const AREA_TABLE: &str = include_str!("../resources/AreaTable.1.60.1.71427.csv");
+const MAP: &str = include_str!("../resources/Map.1.60.1.71427.csv");
 const FACTION: &str = include_str!("../resources/Faction.1.60.1.71139.csv");
 const QUEST_SORT: &str = include_str!("../resources/QuestSort.1.60.1.70009.csv");
 const UI_MAP: &str = include_str!("../resources/UiMap.1.60.1.70009.csv");
@@ -136,6 +137,70 @@ pub fn area_id_for_ui_map_id(ui_map_id: Option<f64>) -> Option<f64> {
     AREA_ID_BY_UI_MAP_ID.get(&(id + 0.0).to_bits()).copied()
 }
 
+/// Map.InstanceType of a dungeon and of a raid.
+const DUNGEON_INSTANCE_TYPE: &str = "1";
+const RAID_INSTANCE_TYPE: &str = "2";
+
+/// A name as AreaTable and Map spell it, without the case, the punctuation and a leading "the".
+fn instance_name_key(name: &str) -> String {
+    let lowered = name.to_lowercase();
+    let name = lowered.strip_prefix("the ").unwrap_or(&lowered);
+    name.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Map id -> the AreaTable areaID of the dungeon or raid on it. Map.AreaTableID names it where the
+/// client does; else the top-level area of the map that is called like the map (a dungeon map can
+/// hold the area of the zone around its entrance too); else the map's first top-level area.
+static INSTANCE_AREA_ID_BY_MAP_ID: LazyLock<HashMap<i64, f64>> = LazyLock::new(|| {
+    let area_rows = parse_csv(AREA_TABLE);
+    let mut top_level_areas: HashMap<i64, Vec<(f64, String)>> = HashMap::new();
+    if let Some(header) = area_rows.first() {
+        let columns = ["ID", "AreaName_lang", "ContinentID", "ParentAreaID"].map(|name| column(header, name));
+        if let [Some(id), Some(name), Some(map), Some(parent)] = columns {
+            for row in &area_rows[1..] {
+                let cell = |index: usize| row.get(index).map_or("", String::as_str);
+                if js::number(cell(parent)) == 0.0 {
+                    top_level_areas
+                        .entry(js::number(cell(map)) as i64)
+                        .or_default()
+                        .push((js::number(cell(id)), instance_name_key(cell(name))));
+                }
+            }
+        }
+    }
+
+    let map_rows = parse_csv(MAP);
+    let mut areas = HashMap::new();
+    let Some(header) = map_rows.first() else { return areas };
+    let columns = ["ID", "MapName_lang", "InstanceType", "AreaTableID"].map(|name| column(header, name));
+    let [Some(id), Some(name), Some(instance_type), Some(area_table_id)] = columns else {
+        return areas;
+    };
+    for row in &map_rows[1..] {
+        let cell = |index: usize| row.get(index).map_or("", String::as_str);
+        if cell(instance_type) != DUNGEON_INSTANCE_TYPE && cell(instance_type) != RAID_INSTANCE_TYPE {
+            continue;
+        }
+        let map_id = js::number(cell(id)) as i64;
+        let named = js::number(cell(area_table_id));
+        let on_map = top_level_areas.get(&map_id).map(Vec::as_slice).unwrap_or_default();
+        let called_like_the_map = on_map.iter().find(|(_, area_name)| *area_name == instance_name_key(cell(name)));
+        if let Some(area) = (named != 0.0)
+            .then_some(named)
+            .or(called_like_the_map.or(on_map.first()).map(|&(area, _)| area))
+        {
+            areas.insert(map_id, area);
+        }
+    }
+    areas
+});
+
+/// The AreaTable areaID of the dungeon or raid whose instance map is `map_id` (the map id inside
+/// an NPC GUID); None for any other map.
+pub fn instance_area_id(map_id: i64) -> Option<f64> {
+    INSTANCE_AREA_ID_BY_MAP_ID.get(&map_id).copied()
+}
+
 /// zone-or-sort.ts: quest-log header title -> signed zoneOrSort (AreaTable ids positive,
 /// QuestSort ids negative). The first match of a name wins; areas before sorts.
 static ZONE_OR_SORT_BY_NAME: LazyLock<HashMap<String, f64>> = LazyLock::new(|| {
@@ -194,5 +259,21 @@ mod tests {
         assert_eq!(zone_or_sort_id_for_name(" dun morogh "), Some(1.0));
         assert_eq!(zone_or_sort_id_for_name("Epic"), Some(-1.0));
         assert_eq!(zone_or_sort_id_for_name("No Such Zone"), None);
+    }
+
+    #[test]
+    fn instance_maps_resolve_to_the_area_questie_knows_the_instance_by() {
+        assert_eq!(instance_area_id(36), Some(1581.0), "The Deadmines, not the Westfall area on its map");
+        assert_eq!(instance_area_id(230), Some(1584.0), "Blackrock Depths, named by Map.AreaTableID");
+        assert_eq!(instance_area_id(3001), Some(16667.0), "The Shaper's Terrace, not Excavation Site - Bael Modan");
+        assert_eq!(instance_area_id(3052), Some(16871.0), "The Barrow Deeps");
+        assert_eq!(instance_area_id(2981), Some(16597.0), "Hyjal Summit");
+    }
+
+    #[test]
+    fn maps_that_are_no_dungeon_or_raid_have_no_instance_area() {
+        assert_eq!(instance_area_id(0), None, "Eastern Kingdoms");
+        assert_eq!(instance_area_id(30), None, "Alterac Valley is a battleground");
+        assert_eq!(instance_area_id(-1), None);
     }
 }

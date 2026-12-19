@@ -535,9 +535,56 @@ fn with_quest_relations(records: Records, relations: &IndexMap<i64, QuestRelatio
     merged.into_iter().collect()
 }
 
+/// A record per item, plus itemKeys.startQuest for every item that starts an exported new quest,
+/// also items below MAX_IDS. Questie has one quest per item: an item starting several takes the
+/// lowest.
+fn with_start_quests(
+    mut items: IndexMap<i64, Record>,
+    started_by: &IndexMap<i64, started_by::StartedByValue>,
+    exported: &IndexMap<i64, (Option<Relation>, Option<Relation>)>,
+    max_quest: i64,
+) -> Vec<(i64, Record)> {
+    let mut start_quests: BTreeMap<i64, i64> = BTreeMap::new();
+    for (&quest_id, value) in started_by {
+        if quest_id <= max_quest || !exported.contains_key(&quest_id) {
+            continue;
+        }
+        for &item_id in &value.items {
+            start_quests
+                .entry(item_id)
+                .and_modify(|lowest| *lowest = (*lowest).min(quest_id))
+                .or_insert(quest_id);
+        }
+    }
+    for (item_id, quest_id) in start_quests {
+        items.entry(item_id).or_default().push(("startQuest".to_owned(), Js::Num(quest_id as f64)));
+    }
+    items.into_iter().collect()
+}
+
+/// The name the client gives a unit whose name it does not know yet (UNKNOWNOBJECT, per locale).
+/// It is no name: the NPC keeps the one other sessions saw.
+const UNKNOWN_NPC_NAMES: [&str; 9] = [
+    "Unknown",
+    "Unbekannt",
+    "Inconnu",
+    "Entidad desconocida",
+    "Desconhecido",
+    "Неизвестно",
+    "무엇인가",
+    "未知目标",
+    "未知",
+];
+
+fn without_unknown_npc_names(names: &mut ScalarSummary<String>) {
+    names.retain(|name| !UNKNOWN_NPC_NAMES.contains(&name.as_str()));
+}
+
 /// Merges every field and renders the modules. Each log of observations is read back (one segment
 /// at a time) where its field is merged; fields merged for two outputs are read once for both.
-pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) -> Result<Bundle> {
+pub fn finalize(mut acc: Accumulator, source_file_count: usize, generated_at: &str) -> Result<Bundle> {
+    without_unknown_npc_names(&mut acc.npc_name);
+    acc.lookups.npc_name.values_mut().for_each(without_unknown_npc_names);
     let max = MAX_IDS;
     let header = Header {
         source_file_count,
@@ -868,7 +915,7 @@ pub fn finalize(acc: Accumulator, source_file_count: usize, generated_at: &str) 
         .keys()
         .filter_map(|id| Some((*id, quest_names.get(id)?.clone())))
         .collect();
-    let exported_items: Vec<(i64, Record)> = items.below_max_dropped(max.item).into_iter().collect();
+    let exported_items: Vec<(i64, Record)> = with_start_quests(items.below_max_dropped(max.item), &started_by, &exported_relations, max.quest);
     let (lookups, lookup_items_missing) = finalize_lookups(&acc.lookups);
     let items_missing_from_csv = merge_items_missing_from_csv(
         exported_items
@@ -1236,6 +1283,22 @@ mod tests {
         assert!(starter.contains("[npcKeys.questStarts_add] = {96659}"), "{starter}");
         assert_eq!(record(npcs, 20002), None);
         assert_eq!(record(npcs, 20003), None);
+    }
+
+    #[test]
+    fn should_set_start_quest_on_the_items_that_start_an_exported_quest() {
+        // 5000 is an item Questie already knows: it keeps only the fields it lacks.
+        let mut sessions = started(QUEST, StartedByStarter::Item(280459), 5);
+        sessions.extend(started(QUEST + 1, StartedByStarter::Item(5000), 5));
+        let bundle = finalized(sessions);
+
+        let quest = record(module(&bundle, "foreverQuestTraces.lua"), QUEST).expect("the quest's record");
+        assert!(quest.contains("[questKeys.startedBy_add] = {nil,nil,{280459}}"), "{quest}");
+        let items = module(&bundle, "foreverItemTraces.lua");
+        let starter = record(items, 280459).expect("the starter item's record");
+        assert!(starter.contains(&format!("[itemKeys.startQuest] = {QUEST},")), "{starter}");
+        let known = record(items, 5000).expect("the known starter item's record");
+        assert!(known.contains(&format!("[itemKeys.startQuest] = {},", QUEST + 1)), "{known}");
     }
 
     #[test]
@@ -1880,6 +1943,22 @@ mod tests {
     #[test]
     fn writes_the_newest_name_of_a_renamed_npc() {
         assert_eq!(npc_lookup(["Axle Smoothslice", "Edine Sharphorn"]), "[30000] = {\"Edine Sharphorn\",nil},");
+    }
+
+    #[test]
+    fn should_keep_the_name_of_an_npc_the_newest_sessions_saw_as_unknown() {
+        for unknown in ["Unbekannt", "Entidad desconocida", "무엇인가", "未知"] {
+            assert_eq!(npc_lookup(["Grimm", unknown]), "[30000] = {\"Grimm\",nil},");
+        }
+        let seen: Vec<(&str, f64)> = [("Grimm", 0), ("Unknown", 1000)]
+            .into_iter()
+            .flat_map(|(name, at)| (0..6).map(move |n| (name, f64::from(at + n))))
+            .collect();
+        let bundle = finalized(sightings(&seen, |staged, name| {
+            staged.npc_name = SessionScalars::new(vec![obs(NPC, name.to_owned())]);
+        }));
+        let npc = record(module(&bundle, "foreverNpcTraces.lua"), NPC).expect("the npc's record");
+        assert!(npc.contains("[npcKeys.name] = \"Grimm\""), "{npc}");
     }
 
     #[test]

@@ -21,6 +21,8 @@ pub struct ParsedGuid<'g> {
     pub kind: GuidKind,
     /// npcID or objectID; only for npc and object GUIDs.
     pub id: Option<f64>,
+    /// The map the GUID was minted on: the instance map inside a dungeon or raid. Only for npc and object GUIDs.
+    pub map_id: Option<f64>,
     pub spawn_uid: Option<&'g str>,
 }
 
@@ -28,6 +30,7 @@ pub fn parse_guid(guid: Option<&str>) -> ParsedGuid<'_> {
     let unknown = ParsedGuid {
         kind: GuidKind::Unknown,
         id: None,
+        map_id: None,
         spawn_uid: None,
     };
     let Some(guid) = guid.filter(|g| !g.is_empty()) else { return unknown };
@@ -44,12 +47,14 @@ pub fn parse_guid(guid: Option<&str>) -> ParsedGuid<'_> {
         return ParsedGuid {
             kind,
             id: id.is_finite().then_some(id),
+            map_id: parts.get(3).map(|map| js::number(map)).filter(|map| map.is_finite()),
             spawn_uid: Some(parts[parts.len() - 1]),
         };
     }
     ParsedGuid {
         kind,
         id: None,
+        map_id: None,
         spawn_uid: None,
     }
 }
@@ -64,6 +69,12 @@ mod tests {
         assert_eq!((npc.kind, npc.id, npc.spawn_uid), (GuidKind::Npc, Some(823.0), Some("000031")));
         let object = parse_guid(Some("GameObject-0-5208-0-7-2843-0000399"));
         assert_eq!((object.kind, object.id), (GuidKind::Object, Some(2843.0)));
+    }
+
+    #[test]
+    fn creature_guids_carry_the_map_they_were_minted_on() {
+        assert_eq!(parse_guid(Some("Creature-0-3-3052-27655-266586-0000A1B2C3")).map_id, Some(3052.0));
+        assert_eq!(parse_guid(Some("Player-1234-0053656F")).map_id, None);
     }
 
     #[test]

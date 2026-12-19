@@ -79,8 +79,8 @@ type Seen = HashMap<SessionId, Option<f64>>;
 /// A session's server time; None when it was not recorded.
 pub type ServerTime<'t> = &'t dyn Fn(SessionId) -> Option<f64>;
 
-/// The server time of a turn-in: its session's, plus the seconds into the session it was made at
-/// (a session can last hours and span a change). None when the session has no server time.
+/// The server time of a turn-in: its session's start, plus the seconds into the session it was made
+/// at (a session can last hours and span a change). None when the session has no server time.
 fn turn_in_time(obs: &Observation<ReputationTurnInValue>, server_time: ServerTime) -> Option<f64> {
     server_time(obs.session).map(|start| if obs.t.is_finite() { start + obs.t } else { start })
 }
@@ -130,7 +130,14 @@ fn change_cutoffs(observations: &[&Observation<ReputationTurnInValue>], server_t
         for (amount, sessions) in amounts {
             let owners = (0..bases.len()).filter(|&at| bases[at] == amount.0 || is_bonus(amount.0, bases[at]));
             if let Some(owner) = owners.max_by(|&a, &b| bases[a].total_cmp(&bases[b])) {
-                groups[owner].extend(sessions);
+                for (&session, &time) in sessions {
+                    // A session seen with several amounts of a group keeps its newest time.
+                    let newest = groups[owner].entry(session).or_insert(time);
+                    *newest = match (*newest, time) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
             }
         }
         let newest: Vec<Option<f64>> = groups.iter().map(|group| group.values().flatten().copied().reduce(f64::max)).collect();
@@ -165,10 +172,11 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
             .is_none_or(|&cutoff| turn_in_time(obs, server_time).is_some_and(|time| time > cutoff))
     };
     // Turn-ins that could show a faction's change: those where it was not at a reputation limit.
-    let presence_needed = |faction_id: &Num| {
+    // A spillover's source narrows them to those of the source's current period too.
+    let presence_needed = |faction_id: &Num, source: Option<&Num>| {
         let showing = observations
             .iter()
-            .filter(|obs| !obs.value.capped.contains(&faction_id.0) && is_current(obs, faction_id));
+            .filter(|obs| !obs.value.capped.contains(&faction_id.0) && is_current(obs, faction_id) && source.is_none_or(|source| is_current(obs, source)));
         showing.count() as f64 * MIN_PRESENCE_SHARE
     };
 
@@ -192,7 +200,7 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
 
     let mut rewards: QuestReputationRewardValue = Vec::new();
     for (faction_id, amounts) in &sessions_by_faction {
-        if (turn_ins_by_faction[faction_id] as f64) < presence_needed(faction_id) {
+        if (turn_ins_by_faction[faction_id] as f64) < presence_needed(faction_id, None) {
             continue;
         }
         let supported: IndexMap<Num, &IndexSet<SessionId>> = amounts
@@ -252,9 +260,6 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
             continue;
         }
         let turn_ins: usize = sources.values().sum();
-        if (turn_ins as f64) < presence_needed(faction_id) {
-            continue;
-        }
         if spillover_sessions.get(faction_id).map_or(0, HashSet::len) < MIN_SESSIONS {
             continue;
         }
@@ -262,6 +267,9 @@ fn merge_for_player_faction(observations: &[&Observation<ReputationTurnInValue>]
             continue;
         };
         let Some(source_amount) = decided.get(source) else { continue };
+        if (turn_ins as f64) < presence_needed(faction_id, Some(source)) {
+            continue;
+        }
         if (count as f64) < turn_ins as f64 * MIN_AMOUNT_SHARE {
             continue;
         }

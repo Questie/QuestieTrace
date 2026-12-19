@@ -5,11 +5,15 @@
 //! player interacts with a chest or a node) and at each loot of an object (`loot`): one
 //! observation per spawn point seen, tagged with the token it came from. The merge is
 //! spawns_merge.rs.
+//!
+//! Inside a dungeon or raid the player's zone has no area, so a loot there gives no position:
+//! an object looted in one is observed in that dungeon at `-1, -1` instead.
 
+use crate::guid::GuidKind;
 use crate::observation::{Confidence, Observation};
 use crate::observers::object::encounters::object_encounters;
 use crate::observers::object::loots::object_loots;
-use crate::observers::spawn::{SpawnObservation, SpawnToken};
+use crate::observers::spawn::{instance_spawns, SpawnObservation, SpawnToken};
 use crate::probes::{player_pos_at, player_zone_at, to_questie_map_position};
 use trace_data::Session;
 
@@ -34,6 +38,7 @@ pub fn observe(session: &Session) -> Vec<Observation<SpawnObservation>> {
         };
         observations.push(Observation::new(object_id, value, Confidence::High, t));
     }
+    observations.extend(instance_spawns(session, GuidKind::Object));
     observations
 }
 
@@ -112,5 +117,48 @@ mod tests {
         };
         let events = vec![event(5.0, "LOOT_READY", json!({ "n": 0 }))];
         assert_eq!(observed_with_events(functions, events), [(673206, expected, Confidence::High, 5.0)]);
+    }
+
+    #[test]
+    fn places_an_object_looted_in_a_dungeon_at_minus_one_in_the_dungeon_of_its_guid() {
+        // Map 3052 is The Barrow Deeps, area 16871. A dungeon map has no area of the player's own.
+        let functions = json!({
+            "GetLootSlotLink": { "1": [{ "t": 5, "tp": 5, "v": "|Hitem:12345::::::::1::::::::::|h[Thing]|h[|r" }] },
+            "GetLootSourceInfo": { "1": [{ "t": 5, "tp": 5, "v": { "1": "GameObject-0-3-3052-27655-566779-0000A1B2C3", "2": 1, "n": 2 } }] },
+            "C_Map.GetBestMapForUnit": { "player": [{ "t": 0, "tp": 0, "v": 2900 }] },
+            "C_Map.GetPlayerMapPosition": { "player": [{ "t": 0, "tp": 0, "v": { "x": 0.5, "y": 0.5 } }] },
+        });
+        let expected = SpawnObservation {
+            zone_id: 16871.0,
+            x: -1.0,
+            y: -1.0,
+            token: SpawnToken::Instance,
+        };
+        let events = vec![event(5.0, "LOOT_READY", json!({ "n": 0 }))];
+        assert_eq!(observed_with_events(functions, events), [(566779, expected, Confidence::High, 5.0)]);
+    }
+
+    #[test]
+    fn observes_an_object_looted_in_a_dungeon_once() {
+        let looted = json!({ "1": "GameObject-0-3-3052-27655-566779-0000A1B2C3", "2": 1, "n": 2 });
+        let item = "|Hitem:12345::::::::1::::::::::|h[Thing]|h[|r";
+        let functions = json!({
+            "GetLootSlotLink": { "1": [{ "t": 5, "tp": 5, "v": item }, { "t": 9, "tp": 9, "v": item }] },
+            "GetLootSourceInfo": { "1": [{ "t": 5, "tp": 5, "v": looted }, { "t": 9, "tp": 9, "v": looted }] },
+        });
+        let events = vec![event(5.0, "LOOT_READY", json!({ "n": 0 })), event(9.0, "LOOT_READY", json!({ "n": 0 }))];
+        assert_eq!(observed_with_events(functions, events).len(), 1);
+    }
+
+    #[test]
+    fn leaves_an_object_looted_in_the_open_world_without_an_instance_spawn() {
+        let functions = json!({
+            "GetLootSlotLink": { "1": [{ "t": 5, "tp": 5, "v": "|Hitem:12345::::::::1::::::::::|h[Thing]|h[|r" }] },
+            "GetLootSourceInfo": { "1": [{ "t": 5, "tp": 5, "v": { "1": "GameObject-0-5208-0-7-673206-0000399", "2": 1, "n": 2 } }] },
+        });
+        let events = vec![event(5.0, "LOOT_READY", json!({ "n": 0 }))];
+        assert!(observed_with_events(functions, events)
+            .iter()
+            .all(|(_, spawn, _, _)| spawn.token != SpawnToken::Instance));
     }
 }

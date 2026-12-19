@@ -30,6 +30,8 @@ pub fn observe(session: &Session) -> Vec<Observation<NpcDrop>> {
 pub(crate) struct LootSource {
     pub item_id: i64,
     pub source_id: i64,
+    /// The map in the source's GUID.
+    pub map_id: Option<i64>,
     pub t: f64,
 }
 
@@ -69,6 +71,7 @@ pub(crate) fn loot_sources(session: &Session, kind: GuidKind) -> Vec<LootSource>
                         sources.push(LootSource {
                             item_id: link.item_id as i64,
                             source_id: id as i64,
+                            map_id: parsed.map_id.map(|map| map as i64),
                             t: entry_t(link_entry),
                         });
                     }
