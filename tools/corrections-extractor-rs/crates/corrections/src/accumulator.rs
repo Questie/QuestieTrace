@@ -5,6 +5,7 @@
 
 use crate::aggregate::{Num, SessionScalars};
 use crate::memory::FieldMemory;
+use crate::merge::ignored::without_ignored;
 use crate::merge::quest::characters::CharacterTally;
 use crate::merge::quest::required_skill::ProfessionTally;
 use crate::merge::scalars::ScalarSummary;
@@ -171,6 +172,7 @@ impl Accumulator {
     /// Adds one observed session; sessions must come in fold order. Every staged field is named
     /// here, so a field added to StagedSession and not collected is a compile error.
     pub fn add(&mut self, staged: StagedSession) -> Result<()> {
+        let staged = without_ignored(staged);
         let StagedSession {
             server_time,
             contributor_id,

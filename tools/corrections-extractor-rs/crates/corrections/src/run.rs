@@ -1587,6 +1587,44 @@ mod tests {
     }
 
     #[test]
+    fn keeps_what_it_observed_of_an_ignored_quest_in_the_store_but_exports_nothing_of_it() {
+        use crate::merge::ignored::IGNORED_QUEST_IDS;
+        let ignored = IGNORED_QUEST_IDS[0];
+        let key = "2026-10/2026-10-01_000000Z_a.json";
+        let checkout = Checkout::new();
+        let sessions = [
+            localized_session(1.0, "deDE", ignored, "Ignoriert"),
+            localized_session(2.0, "deDE", 96659, "Neu"),
+            titled_session(3.0, ignored, "Ignored"),
+            titled_session(4.0, 96659, "New"),
+        ];
+        checkout.submission(key, &export_string(&sessions));
+        let (store, output) = (TempDir::new("store"), TempDir::new("output"));
+
+        run(&checkout.run_keeping(&store, &output.0, 1), &|_| {}).unwrap();
+
+        for (file, text) in output_files(&output.0) {
+            if file != "meta.json" {
+                assert!(!text.contains(&format!("[{ignored}]")), "{file} names the quest: {text}");
+            }
+        }
+        assert!(read(&output.0.join("foreverQuestTraces.lua")).contains("[96659]"));
+        let file = std::fs::read_dir(&store.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "sqlite3"))
+            .expect("the store file");
+        let observed = crate::store::Reader::open(&file).unwrap().get(key).unwrap().expect("the submission's entry");
+        let names: Vec<i64> = observed
+            .sessions
+            .iter()
+            .filter_map(|session| session.staged.as_ref())
+            .flat_map(|staged| staged.quest_name.groups.iter().map(|group| group.entity_id))
+            .collect();
+        assert!(names.contains(&ignored), "{names:?}");
+    }
+
+    #[test]
     fn a_run_removes_its_spill_directory_whether_it_succeeds_or_not() {
         let checkout = Checkout::new();
         checkout.submission("2026-10/2026-10-01_000100Z_a.json", &export_string(&[titled_session(100.0, 96659, "A Title")]));

@@ -1,14 +1,73 @@
-//! NPCs and objects nothing is exported for: neither their own record nor where other records
-//! name them (item drops, quest starters and enders, quest objectives, the kill credit review).
-//! Port of `extract/emit/ignored.ts`.
+//! Quests, NPCs and objects nothing is exported for: not their own record, no translation, and not
+//! where other records name them (item drops, quest starters and enders, quest objectives, the
+//! kill credit review). Port of `extract/emit/ignored.ts`, with the quests added.
 
+use crate::aggregate::SessionScalars;
 use crate::merge::quest::objectives::QuestObjectivesValue;
+use crate::observation::Observation;
+use crate::observe::StagedSession;
 use crate::observers::quest::finished_by::FinishedByFinisher;
 use crate::observers::quest::started_by::StartedByStarter;
 use indexmap::IndexMap;
 
 pub const IGNORED_NPC_IDS: [i64; 1] = [6110000];
 pub const IGNORED_OBJECT_IDS: [i64; 1] = [7983211];
+/// Quests nothing is exported for.
+pub const IGNORED_QUEST_IDS: [i64; 1] = [236];
+
+/// The session without what it observed of an ignored quest, NPC or object: their own fields, their
+/// translations, and the drops of an ignored NPC or object. Nothing of them reaches any output (no
+/// trace module, no lookup), while the observation store keeps what was observed, as this runs
+/// after it, when a session is folded.
+///
+/// Not here, as they decide more than the ignored entity's own output (see `finalize`): the quest
+/// starters and finishers, whose ignored givers still count for a quest's faction splits and
+/// turn-in points, and the objectives, whose matches must still cover every objective the API
+/// reports. Both leave the ignored ids out of what they export.
+pub fn without_ignored(mut staged: StagedSession) -> StagedSession {
+    fn scalars<T>(summary: &mut SessionScalars<T>, ignored: &[i64]) {
+        summary.groups.retain(|group| !ignored.contains(&group.entity_id));
+    }
+    fn log<T>(observations: &mut Vec<Observation<T>>, ignored: &[i64]) {
+        observations.retain(|obs| !ignored.contains(&obs.entity_id));
+    }
+    let (quests, npcs, objects) = (&IGNORED_QUEST_IDS[..], &IGNORED_NPC_IDS[..], &IGNORED_OBJECT_IDS[..]);
+
+    scalars(&mut staged.zone_or_sort, quests);
+    scalars(&mut staged.quest_name, quests);
+    scalars(&mut staged.quest_level, quests);
+    scalars(&mut staged.objectives_text, quests);
+    scalars(&mut staged.objective_count, quests);
+    scalars(&mut staged.lookups.quest_name, quests);
+    scalars(&mut staged.lookups.objectives_text, quests);
+    log(&mut staged.quest_characters, quests);
+    log(&mut staged.quest_professions, quests);
+    log(&mut staged.required_level, quests);
+    log(&mut staged.objectives, quests);
+    log(&mut staged.trigger_end, quests);
+    log(&mut staged.started_by, quests);
+    log(&mut staged.finished_by, quests);
+    log(&mut staged.reputation_reward, quests);
+    log(&mut staged.quest_xp, quests);
+    log(&mut staged.quest_factions, quests);
+    log(&mut staged.turn_in_poi, quests);
+
+    scalars(&mut staged.npc_name, npcs);
+    scalars(&mut staged.npc_sub_name, npcs);
+    scalars(&mut staged.lookups.npc_name, npcs);
+    scalars(&mut staged.lookups.npc_sub_name, npcs);
+    log(&mut staged.npc_spawns, npcs);
+    log(&mut staged.npc_level, npcs);
+    log(&mut staged.npc_friendly_to_faction, npcs);
+    log(&mut staged.npc_rank, npcs);
+    staged.npc_drops.retain(|obs| !npcs.contains(&obs.value.npc_id));
+
+    scalars(&mut staged.object_name, objects);
+    scalars(&mut staged.lookups.object_name, objects);
+    log(&mut staged.object_spawns, objects);
+    staged.object_drops.retain(|obs| !objects.contains(&obs.value.object_id));
+    staged
+}
 
 /// TS `withoutIgnoredEntities`: the values of every entity but the ignored ones.
 pub fn without_ignored_entities<T>(values: IndexMap<i64, T>, ignored: &[i64]) -> IndexMap<i64, T> {

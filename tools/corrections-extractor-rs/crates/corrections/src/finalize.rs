@@ -1783,6 +1783,54 @@ mod tests {
         assert_eq!(record(module(&bundle, "foreverObjectTraces.lua"), IGNORED_OBJECT), None);
     }
 
+    #[test]
+    fn exports_nothing_of_an_ignored_quest() {
+        use crate::merge::ignored::IGNORED_QUEST_IDS;
+        let ignored = IGNORED_QUEST_IDS[0];
+        // As many sessions as a giver needs to be exported, so that the control quest's relation is.
+        let seen = || StagedSession {
+            quest_name: SessionScalars::new(vec![obs(ignored, "Ignored".to_owned()), obs(96659, "Kept".to_owned())]),
+            quest_level: SessionScalars::new(vec![obs(ignored, Num(10.0)), obs(96659, Num(10.0))]),
+            started_by: vec![obs(ignored, StartedByStarter::Creature(20001)), obs(96659, StartedByStarter::Creature(20001))],
+            ..StagedSession::default()
+        };
+        let bundle = finalized((0..MIN_GIVER_SESSIONS).map(|_| seen()).collect());
+        assert!(
+            record(module(&bundle, "foreverQuestTraces.lua"), 96659).is_some(),
+            "the control quest is exported"
+        );
+        assert_eq!(record(module(&bundle, "foreverQuestTraces.lua"), ignored), None);
+        let starter = record(module(&bundle, "foreverNpcTraces.lua"), 20001).expect("the giver's record");
+        assert!(starter.contains("[npcKeys.questStarts_add] = {96659}"), "{starter}");
+    }
+
+    #[test]
+    fn leaves_ignored_quests_npcs_and_objects_out_of_the_lookups() {
+        use crate::merge::ignored::IGNORED_QUEST_IDS;
+        use crate::observe::StagedLookups;
+        let ignored_quest = IGNORED_QUEST_IDS[0];
+        let german = |value: &str| Localized {
+            locale: "deDE".to_owned(),
+            value: value.to_owned(),
+        };
+        let seen = || StagedSession {
+            lookups: StagedLookups {
+                quest_name: SessionScalars::new(vec![obs(ignored_quest, german("Ignoriert")), obs(96659, german("Behalten"))]),
+                npc_name: SessionScalars::new(vec![obs(IGNORED_NPC, german("Ignoriert")), obs(823, german("Behalten"))]),
+                object_name: SessionScalars::new(vec![obs(IGNORED_OBJECT, german("Ignoriert")), obs(2843, german("Behalten"))]),
+                ..StagedLookups::default()
+            },
+            ..StagedSession::default()
+        };
+        let bundle = finalized(vec![seen(), seen()]);
+        for table in ["lookupQuests", "lookupNpcs", "lookupObjects"] {
+            let (_, modules) = bundle.lookups.iter().find(|(name, _)| *name == table).expect("lookup written");
+            let (_, lua) = modules.iter().find(|(locale, _)| locale == "deDE").expect("the locale's module");
+            assert!(lua.contains("Behalten"), "{table} keeps the control entry: {lua}");
+            assert!(!lua.contains("Ignoriert"), "{table}: {lua}");
+        }
+    }
+
     const NPC: i64 = 30000;
 
     /// One session per (value, server time), each with one observation of `field`'s value.
