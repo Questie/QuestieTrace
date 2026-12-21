@@ -100,7 +100,7 @@ understood, and the layer can go. Counted in November 2026:
 
 **Not part of it.** `trace-data`'s table-shape rules (when a Lua table is an array, key order) are how the data is
 read by both pipelines, and relations' parity rests on them. The arena, lazy decoding and the other speed work stay
-as they are ([HISTORY.md](HISTORY.md)).
+as they are.
 
 **What it costs.** Each item is checked against the output before it: the same values, or a difference that is
 understood and counted in the commit message. That needs a tool that compares two outputs by value (Lua modules

@@ -1,7 +1,7 @@
 # Rust extractors: what is strange or needs fixing
 
-Found while porting the corrections extractor to parity with TypeScript master `bb3a238`
-(December 5, 2026), in the reviews of that port, while validating the relations tie floor, and
+Found while porting the corrections extractor from TypeScript (December 5, 2026), in the reviews
+of that port, while validating the relations tie floor, and
 while building the observation store and the bucket reader (December 7).
 Each item says where it is, why it matters and what to do. The first section holds rules that
 came over from the TypeScript tool as they were and are worth another look.
@@ -39,8 +39,8 @@ did the same; each may not be what is wanted:
   panic on one. Worth one pass over the merges, validating numbers where they are read.
 - **Spawn clustering rules have no unit test that catches them.** Removing the requeue after
   refinement (772df0b), flipping the heap tie-break or setting `CELLS_PER_RADIUS` back to 10 leaves
-  every test in `merge/npc/spawns.rs` green. Only the 1% parity run catches them (32, 698 and 614
-  differing lines). TS has the same gap. A small hand-built layout per rule would do.
+  every test in `merge/npc/spawns.rs` green. Only comparing the output of a 1% sample before and after catches them
+  (32, 698 and 614 differing lines). A small hand-built layout per rule would do.
 - **One rule, two guards:** objectives without any matched objective are filtered in `finalize.rs`
   (`matched_objective_count(value) > 0`) and again by the Lua writer (`render_objectives` returns
   None). The finalize filter is not observable on its own.
