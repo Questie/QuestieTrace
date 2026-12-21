@@ -27,6 +27,10 @@ regex.workspace = true
 # The observation store: one SQLite file per observer version, its entries compressed.
 rusqlite.workspace = true
 zstd.workspace = true
+# --parquet: what was observed, as files DuckDB queries.
+parquet.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
 
 [dev-dependencies]
 corrections-observe = { workspace = true, features = ["test-support"] }

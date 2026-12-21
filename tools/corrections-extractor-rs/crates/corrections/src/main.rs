@@ -25,6 +25,7 @@ const USAGE: &str = "\
 Usage: corrections-extractor-rs [--trace-data DIR | --remote REMOTE:BUCKET | --offline]
                                 [--store DIR] [--output DIR] [--sample PERCENT] [--threads N]
                                 [--rclone-config FILE] [--spill-dir DIR] [--spill-segment-mib N]
+                                [--parquet] [--parquet-dir DIR]
 
 A run observes the submissions of the archive that it has not observed before, keeps what it
 observed in the store, and makes its output of the store.
@@ -58,6 +59,9 @@ observed in the store, and makes its output of the store.
   --spill-segment-mib N
                      MiB of a field's observations merged at a time: memory follows it, at a
                      few times as much (default: 256)
+  --parquet          also write what was observed in every replayed session as Parquet, with a
+                     views.sql for DuckDB (duckdb -init views.sql in that directory)
+  --parquet-dir DIR  where --parquet writes, and implies it (default: the output directory)
 
 Usage: corrections-extractor-rs --observer-version
   prints the version of the code that observes, which names the store's file";
@@ -72,6 +76,8 @@ struct Args {
     stats: bool,
     spill_dir: Option<PathBuf>,
     segment_mib: Option<u64>,
+    /// Where the Parquet files go; None for none.
+    parquet: Option<PathBuf>,
 }
 
 fn parse_sample(value: &str) -> Result<f64, String> {
@@ -123,6 +129,8 @@ fn parse_args() -> Result<Args, String> {
     let mut store = None;
     let mut spill_dir = None;
     let mut segment_mib = None;
+    let mut parquet = false;
+    let mut parquet_dir = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -146,6 +154,8 @@ fn parse_args() -> Result<Args, String> {
                 let mib = raw.parse::<u64>().ok().filter(|&mib| (1..=1 << 30).contains(&mib));
                 segment_mib = Some(mib.ok_or_else(|| format!("--spill-segment-mib must be a whole number from 1 to 1073741824 (got \"{raw}\")"))?);
             }
+            "--parquet" => parquet = true,
+            "--parquet-dir" => parquet_dir = Some(PathBuf::from(value()?)),
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("Unknown argument {other}\n\n{USAGE}")),
         }
@@ -169,6 +179,7 @@ fn parse_args() -> Result<Args, String> {
         Some(percent) => PathBuf::from("output").join(format!("sample-{percent}")),
         None => PathBuf::from("output"),
     });
+    let parquet = parquet_dir.or_else(|| parquet.then(|| output.clone()));
     Ok(Args {
         archive,
         store,
@@ -178,6 +189,7 @@ fn parse_args() -> Result<Args, String> {
         stats,
         spill_dir,
         segment_mib,
+        parquet,
     })
 }
 
@@ -223,6 +235,7 @@ fn main() -> ExitCode {
         stats: args.stats,
         spill_dir,
         segment_bytes: args.segment_mib.map_or(corrections::spilled::SEGMENT_BYTES, |mib| mib << 20),
+        parquet: args.parquet,
     };
     match run(&options, &|line| eprintln!("{line}")) {
         Ok(meta) => {
