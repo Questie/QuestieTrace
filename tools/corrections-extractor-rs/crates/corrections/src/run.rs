@@ -19,6 +19,7 @@ use crate::finalize::{finalize, Bundle, ItemMissingFromCsv};
 use crate::lua::iso_timestamp;
 use crate::merge::blocked_contributors::blocked_contributor;
 use crate::merge::unofficial::unofficial_reasons;
+use crate::parquet_export::{ParquetExport, Status};
 use crate::pipeline::process_in_order;
 use crate::store::{self, Reader, Store};
 use corrections_observe::submission::{observe_submission, ObservedSubmission};
@@ -51,6 +52,8 @@ pub struct Options {
     pub spill_dir: PathBuf,
     /// Bytes of a field's observations merged at a time ([`crate::spilled::SEGMENT_BYTES`]).
     pub segment_bytes: u64,
+    /// Where what was observed in every replayed session is written as Parquet; None for nowhere.
+    pub parquet: Option<PathBuf>,
 }
 
 /// meta.json: what a run read. Field names and order are those of the TS tool.
@@ -249,9 +252,26 @@ fn keep_copies_out(submission: &ObservedSubmission, used: &mut HashSet<SessionKe
     used.extend(submission.sessions.iter().filter_map(|session| session.key));
 }
 
-/// Folds what was observed in the submission `name`. `used` holds the sessions folded from
-/// newer submissions: a copy of one of them is skipped.
-fn fold(name: &str, submission: ObservedSubmission, acc: &mut Accumulator, tally: &mut Tally, used: &mut HashSet<SessionKey>) -> spill::Result<()> {
+/// Hands every session of a submission that is left out to the export.
+fn export_left_out(export: &mut Option<ParquetExport>, name: &str, rank: usize, submission: &ObservedSubmission, status: Status) {
+    if let Some(export) = export {
+        for (idx, session) in submission.sessions.iter().enumerate() {
+            export.session(name, rank, idx, session.key, status, session.staged.as_ref());
+        }
+    }
+}
+
+/// Folds what was observed in the submission `name`, the `rank`th newest. `used` holds the
+/// sessions folded from newer submissions: a copy of one of them is skipped.
+fn fold(
+    name: &str,
+    rank: usize,
+    submission: ObservedSubmission,
+    acc: &mut Accumulator,
+    tally: &mut Tally,
+    used: &mut HashSet<SessionKey>,
+    export: &mut Option<ParquetExport>,
+) -> spill::Result<()> {
     if let Some(error) = submission.error {
         tally.skipped_files.push(SkippedFile { name: name.to_owned(), error });
         return Ok(());
@@ -262,6 +282,7 @@ fn fold(name: &str, submission: ObservedSubmission, acc: &mut Accumulator, tally
             contributor,
             reasons,
         });
+        export_left_out(export, name, rank, &submission, Status::Unofficial);
         keep_copies_out(&submission, used);
         return Ok(());
     }
@@ -271,6 +292,7 @@ fn fold(name: &str, submission: ObservedSubmission, acc: &mut Accumulator, tally
             contributor: Some(contributor),
             reasons: vec!["blocked contributor".to_owned()],
         });
+        export_left_out(export, name, rank, &submission, Status::Blocked);
         keep_copies_out(&submission, used);
         return Ok(());
     }
@@ -282,10 +304,16 @@ fn fold(name: &str, submission: ObservedSubmission, acc: &mut Accumulator, tally
             dropped_exports: submission.dropped_exports,
         });
     }
-    for session in submission.sessions {
+    for (idx, session) in submission.sessions.into_iter().enumerate() {
         if session.repeated || session.key.is_some_and(|key| !used.insert(key)) {
             tally.duplicates += 1;
+            if let Some(export) = export {
+                export.session(name, rank, idx, session.key, Status::Duplicate, session.staged.as_ref());
+            }
             continue;
+        }
+        if let Some(export) = export {
+            export.session(name, rank, idx, session.key, Status::Used, session.staged.as_ref());
         }
         if let Some(staged) = session.staged {
             acc.add(staged)?;
@@ -374,10 +402,24 @@ fn run_as(options: &Options, version: &str, log: &dyn Fn(&str)) -> Result<Meta, 
     };
 
     let spill = SpillDir::create(&options.spill_dir)?;
-    let written = replay(options, store.path(), &names, &spill.path, log).and_then(|(bundle, meta)| {
-        write_outputs(&options.output, &bundle, &meta).map_err(|e| format!("Writing {} failed: {e}", options.output.display()))?;
-        Ok(meta)
-    });
+    let written = options
+        .parquet
+        .as_deref()
+        .map(|dir| {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("Creating {} failed: {e}", dir.display()))
+                .and_then(|()| ParquetExport::create(dir))
+        })
+        .transpose()
+        .and_then(|mut export| {
+            let (bundle, meta) = replay(options, store.path(), &names, &spill.path, &mut export, log)?;
+            write_outputs(&options.output, &bundle, &meta).map_err(|e| format!("Writing {} failed: {e}", options.output.display()))?;
+            if let Some(export) = export {
+                let dir = export.finish()?;
+                log(&format!("Wrote the observations as parquet to {}", dir.display()));
+            }
+            Ok(meta)
+        });
     // What the run wrote is complete either way; the spill directory only held its observations.
     if let Err(error) = spill.remove() {
         log(&format!("WARNING: {error}. Remove it before the next run."));
@@ -407,7 +449,14 @@ fn run_as(options: &Options, version: &str, log: &dyn Fn(&str)) -> Result<Meta, 
 
 /// Step 2: folds the stored observations of the submissions `names`, newest first, then merges
 /// and renders the output. The fold's observations go to logs in `spill_dir`.
-fn replay(options: &Options, store: &Path, names: &[String], spill_dir: &Path, log: &dyn Fn(&str)) -> Result<(Bundle, Meta), String> {
+fn replay(
+    options: &Options,
+    store: &Path,
+    names: &[String],
+    spill_dir: &Path,
+    export: &mut Option<ParquetExport>,
+    log: &dyn Fn(&str),
+) -> Result<(Bundle, Meta), String> {
     let spill_failed = |error: spill::Error| format!("The observations in {} could not be written or read back: {error:#}", spill_dir.display());
     let mut acc = Accumulator::create(spill_dir, options.segment_bytes).map_err(spill_failed)?;
     let mut tally = Tally::default();
@@ -439,13 +488,19 @@ fn replay(options: &Options, store: &Path, names: &[String], spill_dir: &Path, l
             let fold_started = Instant::now();
             let before = done;
             done += stored.len();
+            let start = chunks[index].start;
             let folded = names[chunks[index].clone()]
                 .iter()
                 .zip(stored)
-                .try_for_each(|(name, submission)| fold(name, submission, &mut acc, &mut tally, &mut used));
+                .enumerate()
+                .try_for_each(|(i, (name, submission))| fold(name, start + i, submission, &mut acc, &mut tally, &mut used, export));
             folding += fold_started.elapsed();
             if progress_due(before, done, names.len()) {
                 log(&format!("[{done}/{}] submissions replayed", names.len()));
+            }
+            if let Some(error) = export.as_ref().and_then(ParquetExport::error) {
+                read_error = Some(error.to_owned());
+                return ControlFlow::Break(());
             }
             match folded {
                 Ok(()) => ControlFlow::Continue(()),
@@ -684,6 +739,7 @@ mod tests {
                 stats: false,
                 spill_dir: self.dir.0.join("spill"),
                 segment_bytes: crate::spilled::SEGMENT_BYTES,
+                parquet: None,
             }
         }
 
@@ -773,6 +829,7 @@ mod tests {
             stats: false,
             spill_dir: packed.0.join("spill"),
             segment_bytes: crate::spilled::SEGMENT_BYTES,
+            parquet: None,
         };
         let packed_meta = run(&options(Archive::Directory(packed.0.clone()), &from_packs), &|_| {}).unwrap();
 
@@ -860,6 +917,7 @@ mod tests {
             stats: false,
             spill_dir: directory.0.join("spill"),
             segment_bytes: crate::spilled::SEGMENT_BYTES,
+            parquet: None,
         }
     }
 
@@ -1700,5 +1758,111 @@ mod tests {
         assert!(output.0.join("lookupItems").is_dir());
         assert!(!output.0.join(".lookups-staging").exists());
         assert!(output.0.join("meta.json").exists());
+    }
+
+    /// Every value of the column `name` of a Parquet file, as text; null as "null".
+    fn parquet_column(path: &Path, name: &str) -> Vec<String> {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Float64Type, Int32Type, Int64Type};
+        use arrow_array::Array;
+        use arrow_schema::DataType;
+        let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut values = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let column = batch.column_by_name(name).unwrap_or_else(|| panic!("no column {name}"));
+            for row in 0..column.len() {
+                values.push(if column.is_null(row) {
+                    "null".to_owned()
+                } else {
+                    match column.data_type() {
+                        DataType::Utf8 => column.as_string::<i32>().value(row).to_owned(),
+                        DataType::Int32 => column.as_primitive::<Int32Type>().value(row).to_string(),
+                        DataType::Int64 => column.as_primitive::<Int64Type>().value(row).to_string(),
+                        DataType::Float64 => column.as_primitive::<Float64Type>().value(row).to_string(),
+                        DataType::Boolean => column.as_boolean().value(row).to_string(),
+                        other => panic!("column {name} is {other}"),
+                    }
+                });
+            }
+        }
+        values
+    }
+
+    /// The rows of a Parquet file, each its `columns` joined by "|".
+    fn parquet_rows(path: &Path, columns: &[&str]) -> Vec<String> {
+        let columns: Vec<Vec<String>> = columns.iter().map(|name| parquet_column(path, name)).collect();
+        (0..columns[0].len())
+            .map(|row| columns.iter().map(|column| column[row].as_str()).collect::<Vec<_>>().join("|"))
+            .collect()
+    }
+
+    #[test]
+    fn should_write_every_replayed_session_and_what_was_observed_in_it_as_parquet() {
+        let checkout = Checkout::new();
+        let (old, new) = ("2026-09/2026-09-01_000000Z_old.json", "2026-10/2026-10-01_000000Z_new.json");
+        checkout
+            .submission(old, &export_string(&[titled_session(100.0, 96659, "Old Title")]))
+            .submission(
+                new,
+                &export_string(&[titled_session(100.0, 96659, "New Title"), localized_session(300.0, "deDE", 96661, "Der Titel")]),
+            );
+        let (output, parquet) = (TempDir::new("output"), TempDir::new("parquet"));
+        let store = TempDir::new("store");
+        let options = Options {
+            parquet: Some(parquet.0.clone()),
+            ..checkout.run_keeping(&store, &output.0, 2)
+        };
+
+        run(&options, &|_| {}).unwrap();
+
+        let sessions = parquet_rows(
+            &parquet.0.join("sessions.parquet"),
+            &["submission", "rank", "idx", "session_key", "status", "observed"],
+        );
+        assert_eq!(
+            sessions,
+            [
+                format!("{new}|0|0|100:100.5|used|true"),
+                format!("{new}|0|1|300:300.5|used|true"),
+                format!("{old}|1|0|100:100.5|duplicate|true"),
+            ]
+        );
+        let observations = parquet_rows(
+            &parquet.0.join("observations.parquet"),
+            &["submission", "idx", "kind", "field", "entity", "locale", "value", "count"],
+        );
+        assert!(
+            observations.contains(&format!("{new}|0|scalar|quest_name|96659|null|\"New Title\"|1")),
+            "{observations:#?}"
+        );
+        assert!(
+            observations.contains(&format!("{new}|1|lookup|quest_name|96661|deDE|\"Der Titel\"|1")),
+            "{observations:#?}"
+        );
+        // The copy that was not used is there too, for the views to leave out.
+        assert!(
+            observations.contains(&format!("{old}|0|scalar|quest_name|96659|null|\"Old Title\"|1")),
+            "{observations:#?}"
+        );
+        assert!(read(&parquet.0.join("views.sql")).contains("CREATE OR REPLACE VIEW observations"));
+        assert!(!parquet.0.join(".parquet-staging").exists());
+    }
+
+    #[test]
+    fn should_write_no_parquet_unless_asked() {
+        let checkout = Checkout::new();
+        checkout.submission("2026-10/2026-10-01_000000Z_a.json", &export_string(&[titled_session(1.0, 96659, "Title")]));
+        let output = TempDir::new("output");
+
+        checkout.run(&output.0, 2).unwrap();
+
+        for name in ["sessions.parquet", "observations.parquet", "views.sql", ".parquet-staging"] {
+            assert!(!output.0.join(name).exists(), "{name}");
+        }
     }
 }

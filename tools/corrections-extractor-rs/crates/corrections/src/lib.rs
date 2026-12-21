@@ -11,6 +11,7 @@ pub mod finalize;
 pub mod lua;
 pub mod memory;
 pub mod merge;
+pub mod parquet_export;
 pub mod pipeline;
 pub mod run;
 pub mod spilled;
