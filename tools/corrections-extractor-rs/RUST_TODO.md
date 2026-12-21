@@ -111,9 +111,6 @@ it reads the packs straight from the archive bucket (`--remote`), keeps what it 
 - **The replay folds on one thread.** Reading the store is spread over the threads; the fold is not, and it is
   most of a run that finds nothing new. Fields do not depend on each other in the fold, so they could be folded
   side by side.
-- **Nothing shows the observations behind one value.** The TypeScript store could be queried with SQL
-  (`views.sql`). Here an entry is bytes only this tool reads. A command that prints what was observed for one
-  quest or NPC, per submission and session, would answer "why did it export this"; the replay has all it needs.
 - **The store is not shared.** Each machine observes for itself. Entries depend on the submission and the
   observer version alone, so the store of one machine is as good on another: a run on the server could publish
   its store beside the packs, and a run elsewhere could start from it, when it runs the same observer version.
