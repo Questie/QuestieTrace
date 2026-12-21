@@ -111,25 +111,16 @@ in `corrections-observe` or `trace-data` gives the store another version, so the
 **When.** It was the next step of the plan the Rust tools were built by, and byte parity kept it out until now. It
 has no date: nothing in it changes what the output means.
 
-## Audits of what was observed
+## The unit token of starters and finishers
 
-**What it fixes.** The TypeScript tool kept every observation in Parquet and wrote `views.sql`, so "which sessions
-saw this spawn, and through which unit token" was one DuckDB query (ADR 0005). The Rust store holds bytes only the
-tool reads, and the unit token of each `startedBy` and `finishedBy` observation (TypeScript `62cad93`) is not
-observed at all.
+**What it fixes.** `--parquet` makes what was observed queryable with DuckDB again ([OUTPUT.md](OUTPUT.md#parquet)),
+but the unit token of each `startedBy` and `finishedBy` observation (TypeScript `62cad93`, ADR 0005) is not observed
+at all, so "through which unit token" cannot be asked.
 
-**The idea.** One of:
-- write the observations a run made as JSON lines, which DuckDB reads directly (`read_json`), one file per run and
-  no new dependency, and port the useful `views.sql` queries;
-- write Parquet as the TypeScript store did (the `arrow` and `parquet` crates are large);
-- no audit output.
+**The idea.** Observe it, and render it in the `value` of those rows. Observing the unit token changes what is
+observed: the store gets another version.
 
-The first was the recommendation when this was last discussed (November 2026). Observing the unit token changes
-what is observed: the store gets another version.
-
-**When.** Before the habit of auditing is lost: the first time a wrong value in the output has to be traced back to
-its sessions. [RUST_TODO.md](RUST_TODO.md) has the smaller version of it, a command that prints what was observed
-for one quest or NPC.
+**When.** The first time a wrong starter or finisher has to be traced back to how it was seen.
 
 ## One home for the extraction rules
 

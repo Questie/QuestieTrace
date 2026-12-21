@@ -83,6 +83,8 @@ cargo run --release -- --trace-data ../../../trace-data    # a trace-data JSON c
 | `--threads N` | one per core | Threads that read, decode and observe, and that read the store. With `--remote` each downloads its own batches, so more threads than cores help when the download is what the run waits for |
 | `--spill-dir DIR` | `<output>.spill`, beside the output | Where the observations of the fields with a custom merge go while the run lasts. It must be missing, empty, or left by a stopped run; it is emptied at the end, and removed if the run made it |
 | `--spill-segment-mib N` | 256 | How much of one field's observations is merged at a time: memory follows it, at a few times as much |
+| `--parquet` | off | Also write what was observed in every replayed session as Parquet, for DuckDB: see [OUTPUT.md](OUTPUT.md#parquet) |
+| `--parquet-dir DIR` | the output directory | Where `--parquet` writes; implies it |
 
 While a run replays, the fold's observations need about 50 KB of disk per submission (30 GB for 600k), plus room for one copy of the largest field while it is split into segments; each field's file is deleted once merged. Memory stays at a few GB whatever the size of the archive, except that one entity's observations are always merged together.
 

@@ -27,6 +27,22 @@ The results are written to `output/`:
 
 The trace analyzer's Extract tab offers the five `forever*Traces.lua` modules for copying or downloading.
 
+### Parquet
+
+With `--parquet` a run also writes what was observed in every session it replayed, to the output directory or `--parquet-dir`, for queries with DuckDB:
+
+```sh
+cd output && duckdb -init views.sql -c "SELECT * FROM observations WHERE field = 'npc_spawns' AND entity = 20001"
+```
+
+| File | Content |
+|---|---|
+| `sessions.parquet` | One row per session of every replayed submission that could be read: `submission`, its `rank` (0 is the newest), the session's `idx` in it, `session_key` (`startedAt:startedAtPrecise`), `status`, `contributor`, `server_time` and whether it was `observed` (a Forever session). `status` is `used` when the session went into the output, `duplicate` when a newer copy did, `unofficial` or `blocked` when its submission was left out |
+| `observations.parquet` | One row per observation: `submission`, `idx`, `kind`, `field` (the Rust field name, such as `quest_name` or `npc_spawns`), `entity`, `locale`, `confidence`, `value` (JSON), `t` (seconds into the session), `count`, `max_t`, `latest_t`. Fields with a custom merge (`kind` `custom`) have a row per observation. Scalar fields (`scalar`) and translations (`lookup`, with their `locale`) are summarized per session and value as they are observed, so their row stands for `count` observations, `t` being the first one's |
+| `views.sql` | The views `sessions`, `observations` (of the used sessions, with their session's columns) and `all_observations` (whatever the status) |
+
+Each run writes them anew, to a staging directory first: a run that fails before its output is written leaves the last run's.
+
 ### Translations
 
 The same run writes Questie l10n lookup modules for every non-enUS locale found in the Forever traces, one directory per entity (`output/lookupNpcs/`, `output/lookupQuests/`, `output/lookupItems/`, `output/lookupObjects/`) with one file per locale (e.g. `output/lookupItems/deDE.lua`). Lookups cover all observed IDs, including Classic IDs. NPC subnames come from the mouseover tooltip (`UnitSubName`); NPCs without an observed subname get `nil`. Traces recorded with schema 21 or later carry the NPC's GUID with each subname (`UnitSubNameGUID`). For older traces the NPC is inferred: it is the one targeted within a second after the subname was shown, outside of combat (see `crates/corrections-observe/src/observers/npc/sub_name.rs`). Because subnames are sometimes attached to a neighbouring NPC, a subname is only exported when at least two sessions with a server time saw it and it has twice the sessions of any other value for that NPC (`aggregate_agreed` in `crates/corrections/src/merge/scalars.rs`).
