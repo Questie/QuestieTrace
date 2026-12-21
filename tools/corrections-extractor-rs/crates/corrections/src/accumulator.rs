@@ -176,6 +176,8 @@ impl Accumulator {
         let StagedSession {
             server_time,
             contributor_id,
+            // Only exported, with --parquet: the output does not depend on the client.
+            client: _,
             zone_or_sort,
             quest_name,
             quest_level,

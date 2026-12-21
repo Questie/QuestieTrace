@@ -1822,14 +1822,24 @@ mod tests {
 
         let sessions = parquet_rows(
             &parquet.0.join("sessions.parquet"),
-            &["submission", "rank", "idx", "session_key", "status", "observed"],
+            &[
+                "submission",
+                "rank",
+                "idx",
+                "session_key",
+                "status",
+                "interface_version",
+                "build",
+                "client_locale",
+                "observed",
+            ],
         );
         assert_eq!(
             sessions,
             [
-                format!("{new}|0|0|100:100.5|used|true"),
-                format!("{new}|0|1|300:300.5|used|true"),
-                format!("{old}|1|0|100:100.5|duplicate|true"),
+                format!("{new}|0|0|100:100.5|used|null|null|enUS|true"),
+                format!("{new}|0|1|300:300.5|used|null|null|deDE|true"),
+                format!("{old}|1|0|100:100.5|duplicate|null|null|enUS|true"),
             ]
         );
         let observations = parquet_rows(

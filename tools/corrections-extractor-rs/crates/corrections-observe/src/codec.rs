@@ -8,7 +8,7 @@
 
 use crate::aggregate::{Num, SessionGroup, SessionScalars};
 use crate::observation::{Confidence, Localized, Observation, SessionId};
-use crate::observe::{StagedLookups, StagedSession};
+use crate::observe::{SessionClient, StagedLookups, StagedSession};
 use crate::observers::item::{npc_drops::NpcDrop, object_drops::ObjectDrop};
 use crate::observers::npc::friendly_to_faction::FactionReactionValue;
 use crate::observers::quest::characters::ProfessionsValue;
@@ -165,9 +165,15 @@ codec_struct!(StagedLookups {
     item_name,
     object_name
 });
+codec_struct!(SessionClient {
+    interface_version,
+    build,
+    locale
+});
 codec_struct!(StagedSession {
     server_time,
     contributor_id,
+    client,
     zone_or_sort,
     quest_name,
     quest_level,
@@ -261,6 +267,11 @@ mod tests {
         StagedSession {
             server_time: Some(1_790_813_100.5),
             contributor_id: Some(contributor.to_owned()),
+            client: SessionClient {
+                interface_version: Some(16001),
+                build: Some(65432),
+                locale: Some("deDE".to_owned()),
+            },
             quest_name: SessionScalars::new(vec![
                 observation(96659, "The Title".to_owned(), 3.0),
                 observation(96659, "The Title".to_owned(), 4.0),
@@ -350,6 +361,7 @@ mod tests {
         assert_eq!(sessions, [(key, false, true), (key, true, false), (None, false, false)]);
         let staged = read.sessions[0].staged.as_ref().unwrap();
         assert_eq!((staged.server_time, staged.contributor_id.as_deref()), (Some(1_790_813_100.5), Some("c0ffee")));
+        assert_eq!(staged.client, written.sessions[0].staged.as_ref().unwrap().client);
         // Two observations of one title are one group that counts two.
         let title = &staged.quest_name.groups[0];
         assert_eq!(
