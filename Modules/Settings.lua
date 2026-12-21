@@ -48,7 +48,7 @@ function Core.RegisterSettingsPanel()
   Settings.CreateCheckbox(
     category,
     setting,
-    l10n("Allow QuestieTrace to collect anonymized gameplay data, such as quest progress, positions, and loot. Your data stays on your machine unless you choose to export and share it.")
+    l10n("Allow QuestieTrace to record gameplay, including quest progress, positions, loot and a snapshot of your Questie settings if loaded? Data stays on this device unless you export and share it.")
   )
   if (CreateSettingsButtonInitializer and layout) then
     local addSearchTags = true

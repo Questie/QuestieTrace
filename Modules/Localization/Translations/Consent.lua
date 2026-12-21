@@ -5,17 +5,17 @@ local Core = QuestieTraceCore
 local l10n = Core.l10n
 
 local consentLocales = {
-  ["Help improve Questie by allowing QuestieTrace to collect anonymized gameplay data, such as quest progress, positions, and loot. Your data stays on your machine unless you choose to export and share it. Do you want to help out Questie?"] = {
+  ["Allow QuestieTrace to record gameplay, including quest progress, positions, loot and a snapshot of your Questie settings if loaded? Data stays on this device unless you export and share it."] = {
     ["enUS"] = true,
-    ["deDE"] = "Hilf uns, Questie zu verbessern, indem du QuestieTrace erlaubst, anonymisierte Spieldaten wie Questfortschritt, Positionen und Beute zu sammeln. Deine Daten bleiben auf deinem Rechner, es sei denn, du entscheidest dich, sie zu exportieren und zu teilen. Möchtest du Questie helfen?", -- 🤖
-    ["esES"] = "Ayuda a mejorar Questie permitiendo que QuestieTrace recopile datos de juego anonimizados, como progreso de misiones, posiciones y botín. Tus datos permanecen en tu computadora a menos que decidas exportarlos y compartirlos. ¿Deseas ayudar a Questie?", -- 🤖
-    ["esMX"] = "Ayuda a mejorar Questie permitiendo que QuestieTrace recopile datos de juego anonimizados, como progreso de misiones, posiciones y botín. Tus datos permanecen en tu computadora a menos que decidas exportarlos y compartirlos. ¿Deseas ayudar a Questie?", -- 🤖
-    ["frFR"] = "Aidez-nous à améliorer Questie en permettant à QuestieTrace de collecter des données de jeu anonymisées, telles que la progression des quêtes, les positions et le butin. Vos données restent sur votre ordinateur, sauf si vous choisissez de les exporter et de les partager. Voulez-vous aider Questie ?", -- 🤖
-    ["koKR"] = "QuestieTrace가 퀘스트 진행 상황, 위치, 전리품 등의 익명화된 게임 데이터를 수집하도록 허용하여 Questie 개선을 도와주세요. 당신의 데이터는 당신의 기기에 보관되며, 당신이 내보내고 공유하기로 선택하지 않는 한 공유되지 않습니다. Questie를 도와주시겠어요?", -- 🤖
-    ["ptBR"] = "Ajude a melhorar o Questie permitindo que o QuestieTrace colete dados de jogo anonimizados, como progresso de missões, posições e saques. Seus dados permanecem no seu computador, a menos que você decida exportá-los e compartilhá-los. Você gostaria de ajudar o Questie?", -- 🤖
-    ["ruRU"] = "Помогите улучшить Questie, разрешив QuestieTrace собирать анонимизированные данные игровой сессии, такие как прогресс заданий, позиции и добыча. Ваши данные остаются на вашем компьютере, если вы сами не решите экспортировать и поделиться ими. Вы хотите помочь Questie?", -- 🤖
-    ["zhCN"] = "通过允许 QuestieTrace 收集匿名游戏数据（如任务进度、位置和战利品）来帮助改进 Questie。您的数据保留在您的计算机上，除非您选择导出并分享。您想帮助 Questie 吗？", -- 🤖
-    ["zhTW"] = "透過允許 QuestieTrace 收集匿名遊戲資料（如任務進度、位置和戰利品）來幫助改善 Questie。您的資料保留在您的電腦上，除非您選擇匯出並分享。您想幫助 Questie 嗎？", -- 🤖
+    ["deDE"] = "Darf QuestieTrace Spieldaten wie Questfortschritt, Positionen, Beute und bei geladenem Questie deine aktuellen Questie-Einstellungen aufzeichnen? Die Daten bleiben auf diesem Gerät, bis du sie exportierst und teilst.", -- 🤖
+    ["esES"] = "¿Permites que QuestieTrace registre el progreso de misiones, posiciones, botín y los ajustes actuales de Questie si está cargado? Los datos se quedan en este dispositivo salvo que los exportes y compartas.", -- 🤖
+    ["esMX"] = "¿Permites que QuestieTrace registre el progreso de misiones, posiciones, botín y la configuración actual de Questie si está cargado? Los datos se quedan en este dispositivo a menos que los exportes y compartas.", -- 🤖
+    ["frFR"] = "Autoriser QuestieTrace à enregistrer la progression des quêtes, les positions, le butin et les réglages actuels de Questie si celui-ci est chargé ? Les données restent sur cet appareil sauf si vous les exportez et les partagez.", -- 🤖
+    ["koKR"] = "QuestieTrace에서 퀘스트 진행 상황, 위치, 전리품과 Questie가 로드된 경우 현재 Questie 설정을 기록하도록 허용할까요? 데이터를 내보내고 공유하지 않는 한 이 기기에만 저장됩니다.", -- 🤖
+    ["ptBR"] = "Permitir que o QuestieTrace registre o progresso das missões, posições, saques e as configurações atuais do Questie se ele estiver carregado? Os dados ficam neste dispositivo, a menos que você os exporte e compartilhe.", -- 🤖
+    ["ruRU"] = "Разрешить QuestieTrace записывать ход выполнения заданий, координаты, добычу и текущие настройки Questie, если аддон загружен? Данные останутся на этом устройстве, пока вы их не экспортируете и не поделитесь ими.", -- 🤖
+    ["zhCN"] = "允许 QuestieTrace 记录任务进度、位置、战利品等游戏数据，并在 Questie 已加载时记录一份当前设置吗？除非你主动导出并分享，否则数据只会保存在此设备上。", -- 🤖
+    ["zhTW"] = "允許 QuestieTrace 記錄任務進度、位置、戰利品等遊戲資料，並在 Questie 已載入時記錄一份目前的設定嗎？除非你主動匯出並分享，否則資料只會保存在此裝置上。", -- 🤖
   },
   ["Thank you for helping improve Questie! Your gameplay data is being collected locally on this device."] = {
     ["enUS"] = true,
@@ -76,18 +76,6 @@ local consentLocales = {
     ["ruRU"] = "Разрешить сбор данных", -- 🤖
     ["zhCN"] = "允许收集数据", -- 🤖
     ["zhTW"] = "允許收集資料", -- 🤖
-  },
-  ["Allow QuestieTrace to collect anonymized gameplay data, such as quest progress, positions, and loot. Your data stays on your machine unless you choose to export and share it."] = {
-    ["enUS"] = true,
-    ["deDE"] = "Erlaube QuestieTrace, anonymisierte Spieldaten wie Questfortschritt, Positionen und Beute zu sammeln. Deine Daten bleiben auf deinem Rechner, es sei denn, du entscheidest dich, sie zu exportieren und zu teilen.", -- 🤖
-    ["esES"] = "Permite que QuestieTrace recopile datos de juego anonimizados, como progreso de misiones, posiciones y botín. Tus datos permanecen en tu computadora a menos que decidas exportarlos y compartirlos.", -- 🤖
-    ["esMX"] = "Permite que QuestieTrace recopile datos de juego anonimizados, como progreso de misiones, posiciones y botín. Tus datos permanecen en tu computadora a menos que decidas exportarlos y compartirlos.", -- 🤖
-    ["frFR"] = "Autorise QuestieTrace à collecter des données de jeu anonymisées, telles que la progression des quêtes, les positions et le butin. Vos données restent sur votre ordinateur, sauf si vous choisissez de les exporter et de les partager.", -- 🤖
-    ["koKR"] = "QuestieTrace가 퀘스트 진행 상황, 위치, 전리품 등의 익명화된 게임 데이터를 수집하도록 허용합니다. 당신의 데이터는 당신의 기기에 보관되며, 당신이 내보내고 공유하기로 선택하지 않는 한 공유되지 않습니다.", -- 🤖
-    ["ptBR"] = "Permite que o QuestieTrace colete dados de jogo anonimizados, como progresso de missões, posições e saques. Seus dados permanecem no seu computador, a menos que você decida exportá-los e compartilhá-los.", -- 🤖
-    ["ruRU"] = "Разрешить QuestieTrace собирать анонимизированные данные игровой сессии, такие как прогресс заданий, позиции и добыча. Ваши данные остаются на вашем компьютере, если вы сами не решите экспортировать и поделиться ими.", -- 🤖
-    ["zhCN"] = "允许 QuestieTrace 收集匿名游戏数据（如任务进度、位置和战利品）。您的数据保留在您的计算机上，除非您选择导出并分享。", -- 🤖
-    ["zhTW"] = "允許 QuestieTrace 收集匿名遊戲資料（如任務進度、位置和戰利品）。您的資料保留在您的電腦上，除非您選擇匯出並分享。", -- 🤖
   },
 }
 
