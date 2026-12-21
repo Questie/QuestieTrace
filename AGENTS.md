@@ -481,7 +481,7 @@ file refers to that tool's sources in the git history (`7f427da`).
 
 The tools in `tools/corrections-extractor-rs` read the whole trace archive: more than 667,000
 submissions and 425 GiB of packs in December 2026, about 15 GiB more every day. Their speed and
-their memory were worked for (`HISTORY.md` and `FUTURE.md` there) and are easy to lose with a
+their memory were worked for (`FUTURE.md` there, and the git history of the tool) and are easy to lose with a
 change that looks harmless on a sample. Treat both as part of the behaviour you must not break.
 
 Be on the lookout for:
@@ -499,8 +499,9 @@ Be on the lookout for:
   again: more than an hour from a local copy, and from the bucket the download of all of it as
   well. Code that only a merge needs belongs in `corrections`, where a change costs a replay of
   minutes.
-- **An experiment that was already made.** `HISTORY.md` lists what was tried, with numbers, and
-  what was dropped. Read it before you optimize.
+- **An experiment that was already made.** The commits of `tools/corrections-extractor-rs` say what
+  was tried, with numbers, and what was dropped (`git log --grep=perf`, `git log -S<name>`). Look
+  there before you optimize.
 
 When a change can touch speed or memory:
 

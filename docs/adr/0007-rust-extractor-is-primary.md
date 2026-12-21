@@ -21,5 +21,5 @@ The Rust tool has its own observation store, which replaces the store of [0001](
 ## Consequences
 - A run that finds nothing new takes about 6 minutes on the whole archive, and `--offline`, after a change to a merge or a writer, about 5. The store takes 14 GB.
 - A change to an observer still means reading the whole archive again; develop on a sample ([0004](0004-develop-observers-on-a-sample.md)).
-- The observations can no longer be queried with DuckDB ([0005](0005-observation-token-column.md)): the Rust store holds bytes only the tool reads.
+- The Rust store holds bytes only the tool reads, so the observations are queried in DuckDB from the Parquet files that `--parquet` writes ([OUTPUT.md](../../tools/corrections-extractor-rs/OUTPUT.md#parquet)), which lack the unit token of [0005](0005-observation-token-column.md).
 - The Rust tool initially depended on the TypeScript directory for DB2 exports. Moving those files into the Rust crates allowed us to remove the directory and retire the comparison script.
