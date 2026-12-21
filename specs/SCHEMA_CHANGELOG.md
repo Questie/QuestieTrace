@@ -17,6 +17,7 @@ Releases and their version: 9 = v1.0.0, v1.0.1 · 10 = v1.1.0, v1.1.1 · 11 = v1
 
 ## 23
 
+- **Added** `WorldMap`, visibility and destination at capture start and each change. Older traces only locate the player and report POI queries.
 - **Added** `QuestWatches`, the ordered native watch list at capture start and on changes. Older sessions have watch change events without the initial list.
 
 ## 22

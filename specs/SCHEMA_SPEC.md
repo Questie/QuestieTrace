@@ -412,6 +412,7 @@ All tuple-returning functions MUST have `n` on every stored value.
 | `UIParent:GetScale` | scalar (number) | Display; `UIParent:GetScale()` method call. Schema 15+ |
 | `GetScreenWidth` | scalar (number) | Display; UIParent units. Schema 15+ |
 | `GetScreenHeight` | scalar (number) | Display; UIParent units. Schema 15+ |
+| `WorldMap` | `{ visible: boolean, mapID?: number }` | World map visibility and selected destination, including when closed. No ID before a destination is set. Schema 23+ |
 | `C_DateAndTime.GetCurrentCalendarTime` | object (CalendarTime) | ResetTime; realm-local time, sampled with `GetServerTime`. Schema 15+ |
 | `C_QuestLog.GetMaxNumQuestsCanAccept` | scalar (number) | Captured when API exists |
 | `GetServerTime` | scalar (number) | Low-frequency snapshot |

@@ -5582,8 +5582,47 @@ local function TestLegacyQuestWatches()
   assert(not Session(runtime).functions.QuestWatches, "an addon count does not describe native watches")
 end
 
+local function TestWorldMap()
+  local runtime = NewRuntime({ "Modules/Trackers/WorldMap.lua" })
+  local hooks = {}
+  local map = {
+    visible = false,
+    IsVisible = function(self) return self.visible end,
+    GetMapID = function() error("must not resolve an uninitialized map") end,
+    HookScript = function(_, event, hook)
+      assert(not hooks[event], "hooks must survive a restart without duplication")
+      hooks[event] = hook
+    end,
+    OnMapChanged = function() end,
+  }
+  runtime.core.StartCapture()
+  local stream = Session(runtime).functions.WorldMap
+  assert(stream[1].v.visible == false and not stream[1].v.mapID)
+  runtime.env.WorldMapFrame = map
+  SendEvent(runtime, "ADDON_LOADED", "Blizzard_WorldMap")
+  map.mapID = 1429
+  map:OnMapChanged()
+  map.visible = true
+  hooks.OnShow(map)
+  map.mapID = 1431
+  map:OnMapChanged()
+  map:OnMapChanged()
+  map.visible = false
+  hooks.OnHide(map)
+  assert(#stream == 5 and not stream[2].v.visible and stream[2].v.mapID == 1429)
+  assert(stream[3].v.visible and stream[3].v.mapID == 1429, "first open even on the same map")
+  assert(stream[4].v.mapID == 1431 and not stream[5].v.visible)
+  runtime.core.DiscardCapture()
+  map.mapID = "Player-1-1234"
+  map:OnMapChanged()
+  assert(#stream == 5)
+  runtime.core.StartCapture()
+  assert(runtime.core.DeepCompare(Session(runtime).functions.WorldMap[1].v, { visible = false }))
+end
+
 ---@type { name: string, run: fun() }[]
 local tests = {
+  { name = "world map records actual destinations and visibility through late loading and restart", run = TestWorldMap },
   { name = "native watches retain order and observed emptiness", run = TestQuestWatches },
   { name = "legacy watches resolve complete native rows only", run = TestLegacyQuestWatches },
   { name = "every tracked event is reviewed for personal arguments", run = TestEveryTrackedEventIsReviewedForPersonalArguments },
