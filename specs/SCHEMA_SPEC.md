@@ -364,7 +364,7 @@ All tuple-returning functions MUST have `n` on every stored value.
 | `GetMerchantFilter` | scalar (number) | Merchant; the filter the recorded slots were listed with. Only present when the API exists (Forever). Schema 22+ |
 | `IsInGroup` | scalar (boolean) | |
 | `GetNumGroupMembers` | scalar (number) | 0 when not in a group |
-| `PartyReplay` | ordered observations | Roster and accepted Questie changes in arrival order, including ties. See below. Schema 23+ |
+| `PartyReplay` | ordered observations | Roster, Questie changes and rejection diagnostics in arrival order, including ties. See below. Schema 23+ |
 | `PartyUpdatesDropped` | number | Total skipped updates, timestamped at the first gap. Absent when none. Schema 23+ |
 | `GetNumSkillLines` | scalar (number) | Legacy global; only present when it exists, no synthesized fallback |
 | `C_QuestLog.GetTrivialRange` | scalar (number) | UnitLevel; how many levels below the player a quest may be before it is trivial. Changes with the player's level, Forever only. Schema 22+ |
@@ -435,11 +435,23 @@ Replay entries in array order. A roster replaces the previous roster. Drop state
 | `kind` | Other fields |
 | --- | --- |
 | `roster` | `group` is `solo`, `party` or `raid`. `members` lists peers as `{slot, id?, online?}`. Slots are native party or raid indices. Unreadable identity or connectivity is omitted. |
-| `progress` | `slot`, `id`, `questID` and `objectives[index] = {fulfilled, required, finished}`. Replaces that quest's rows, including when a full log arrives. |
+| `progress` | `slot`, `id`, `questID` and `objectives[index] = {fulfilled, required, finished}`. Replaces that quest's rows, including when a full log arrives. An omitted completion flag in legacy messages means false. |
 | `remove` | `slot`, `id`, `questID`. Remove that peer's quest. |
 | `visibility` | `slot`, `id`, `visibility[questID] = boolean`. Replaces the entire visibility set. After a snapshot, omissions suppress icons. An empty snapshot suppresses all. Before the first snapshot the set is unknown. |
+| `rejected` | `slot`, `id`, `protocol`, `reason` and optional `payloadSize` (bytes of the reassembled message where readable at the hook). Diagnostic only. Do not apply a state change. |
 
-Questie updates start at capture, with no backfill. Missing hooks or unreadable peers limit coverage. The recorder accepts up to 128 updates per second and 8192 per capture, at most 32 objective rows per quest and 100 quests per visibility snapshot. Malformed or oversized changes are skipped whole. Treat `PartyUpdatesDropped` as evidence that replay is incomplete.
+Group failures by capture and member ID. Keep repeated entries, even at the same timestamp. A diagnostic describes what the receiver or recorder observed. A single full log can produce several observations, including changes Questie applied before a failure.
+
+| Protocol | Reason | Observation |
+| --- | --- | --- |
+| `QuestieV1` | `invalid_snapshot` | No fresh visibility table after receipt, including decode and validation failures, or the recorder rejected its contents. A fresh empty table is valid. |
+| `questie` | `receiver_error` | The protected decoder or handler did not return normally. This can also be a local error. |
+| `questie` | `unhandled_packet` | The receiver returned without dispatching a packet. Incompatible versions and unknown message types look the same here. |
+| `questie` | `invalid_quest`, `invalid_objectives`, `invalid_log` | A missing or invalid quest ID, missing or invalid objective data, or a full-log block whose length or counts fail validation. |
+
+Updates start at capture, with no backfill. Missing hooks or unreadable peers limit coverage. Only uniquely matched peers on party, raid, instance or whisper channels get rejection diagnostics. No packet, sender name or error string is saved.
+
+Changes and diagnostics share a budget of 128 per second and 8192 per capture, at most 32 objective rows per quest and 100 quests per block or visibility snapshot. A receiver rejection alone leaves replay state intact. When Questie applied a change the recorder could not safely copy, the omitted change also counts toward `PartyUpdatesDropped`. Treat that counter as evidence that replay is incomplete.
 
 ### Parameterized by `"player"`
 

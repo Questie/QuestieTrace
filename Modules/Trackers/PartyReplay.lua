@@ -83,8 +83,10 @@ local function Progress(rows)
   for index, row in pairs(rows) do
     if not Integer(index, 1, MAX_OBJECTIVES) or type(row) ~= "table"
         or not Integer(row.fulfilled, 0, 1000000) or not Integer(row.required, 0, 1000000)
-        or Secret(row.finished) or type(row.finished) ~= "boolean" then return end
-    copy[index] = { fulfilled = row.fulfilled, required = row.required, finished = row.finished }
+        or Secret(row.finished) or (row.finished ~= nil and type(row.finished) ~= "boolean") then return end
+    -- QuestieSerializer omits false fields on single updates. Questie treats
+    -- an absent flag as unfinished even if the counters happen to match.
+    copy[index] = { fulfilled = row.fulfilled, required = row.required, finished = row.finished == true }
   end
   return copy
 end
@@ -99,7 +101,7 @@ local function Visibility(snapshot)
   return copy
 end
 
-local function Record(kind, sender, questID, payload)
+local function BeginUpdate(kind, sender)
   if not capture then return end
   local now = GetTime()
   if now - window >= 1 then window, inWindow = now, 0 end
@@ -108,25 +110,116 @@ local function Record(kind, sender, questID, payload)
   if not member then
     -- Questie also removes every quest when a peer leaves. This is roster
     -- cleanup and must not consume the next group's update budget.
-    if kind ~= "remove" then Drop() end
+    if kind ~= "remove" and kind ~= "rejected" then Drop() end
     return
   end
   inWindow = inWindow + 1
+  recorded = recorded + 1
+  return member
+end
 
+-- Protocol and reason are always our own constants. Only the length of a
+-- reassembled message is useful here. Never copy a packet or error text.
+local function Rejection(member, protocol, reason, message)
+  local size
+  if not Secret(message) and type(message) == "string" then size = #message end
+  Append({ kind = "rejected", id = member.id, slot = member.slot, protocol = protocol, reason = reason, payloadSize = size })
+end
+
+local function RejectedMessage(protocol, reason, message, sender)
+  local member = BeginUpdate("rejected", sender)
+  if member then Rejection(member, protocol, reason, message) end
+end
+
+local function Record(kind, sender, questID, payload)
+  local member = BeginUpdate(kind, sender)
+  if not member then return end
   local update = { kind = kind, slot = member.slot, id = member.id }
   if kind == "visibility" then
     update.visibility = Visibility(payload)
-    if not update.visibility then return Drop() end
+    if not update.visibility then
+      Drop()
+      return Rejection(member, "QuestieV1", "invalid_snapshot")
+    end
   else
-    if not Integer(questID, 1, 10000000) then return Drop() end
+    if not Integer(questID, 1, 10000000) then
+      Drop()
+      -- The removal reader also sees redundant removals. Report both there.
+      if kind == "remove" then return end
+      return Rejection(member, "questie", "invalid_quest")
+    end
     update.questID = questID
     if kind == "progress" then
       update.objectives = Progress(payload)
-      if not update.objectives then return Drop() end
+      if not update.objectives then
+        Drop()
+        return Rejection(member, "questie", "invalid_objectives")
+      end
     end
   end
-  recorded = recorded + 1
   Append(update)
+end
+
+local function GroupChannel(distribution)
+  return not Secret(distribution) and (distribution == "PARTY" or distribution == "RAID"
+    or distribution == "INSTANCE_CHAT" or distribution == "WHISPER")
+end
+
+-- InsertQuestDataPacketV2 can silently stop at a missing objective. Check
+-- the declared layout without decoding a second time or keeping any values.
+local function CompleteLog(block)
+  if type(block) ~= "table" or not Integer(block[1], 0, MAX_QUESTS) then return false end
+  local offset = 2
+  for _ = 1, block[1] do
+    local count = block[offset + 1]
+    if not Integer(count, 0, MAX_OBJECTIVES) then return false end
+    offset = offset + 2 + count * 4 -- quest ID and count, then id/type/fulfilled/required per objective
+  end
+  return offset == #block + 1
+end
+
+-- Questie dispatches synchronously inside a pcall. A successful read can
+-- leave state unchanged (requests, redundant removals, empty logs). Observe
+-- dispatch itself instead of inferring failure from a lack of changes.
+local function ObserveLegacy(receiver)
+  if not receiver or type(receiver.OnCommReceived) ~= "function" or type(receiver.OnCommReceived_unsafe) ~= "function"
+      or type(receiver.packets) ~= "table" or not next(receiver.packets) then return end
+  for _, handler in pairs(receiver.packets) do
+    if type(handler) ~= "table" or type(handler.read) ~= "function" then return end
+  end
+
+  -- Only a status crosses the nested post-hooks. The outer receiver always
+  -- returns, including when its protected decoder or handler threw an error.
+  local outcome
+  for messageID, handler in pairs(receiver.packets) do
+    hooksecurefunc(handler, "read", function(packet)
+      if not capture then return end
+      outcome = true
+      -- Missing fields can make an update or removal a silent no-op.
+      if messageID == receiver.QC_ID_BROADCAST_QUEST_UPDATE then
+        local quest = packet.quest
+        if type(quest) ~= "table" or not quest.id then
+          outcome = "invalid_quest"
+        elseif not quest.objectives then
+          outcome = "invalid_objectives"
+        end
+      elseif messageID == receiver.QC_ID_BROADCAST_QUEST_REMOVE and not Integer(packet.id, 1, 10000000) then
+        outcome = "invalid_quest"
+      elseif messageID == receiver.QC_ID_BROADCAST_FULL_QUESTLIST and not CompleteLog(packet[1]) then
+        outcome = "invalid_log"
+      end
+    end)
+  end
+  hooksecurefunc(receiver, "OnCommReceived_unsafe", function()
+    -- This path includes unknown message types and incompatible versions.
+    if capture and not outcome then outcome = "unhandled_packet" end
+  end)
+  hooksecurefunc(receiver, "OnCommReceived", function(prefix, message, distribution, sender)
+    local result = outcome
+    outcome = nil
+    if not capture or result == true or Secret(prefix) or prefix ~= "questie" or not GroupChannel(distribution) then return end
+    RejectedMessage("questie", result or "receiver_error", message, sender)
+  end)
 end
 
 -- Questie reaches these methods after accepting a group update. Both full
@@ -137,6 +230,7 @@ local function Attach()
   local modules = loader and loader._modules
   if attached or not modules then return end
   attached = true
+  ObserveLegacy(modules.QuestieComms and modules.QuestieComms.private)
   local data = modules.QuestieComms and modules.QuestieComms.data
   if data and type(data.RegisterTooltip) == "function" and type(data.RemoveQuestFromPlayer) == "function" then
     hooksecurefunc(data, "RegisterTooltip", function(_, questID, sender, rows)
@@ -149,12 +243,15 @@ local function Attach()
 
   visibility = modules.CommsVisibility
   if visibility and type(visibility.OnCommReceived) == "function" then
-    -- Questie atomically replaces the table on acceptance. Ignore the wire
-    -- arguments and skip rejected messages that leave the same table in place.
-    hooksecurefunc(visibility, "OnCommReceived", function(_, _, _, sender)
-      if not capture or Secret(sender) or type(sender) ~= "string" then return end
-      local snapshot = visibility.remoteQuestVisibility and visibility.remoteQuestVisibility[sender]
-      if type(snapshot) ~= "table" or seenSnapshots[snapshot] then return end
+    -- A valid snapshot always replaces the table, even when it is empty
+    -- or identical. A failed decode or validation leaves the old one intact.
+    hooksecurefunc(visibility, "OnCommReceived", function(prefix, message, distribution, sender)
+      if not capture or Secret(prefix) or prefix ~= "QuestieV1" or not GroupChannel(distribution) then return end
+      if Secret(sender) or type(sender) ~= "string" or type(visibility.remoteQuestVisibility) ~= "table" then return end
+      local snapshot = visibility.remoteQuestVisibility[sender]
+      if type(snapshot) ~= "table" or seenSnapshots[snapshot] then
+        return RejectedMessage("QuestieV1", "invalid_snapshot", message, sender)
+      end
       seenSnapshots[snapshot] = true
       Record("visibility", sender, nil, snapshot)
     end)

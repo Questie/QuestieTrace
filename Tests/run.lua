@@ -5621,7 +5621,7 @@ local function TestWorldMap()
 end
 
 local function PartyRuntime()
-  local runtime = NewRuntime({ "Modules/Trackers/PartyReplay.lua", "Modules/Export/ExportReminder.lua" })
+  local runtime = NewRuntime({ "Modules/Trackers/PartyReplay.lua", "Modules/Export/ExportReminder.lua", "Modules/Export/Export.lua" })
   MockIsResting(runtime, false)
   local env = runtime.env
   local units = { party1 = "Alice-Realm", party2 = "Bob Partner" }
@@ -5636,12 +5636,41 @@ local function PartyRuntime()
   visibility.OnCommReceived = function(_, payload, _, sender)
     if type(payload) == "table" then visibility.remoteQuestVisibility[sender] = payload end
   end
-  env.QuestieLoader = { _modules = { QuestieComms = { data = data }, CommsVisibility = visibility } }
+  -- Questie's legacy receiver catches decode/handler errors. Some valid reads,
+  -- including a full-log request and a redundant removal, change no local state.
+  local legacy = { packets = {
+    [1] = { read = function(packet)
+      local quest = packet.quest
+      if quest and quest.id and quest.objectives then
+        data:RegisterTooltip(quest.id, packet.playerName, quest.objectives)
+      end
+    end },
+    [2] = { read = function(packet)
+      if packet.present then data:RemoveQuestFromPlayer(packet.id, packet.playerName) end
+    end },
+    [11] = { read = function() end },
+    [12] = { read = function() end },
+  } }
+  legacy.QC_ID_BROADCAST_QUEST_UPDATE = 1
+  legacy.QC_ID_BROADCAST_QUEST_REMOVE = 2
+  legacy.QC_ID_BROADCAST_FULL_QUESTLIST = 12
+  function legacy:OnCommReceived_unsafe(message, _, sender)
+    if type(message) == "string" then error("bad data from " .. sender .. ": " .. message) end
+    local handler = self.packets[message.msgId]
+    if message.msgVer == 5 and handler then
+      message.playerName = sender
+      handler.read(message)
+    end
+  end
+  function legacy.OnCommReceived(_, message, distribution, sender)
+    pcall(legacy.OnCommReceived_unsafe, legacy, message, distribution, sender)
+  end
+  env.QuestieLoader = { _modules = { QuestieComms = { data = data, private = legacy }, CommsVisibility = visibility } }
   SendEvent(runtime, "ADDON_LOADED", "Questie")
   -- AceComm retains this function when Questie initializes, even if capture starts later.
   local receive = visibility.OnCommReceived
   runtime.core.StartCapture()
-  return runtime, units, data, receive
+  return runtime, units, data, receive, legacy.OnCommReceived
 end
 
 local function TestPartyRoster()
@@ -5673,6 +5702,81 @@ local function TestPartyRoster()
   assert(Session(runtime).functions.PartyReplay[1].v.members[1].id == 1, "start assigning IDs at one each capture")
 end
 
+local function TestPartyRejections()
+  local runtime, units, _, receive, legacy = PartyRuntime()
+  local session = Session(runtime)
+  local stream = session.functions.PartyReplay
+  local peer, raw = "Alice-Realm", "raw message Player-1-1234"
+  receive("QuestieV1", raw, "PARTY", peer)
+  receive("QuestieV1", {}, "PARTY", peer)
+  receive("QuestieV1", raw, "PARTY", peer)
+  assert(#stream == 4 and stream[3].v.kind == "visibility" and not next(stream[3].v.visibility))
+  for _, index in ipairs({ 2, 4 }) do
+    assert(runtime.core.DeepCompare(stream[index].v, {
+      kind = "rejected", id = 1, slot = 1, protocol = "QuestieV1", reason = "invalid_snapshot", payloadSize = #raw,
+    }), "identical rejections before and after a valid snapshot must both count")
+  end
+
+  units.party1, units.party2 = units.party2, units.party1
+  SendEvent(runtime, "GROUP_ROSTER_UPDATE")
+  legacy("questie", raw, "PARTY", peer)
+  legacy("questie", { msgId = 1, msgVer = 6 }, "PARTY", peer)
+  legacy("questie", { msgId = 11, msgVer = 5 }, "PARTY", peer)
+  legacy("questie", { msgId = 2, msgVer = 5, id = 42 }, "PARTY", peer)
+  assert(#stream == 7 and stream[6].v.reason == "receiver_error" and stream[6].v.payloadSize == #raw)
+  assert(stream[7].v.reason == "unhandled_packet" and stream[7].v.protocol == "questie")
+  assert(stream[7].v.id == 1 and stream[7].v.slot == 2 and stream[7].t == stream[2].t)
+  assert(not session.functions.PartyUpdatesDropped, "observed receiver rejections are not gaps")
+
+  legacy("questie", { msgId = 1, msgVer = 5, quest = { id = 42 } }, "PARTY", peer)
+  legacy("questie", { msgId = 1, msgVer = 5, quest = { id = 42, objectives = { { fulfilled = "Alice" } } } }, "PARTY", peer)
+  receive("QuestieV1", { ["Player-1-1234"] = true }, "PARTY", peer)
+  assert(#stream == 10 and stream[8].v.reason == "invalid_objectives" and stream[9].v.reason == "invalid_objectives")
+  assert(stream[10].v.reason == "invalid_snapshot" and not stream[10].v.visibility)
+  assert(session.functions.PartyUpdatesDropped[1].v == 2, "unsafe accepted changes still leave gaps")
+  -- QuestieSerializer omits false keys, so an unfinished row arrives without finished.
+  local pending = { id = 42, objectives = { { fulfilled = 2, required = 4 } } }
+  legacy("questie", { msgId = 1, msgVer = 5, quest = pending }, "PARTY", peer)
+  assert(#stream == 11 and stream[11].v.kind == "progress" and stream[11].v.id == 1)
+  assert(stream[11].v.objectives[1].finished == false, "an omitted false flag is valid progress")
+  legacy("questie", { msgId = 2, msgVer = 5, id = "Player-1-1234" }, "PARTY", peer)
+  assert(#stream == 12 and stream[12].v.reason == "invalid_quest")
+  legacy("questie", { msgId = 2, msgVer = 5, id = "Alice", present = true }, "PARTY", peer)
+  assert(#stream == 13 and stream[13].v.reason == "invalid_quest", "one failure even when a removal reaches both hooks")
+  legacy("questie", { msgId = 12, msgVer = 5, { 0 } }, "PARTY", peer)
+  legacy("questie", { msgId = 12, msgVer = 5, { 1, 42, 1, 0, 109, 2 } }, "PARTY", peer)
+  assert(#stream == 14 and stream[14].v.reason == "invalid_log", "the final objective is truncated")
+  runtime.core.SaveCapture()
+  local exported = runtime.core.BuildExportPayload()
+  assert(runtime.core.DeepCompare(exported.sessions[1].functions.PartyReplay, stream))
+  for _, text in ipairs({ "Alice", "Realm", "Player-", "raw message", "bad data" }) do
+    assert(not ContainsString(exported, text), "message, identity or error leaked")
+  end
+end
+
+local function TestPartyRejectionLimits()
+  local runtime, _, _, receive, legacy = PartyRuntime()
+  local session = Session(runtime)
+  local stream = session.functions.PartyReplay
+  local peer = "Bob Partner"
+  runtime.env.issecretvalue = function(value) return value == "Alice-Realm" end
+  receive("QuestieV1", "bad", "GUILD", peer)
+  receive("Other", "bad", "PARTY", peer)
+  receive("QuestieV1", "bad", "PARTY", "Outsider")
+  legacy("questie", "bad", "PARTY", "Alice-Realm")
+  legacy("questie", "bad", "GUILD", peer)
+  assert(#stream == 1 and not session.functions.PartyUpdatesDropped)
+  for _ = 1, 130 do receive("QuestieV1", "bad", "PARTY", peer) end
+  assert(#stream == 129 and session.functions.PartyUpdatesDropped[1].v == 2)
+  AdvanceTo(runtime, 2)
+  legacy("questie", "bad", "PARTY", peer)
+  assert(#stream == 130 and stream[130].v.id == 2)
+  runtime.core.SetConsent(false)
+  receive("QuestieV1", "bad", "PARTY", peer)
+  legacy("questie", "bad", "PARTY", peer)
+  assert(#stream == 130 and not runtime.env.QuestieTraceCharacter.currentSession)
+end
+
 local function TestPartyUpdates()
   local runtime, _, data, receive = PartyRuntime()
   local session = Session(runtime)
@@ -5683,16 +5787,13 @@ local function TestPartyUpdates()
   data:RegisterTooltip(42, "Alice-Realm", rows)
   rows[1].fulfilled = 5
   receive("QuestieV1", { [42] = false, [55] = true }, "PARTY", "Bob Partner")
-  receive("QuestieV1", "raw message", "PARTY", "Bob Partner")
   receive("QuestieV1", {}, "PARTY", "Bob Partner")
   data:RemoveQuestFromPlayer(42, "Alice-Realm")
   assert(#stream == 5 and stream[2].t == stream[5].t, "same-frame updates remain ordered")
   assert(stream[2].v.id == 1 and stream[2].v.objectives[1].fulfilled == 2 and stream[2].v.objectives[1].finished == false)
   assert(stream[3].v.id == 2 and stream[3].v.visibility[42] == false and stream[3].v.visibility[55])
   assert(not next(stream[4].v.visibility) and stream[5].v.kind == "remove")
-  data:RegisterTooltip(42, "Alice-Realm", { { fulfilled = "Alice" } })
   data:RegisterTooltip(42, "Outsider", rows)
-  receive("QuestieV1", { ["Player-1-1234"] = true }, "PARTY", "Bob Partner")
   assert(#stream == 5 and not ContainsString(session, "Alice") and not ContainsString(session, "Bob"))
   assert(not ContainsString(session, "Player-") and not ContainsString(session, "raw message"))
   for _ = 1, 200 do data:RegisterTooltip(42, "Alice-Realm", rows) end
@@ -5708,13 +5809,15 @@ local function TestPartyUpdates()
   runtime.core.SetConsent(true)
   local restarted = Session(runtime).functions.PartyReplay
   receive("QuestieV1", "invalid", "PARTY", "Bob Partner")
-  assert(#restarted == 1, "rejecting a packet does not replay a pre-capture snapshot")
+  assert(#restarted == 2 and restarted[2].v.kind == "rejected", "a rejection must not replay a pre-capture snapshot")
   receive("QuestieV1", {}, "PARTY", "Bob Partner")
-  assert(#restarted == 2 and not next(restarted[2].v.visibility))
+  assert(#restarted == 3 and not next(restarted[3].v.visibility))
 end
 
 ---@type { name: string, run: fun() }[]
 local tests = {
+  { name = "rejected party packets keep attribution and order without raw data", run = TestPartyRejections },
+  { name = "party failures respect routing, consent and burst limits", run = TestPartyRejectionLimits },
   { name = "party numbers follow people across moves and restart with the capture", run = TestPartyRoster },
   { name = "accepted party changes are ordered, copied, bounded and scrubbed", run = TestPartyUpdates },
   { name = "world map records actual destinations and visibility through late loading and restart", run = TestWorldMap },
