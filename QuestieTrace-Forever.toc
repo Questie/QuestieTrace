@@ -71,6 +71,7 @@ Modules/Trackers/SkillLines.lua
 Modules/Trackers/SpellBook.lua
 Modules/Trackers/ResetTime.lua
 Modules/Trackers/Display.lua
+Modules/Trackers/WorldMap.lua
 Modules/Trackers/PlayerProgress.lua
 Modules/Trackers/ItemInfo.lua
 Modules/Trackers/FrameHeartbeat.lua
