@@ -232,6 +232,7 @@ successful observed returns.
 | Reputation | `Trackers/Reputation.lua` | `FactionOrder`, `GetFactionInfoByID[factionID]` and `C_Reputation.GetFactionDataByID[factionID]` (independent, each whenever its own API exists) for every `FactionOrder` faction except the guild faction | Event + index iteration | `CHAT_MSG_COMBAT_FACTION_CHANGE`, `UPDATE_FACTION`, `QUEST_TURNED_IN`, `PLAYER_ENTERING_WORLD`, `SPELLS_CHANGED` |
 | QuestLog | `Trackers/QuestLog.lua` | `QuestLog`, `C_QuestLog.GetMaxNumQuestsCanAccept`, `IsQuestComplete[qid]`, `HaveQuestData[qid]`, `C_QuestLog.IsOnQuest[qid]`, `C_QuestLog.IsQuestFlaggedCompleted[qid]`, `C_QuestLog.GetQuestObjectives[qid]`, `C_QuestLog.GetInfo[qid]`, `C_QuestLog.GetQuestTagInfo[qid]`, `C_QuestLog.IsComplete[qid]`, `C_QuestLog.IsFailed[qid]`, `C_QuestLog.GetLogIndexForQuestID[qid]`, `GetQuestLogTitle[qid]`, `GetQuestLogIndexByID[qid]`, `GetQuestLogQuestText[qid]`, `GetQuestLogCompletionText[qid]`, `GetQuestLogSpecialItemInfo[qid]`, `C_QuestLog.GetRequiredMoney[qid]`, `IsBreadcrumbQuest[qid]` and `IsQuestSequenced[qid]` (Forever only, while on the quest), `QuestLogZone[qid]`, `QuestLogZoneKey[qid]`, timer streams (`C_QuestLog.GetQuestTimers`, raw `GetQuestIndexForTimer[slot]` and the legacy derived ones), reward streams, `GetQuestTagInfo[qid]` | Event + coalesced re-samples + index iteration | 14 quest events + `PLAYER_ENTERING_WORLD`, `SPELLS_CHANGED` |
 | QuestWatches | `Trackers/QuestWatches.lua` | `QuestWatches` | Init and complete reads on change. Resolve legacy watch indices through quest-log rows. Skip replaced functions | `QUEST_WATCH_LIST_CHANGED`, `QUEST_WATCH_UPDATE`, `QUEST_LOG_UPDATE`, `PLAYER_ENTERING_WORLD` |
+| QuestieSettings | `Trackers/QuestieSettings.lua` | `QuestieSettings` | Once when Questie and its active profile are available | Init, private `ADDON_LOADED`, `PLAYER_ENTERING_WORLD`, bounded retries during startup |
 | CompletedQuests | `Trackers/CompletedQuests.lua` | `C_QuestLog.GetAllCompletedQuestIDs`/`GetQuestsCompleted` (independent functionsDelta streams) | Event + coalesced re-samples, also following up on the start snapshot; full set comparison skipped while the count is unchanged, except while a follow-up chain started by `QUEST_TURNED_IN`/`PLAYER_ENTERING_WORLD` (or restarted by later events during it) is running. A removal and an addition between two samples outside that window go unrecorded until the next full comparison | `QUEST_LOG_UPDATE`, `QUEST_REMOVED`, `QUEST_TURNED_IN`, `PLAYER_ENTERING_WORLD` |
 | UnitInteraction | `Trackers/UnitInteraction.lua` | `UnitGUID`/`UnitName` for `target`, `npc`, `questnpc`, `mouseover`; `UnitGUID` only for the `nameplateN` token of each added nameplate; `UnitGUIDIsSecret` (synthetic) for the same tokens; `C_Item.GetItemIDByGUID[itemGUID]` for item GUIDs (Forever only); `C_GossipInfo.GetAvailableQuests`; `C_GossipInfo.GetActiveQuests` | Event-driven fixed unit-token fanout; nameplates per event token | target, quest dialog, selected quest state, loot-open, NPC interaction, login-time events, `UPDATE_MOUSEOVER_UNIT`, `NAME_PLATE_UNIT_ADDED` |
 | UnitState | `Trackers/UnitState.lua` | `UnitLevel`/`UnitClassification`/`UnitReaction`/`UnitAffectingCombat` for `target`, `mouseover`; `CheckInteractDistance` (index 4) for `target`; `UnitSubName` and `UnitSubNameGUID` (synthetic) for `mouseover` | Event-driven fixed unit-token fanout (NPC-only); the synthetic streams via TooltipDataProcessor Unit callback (Modern/Forever only) | `PLAYER_TARGET_CHANGED`, `UPDATE_MOUSEOVER_UNIT` |
@@ -535,3 +536,20 @@ depends on the value type:
 
 `DeepCompare` performs recursive key-by-key comparison with cycle
 detection and optional metatable comparison.
+
+## 23) Questie settings
+
+Questie is optional. Check the client's loaded flag before reading the active database. No Questie functions are called or hooked. The snapshot is a copy at the time of the first successful read. The account-wide SavedVariables table and other profiles are never traversed.
+
+AceDB populates sections on first access. Read already materialized fields without invoking its metatable. If Questie is still starting, retry after 0.1, 0.5, 1 and 3 seconds, then allow an available profile without the other sections. A late addon load or world entry can also supply a missing profile. Stop after the first snapshot or when capture stops.
+
+| Section | Included | Excluded |
+| --- | --- | --- |
+| Version | Numeric release version from addon metadata when available | Custom build labels |
+| Active profile | Reviewed options including nested filters, colors, layout, built-in media choices, tracker shortcuts and automation | Profile names, migration bookkeeping, arbitrary text, custom media names and paths |
+| Character | Quest IDs for tracked, untracked, collapsed and hidden quests, hidden objective indices, focus and tracker expansion | Player GUID, completed quests, Journey and window history, daily caches and zone-name keys |
+| Global | Locale settings, Isle phase, tutorial choice and Journey keybind initialization | Realm-keyed daily and availability tables, hint history and cached database content |
+
+The recorder constructs the snapshot from known fields and checks each value. Unrecognized fields and restricted values are omitted. An omitted setting is unknown. Questie can still change its settings later, and the snapshot cannot reveal those changes.
+
+Run `lua5.1 Tests/check-questie-settings.lua ../Questie` from QuestieTrace to compare the tracker against another trusted Questie checkout. Every default must round-trip or appear in the exclusion list. The check reads the default definitions only.

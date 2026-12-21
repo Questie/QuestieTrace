@@ -25,7 +25,7 @@ local consentFrame
 function Core.OnConsentFrameLoad(frame)
   consentFrame = frame
   frame.Text:SetText(l10n(
-    "Help improve Questie by allowing QuestieTrace to collect anonymized gameplay data, such as quest progress, positions, and loot. Your data stays on your machine unless you choose to export and share it. Do you want to help out Questie?"
+    "Allow QuestieTrace to record gameplay, including quest progress, positions, loot and a snapshot of your Questie settings if loaded? Data stays on this device unless you export and share it."
   ))
   frame.AcceptButton:SetText(YES or "Yes")
   frame.DeclineButton:SetText(NO or "No")

@@ -1694,7 +1694,7 @@ local function TestConsentPromptReopensWithoutChangingConsent()
   runtime.core.ShowConsentPrompt()
   assert(frame.shown, "The prompt must reopen even after consent was declined")
   assert(frame.AcceptButton.text == "Yes" and frame.DeclineButton.text == "No", "Both choices must be labeled")
-  assert(frame.Text.text:find("Help improve Questie", 1, true), "The dialog must display the consent explanation")
+  assert(frame.Text.text:find("Questie settings", 1, true), "The dialog must display the consent explanation")
   assert(frame.height == 162, "Dialog height must include wrapped text, button height, and original popup padding")
   frame:Hide()
   runtime.core.ShowConsentPrompt()
@@ -5539,6 +5539,119 @@ function tooltipTests.TooltipsWithoutLinesAreSkipped()
   assert(Session(runtime).functions.Tooltip == nil, "no tooltip must be recorded")
 end
 
+local function TestQuestieSettings()
+  local runtime = NewRuntime({ "Modules/Trackers/QuestieSettings.lua", "Modules/Export/Export.lua" })
+  local env, core = runtime.env, runtime.core
+  local secret = "Player-1-1234"
+  env.issecretvalue = function(value) return value == "restricted" end
+  env.C_AddOns = {
+    IsAddOnLoaded = function(name) return name == "Questie", true end,
+    GetAddOnMetadata = function(name, key) if name == "Questie" and key == "Version" then return "12.21.0" end end,
+  }
+  local profile = {
+    enableObjectives = false, partyIconLimit = 0, nameplateX = -17, trackerQuestSort = "proximity",
+    waypointColor = { 1, 0.72, 0, 0.5, "Alice" }, autoAccept = { enabled = true, Alice = true },
+    townsfolkConfig = { ["Flight Master"] = true, Alice = false }, minimap = { hide = false, minimapPos = 42 },
+    TrackerLocation = { "TOPLEFT", "UIParent", "CENTER", -30, 20 },
+    name = "Alice", Alice = 42, trackerFontZone = "Alice", trackerZoneSort = "restricted", iconTheme = secret,
+    ICON_LOOT = "Interface\\Addons\\Questie\\Icons\\node.tga", ICON_SLAY = "Interface\\Addons\\Questie\\Icons\\Alice.tga",
+    objectiveProgressSoundChoiceName = "Window Open", waypointHostileColor = { 1, "Alice", 0, 0.5 },
+    ldbDisplayText = "Alice", questCompleteSoundChoiceName = "Alice", debugLevel = 0/0,
+  }
+  local char = {
+    guid = secret, journey = { "Alice" }, hidden = { [41] = true, Alice = true, [52] = secret },
+    TrackerHiddenObjectives = { ["42 2"] = true, ["42 2 Alice"] = true }, TrackerFocus = 42,
+    TrackedQuests = { [42] = true }, collapsedZones = { Alice = true },
+  }
+  local db = {
+    profile = profile, char = char, global = { questieLocale = "deDE", questieLocaleDiff = true, questBin = secret },
+    profiles = { Alice = profile }, profileKeys = { ["Alice-Realm"] = "Alice" },
+  }
+  profile.unknown = db
+  env.Questie = { db = db }
+  env.hooksecurefunc = function() error("must not wrap Questie") end
+  core.StartCapture()
+  local stream = Session(runtime).functions.QuestieSettings
+  local snapshot = stream[1].v
+  assert(stream[1].t == 0 and snapshot.version == "12.21.0")
+  local saved = snapshot.profile
+  assert(saved.enableObjectives == false and saved.partyIconLimit == 0 and saved.nameplateX == -17)
+  assert(saved.trackerQuestSort == "proximity" and saved.minimap.hide == false and saved.minimap.minimapPos == 42)
+  assert(saved.ICON_LOOT == profile.ICON_LOOT and not saved.ICON_SLAY and saved.objectiveProgressSoundChoiceName == "Window Open")
+  assert(saved.TrackerLocation[4] == -30 and saved.autoAccept.enabled and saved.townsfolkConfig["Flight Master"])
+  assert(core.DeepCompare(saved.waypointColor, { 1, 0.72, 0, 0.5 }) and not saved.debugLevel and not saved.waypointHostileColor)
+  assert(snapshot.global.questieLocale == "deDE" and snapshot.global.questieLocaleDiff)
+  assert(snapshot.char.TrackerHiddenObjectives["42 2"] and snapshot.char.TrackerFocus == 42 and snapshot.char.hidden[41])
+  assert(profile.Alice == 42 and char.guid == secret and profile.unknown == db, "leave all live data intact")
+  profile.enableObjectives, profile.autoAccept.enabled, char.TrackedQuests[42] = true, false, nil
+  SendEvent(runtime, "PLAYER_ENTERING_WORLD")
+  assert(#stream == 1 and not saved.enableObjectives and saved.autoAccept.enabled and snapshot.char.TrackedQuests[42])
+  core.SaveCapture()
+  local export = core.BuildExportPayload()
+  assert(core.DeepCompare(export.sessions[1].functions.QuestieSettings, stream))
+  for _, text in ipairs({ "Alice", "Realm", "Player-", "restricted", "guid", "profiles", "journey" }) do
+    assert(not ContainsString(stream, text) and not ContainsString(export, text), "private field leaked: " .. text)
+  end
+end
+
+local function TestQuestieSettingsAvailability()
+  local runtime = NewRuntime({ "Modules/Trackers/QuestieSettings.lua" })
+  local env, core = runtime.env, runtime.core
+  env.Questie = { db = { profile = { trackerEnabled = false } } }
+  env.C_AddOns = { IsAddOnLoaded = function() return true, false end }
+  core.StartCapture()
+  assert(not Session(runtime).functions.QuestieSettings, "a loading addon with globals is not ready")
+  core.DiscardCapture()
+  env.C_AddOns = nil
+  local loaded = false
+  env.IsAddOnLoaded = function() return loaded end
+  env.GetAddOnMetadata = function() return "12.21.0-Alice" end
+  core.StartCapture()
+  local f = Session(runtime).functions
+  assert(not f.QuestieSettings, "stale globals do not imply loaded")
+  loaded = true
+  AdvanceTo(runtime, 3)
+  SendEvent(runtime, "ADDON_LOADED", "Questie")
+  AdvanceTo(runtime, 4)
+  assert(#f.QuestieSettings == 1 and f.QuestieSettings[1].t >= 3 and not f.QuestieSettings[1].v.version)
+  assert(f.QuestieSettings[1].v.profile.trackerEnabled == false)
+  core.DiscardCapture()
+  env.Questie.db = nil
+  core.StartCapture()
+  assert(not Session(runtime).functions.QuestieSettings)
+  env.Questie.db = { profile = { trackerEnabled = true } }
+  SendEvent(runtime, "PLAYER_ENTERING_WORLD")
+  assert(Session(runtime).functions.QuestieSettings[1].v.profile.trackerEnabled)
+end
+
+local function TestQuestieSettingsLazySections()
+  local runtime = NewRuntime({ "Modules/Trackers/QuestieSettings.lua" })
+  local env, core = runtime.env, runtime.core
+  env.IsAddOnLoaded = function() return true end
+  local accessed = false
+  local db = setmetatable({ profile = { trackerEnabled = true }, keys = {}, global = {} }, {
+    __index = function() accessed = true end,
+  })
+  env.Questie = { db = db }
+  core.StartCapture()
+  local first = Session(runtime)
+  assert(not first.functions.QuestieSettings and not accessed, "do not create lazy AceDB sections")
+  core.DiscardCapture()
+  AdvanceTo(runtime, 0.05)
+  core.StartCapture()
+  db.char = { TrackedQuests = { [55] = true } }
+  AdvanceTo(runtime, 0.11)
+  assert(not Session(runtime).functions.QuestieSettings, "a stale timer must not sample a new capture")
+  AdvanceTo(runtime, 1)
+  assert(Session(runtime).functions.QuestieSettings[1].v.char.TrackedQuests[55])
+  assert(not first.functions.QuestieSettings and not accessed)
+  core.DiscardCapture()
+  db.char = nil
+  core.StartCapture()
+  AdvanceTo(runtime, 10)
+  assert(#Session(runtime).functions.QuestieSettings == 1, "keep a partial snapshot if the section never loads")
+end
+
 local function TestQuestWatches()
   local runtime = NewRuntime({ "Modules/Trackers/QuestWatches.lua" })
   local env = runtime.env
@@ -5622,6 +5735,9 @@ end
 
 ---@type { name: string, run: fun() }[]
 local tests = {
+  { name = "Questie settings wait for lazy sections without initializing them", run = TestQuestieSettingsLazySections },
+  { name = "Questie settings are copied once without identifiers or free text", run = TestQuestieSettings },
+  { name = "Questie settings require a loaded addon and active profile", run = TestQuestieSettingsAvailability },
   { name = "world map records actual destinations and visibility through late loading and restart", run = TestWorldMap },
   { name = "native watches retain order and observed emptiness", run = TestQuestWatches },
   { name = "legacy watches resolve complete native rows only", run = TestLegacyQuestWatches },

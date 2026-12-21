@@ -22,6 +22,8 @@ The folder name must match the `.toc` file name.
 
 QuestieTrace filters out player names, realm names, and player GUIDs before they are recorded or exported. See [`AGENTS.md`](./AGENTS.md) for the complete privacy policy.
 
+When Questie is loaded, each capture includes one [settings snapshot](./specs/TRACKER_SPEC.md#23-questie-settings) for replay. It includes the active options and tracker choices. Profile names, custom text, player identifiers, history and other characters' settings are excluded.
+
 ## Tools
 
 - **[Trace Analyzer](./tools/trace-analyzer/README.md)** — Local web app to inspect recorded sessions. Pick a trace, scrub a timeline, see what any API call returned at that instant.

@@ -56,6 +56,7 @@ Modules/Trackers/ItemCount.lua
 Modules/Trackers/Reputation.lua
 Modules/Trackers/QuestLog.lua
 Modules/Trackers/QuestWatches.lua
+Modules/Trackers/QuestieSettings.lua
 Modules/Trackers/CompletedQuests.lua
 Modules/Trackers/QuestPOI.lua
 Modules/Trackers/QuestDialog.lua

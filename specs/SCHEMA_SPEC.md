@@ -420,6 +420,7 @@ All tuple-returning functions MUST have `n` on every stored value.
 | `C_DateAndTime.GetSecondsUntilDailyReset` | scalar (number) | Only present when this API exists |
 | `QuestLog` | object (number[]) | *(synthetic)* active quest IDs in quest-log order |
 | `QuestWatches` | number[] | Native quest IDs in watch order. Empty means none watched. Absent until a complete read. Independent of Questie tracking. Schema 23+ |
+| `QuestieSettings` | `{version?, profile, char?, global?}` | One snapshot at the first successful read. No stream means unknown. Apply the observed fields over the matching Questie defaults. Later changes are unobserved. See [settings coverage](TRACKER_SPEC.md#23-questie-settings). Schema 23+ |
 | `FactionOrder` | object (number[]) | *(synthetic)* known faction IDs in display order |
 | `SpellBook` | object (number[]) | *(synthetic)* ordered unique spell IDs from slot enumeration; through `C_SpellBook` on Forever (schema 22+) |
 | `GameObjectName` | scalar (string) | *(synthetic)* game object name extracted from TooltipDataProcessor Object tooltips (UnitName line, else the first line); player names redacted |
