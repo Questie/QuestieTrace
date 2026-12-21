@@ -19,7 +19,8 @@ use crate::observers::spawn::SpawnObservation;
 use crate::observers::{item, npc, object, quest};
 use crate::probes::{session_server_time, Faction};
 use std::hash::Hash;
-use trace_data::{Session, Value};
+use trace_data::stream::{entry_v, get_stream};
+use trace_data::{KeyRef, Session, Value};
 
 /// The highest ids Classic knows per entity. The corrections export most fields only for ids
 /// above them, so those npc, item and object observations at or below them are dropped right
@@ -69,6 +70,43 @@ pub fn is_forever_session(session: &Session) -> bool {
         .is_none_or(|version| format_number(version).starts_with("16"))
 }
 
+/// The client a session was recorded with. None of a value that the session does not say.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionClient {
+    /// The interface version: the `GetBuildInfo` stream's, else the top-level `buildInfo`'s.
+    pub interface_version: Option<i64>,
+    /// The client build (`buildInfo["2"]`).
+    pub build: Option<i64>,
+    /// The first `GetLocale()` the player's client gave, e.g. "enUS".
+    pub locale: Option<String>,
+}
+
+/// A positive whole number, as a number or as text that reads as one.
+fn positive_integer(value: &Value) -> Option<i64> {
+    let number = match value.resolved() {
+        Value::Num(n) => *n,
+        Value::Str(s) => js::number(s),
+        _ => return None,
+    };
+    (number.fract() == 0.0 && number > 0.0 && number <= i64::MAX as f64).then_some(number as i64)
+}
+
+fn session_client(session: &Session) -> SessionClient {
+    SessionClient {
+        interface_version: interface_version(session)
+            .or_else(|| top_level_interface_version(session))
+            .filter(|version| version.fract() == 0.0)
+            .map(|version| version as i64),
+        build: session.field("buildInfo").and_then(|info| info.get("2")).and_then(positive_integer),
+        locale: get_stream(session, "GetLocale", &[KeyRef::Str("player")])
+            .and_then(|stream| stream.first())
+            .and_then(entry_v)
+            .and_then(Value::as_str)
+            .filter(|locale| !locale.is_empty())
+            .map(str::to_owned),
+    }
+}
+
 /// One session's observations, ready for the fold. Scalar fields are merged by the default
 /// policy (only a per-value summary is kept, so they are pre-merged here, on the observing
 /// thread); the others keep every observation.
@@ -77,6 +115,7 @@ pub struct StagedSession {
     pub server_time: Option<f64>,
     /// The pseudonymous contributor of the session's submission; None when it names none.
     pub contributor_id: Option<String>,
+    pub client: SessionClient,
 
     // Scalar fields.
     pub zone_or_sort: SessionScalars<Num>,
@@ -149,6 +188,7 @@ pub fn observe_session(session: &Session) -> Option<StagedSession> {
         server_time: session_server_time(session),
         // The submission's, set where the submission is read.
         contributor_id: None,
+        client: session_client(session),
         zone_or_sort: SessionScalars::new(quest::zone_or_sort::observe(session)),
         quest_name: SessionScalars::new(quest::name::observe(session)),
         quest_level: SessionScalars::new(quest::quest_level::observe(session)),
@@ -251,6 +291,38 @@ mod tests {
         let staged = with_session(&session, observe_session).expect("a Forever session");
         let quest_ids: Vec<i64> = staged.quest_xp.iter().map(|obs| obs.entity_id).collect();
         assert_eq!(quest_ids, [312]);
+    }
+
+    #[test]
+    fn should_keep_the_client_of_a_forever_session() {
+        let mut session = with_build_info(
+            json!({ "GetLocale": { "player": stream([(0.0, json!("deDE")), (5.0, json!("enUS"))]) } }),
+            json!(16001),
+        );
+        session["buildInfo"]["2"] = json!("65432");
+        let client = with_session(&session, observe_session).expect("a Forever session").client;
+        assert_eq!(
+            client,
+            SessionClient {
+                interface_version: Some(16001),
+                build: Some(65432),
+                locale: Some("deDE".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn should_leave_out_what_the_client_does_not_say() {
+        let session = session_json(json!({ "GetBuildInfo": { "player": stream([(0.0, json!(16002))]) } }), vec![]);
+        let client = with_session(&session, observe_session).expect("a Forever session").client;
+        assert_eq!(
+            client,
+            SessionClient {
+                interface_version: Some(16002),
+                build: None,
+                locale: None,
+            }
+        );
     }
 
     #[test]

@@ -63,7 +63,7 @@ const VIEWS_SQL: &str = "\
 -- all_observations: the observations of every session, whatever its status.
 CREATE OR REPLACE VIEW sessions AS SELECT * FROM 'sessions.parquet';
 CREATE OR REPLACE VIEW all_observations AS
-SELECT s.session_key, s.status, s.contributor, s.server_time, s.rank, o.*
+SELECT s.session_key, s.status, s.contributor, s.server_time, s.interface_version, s.build, s.client_locale, s.rank, o.*
 FROM 'observations.parquet' o JOIN sessions s USING (submission, idx);
 CREATE OR REPLACE VIEW observations AS SELECT * EXCLUDE (status) FROM all_observations WHERE status = 'used';
 ";
@@ -191,6 +191,9 @@ struct SessionTable {
     status: StringBuilder,
     contributor: StringBuilder,
     server_time: Float64Builder,
+    interface_version: Int64Builder,
+    build: Int64Builder,
+    client_locale: StringBuilder,
     observed: BooleanBuilder,
 }
 
@@ -204,6 +207,9 @@ impl SessionTable {
             field("status", DataType::Utf8, false),
             field("contributor", DataType::Utf8, true),
             field("server_time", DataType::Float64, true),
+            field("interface_version", DataType::Int64, true),
+            field("build", DataType::Int64, true),
+            field("client_locale", DataType::Utf8, true),
             field("observed", DataType::Boolean, false),
         ]));
         SessionTable {
@@ -217,6 +223,9 @@ impl SessionTable {
             status: StringBuilder::new(),
             contributor: StringBuilder::new(),
             server_time: Float64Builder::new(),
+            interface_version: Int64Builder::new(),
+            build: Int64Builder::new(),
+            client_locale: StringBuilder::new(),
             observed: BooleanBuilder::new(),
         }
     }
@@ -241,6 +250,9 @@ impl SessionTable {
         self.status.append_value(status.name());
         self.contributor.append_option(staged.and_then(|staged| staged.contributor_id.as_deref()));
         self.server_time.append_option(staged.and_then(|staged| staged.server_time));
+        self.interface_version.append_option(staged.and_then(|staged| staged.client.interface_version));
+        self.build.append_option(staged.and_then(|staged| staged.client.build));
+        self.client_locale.append_option(staged.and_then(|staged| staged.client.locale.as_deref()));
         self.observed.append_value(staged.is_some());
         self.rows += 1;
     }
@@ -261,6 +273,9 @@ impl SessionTable {
             Arc::new(self.status.finish()),
             Arc::new(self.contributor.finish()),
             Arc::new(self.server_time.finish()),
+            Arc::new(self.interface_version.finish()),
+            Arc::new(self.build.finish()),
+            Arc::new(self.client_locale.finish()),
             Arc::new(self.observed.finish()),
         ];
         self.rows = 0;
@@ -415,6 +430,7 @@ fn add_observations(table: &mut ObservationTable, submission: &str, idx: i32, st
     let StagedSession {
         server_time: _,
         contributor_id: _,
+        client: _,
         zone_or_sort,
         quest_name,
         quest_level,
