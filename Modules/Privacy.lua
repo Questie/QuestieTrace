@@ -491,3 +491,29 @@ function Core.SanitizeTradeskillChatMsgArgs(args)
   out[1] = nil
   return out
 end
+
+---Build a capture-local substitution dictionary. Keep only numeric lookup keys in
+---memory. Only the consecutive number goes into a session. Never use a player
+---GUID or a party slot as the key (slots move and can be reused).
+---@return fun(token: string, sender?: string): number?
+function Core.NewPartyNumbering()
+  local assigned, nextID = {}, 0
+  local seed = math.floor(GetTimePreciseSec() * 1000000)
+  return function(token, sender)
+    local ok, name = pcall(GetUnitName, token, true)
+    if not ok or (issecretvalue and issecretvalue(name)) or type(name) ~= "string"
+        or name == "" or name == UNKNOWNOBJECT or (sender and sender ~= name) then return end
+
+    -- A rolling index for this private lookup only. Keep the product below
+    -- 2^53 so Lua numbers can represent every integer in the calculation.
+    local key = seed % 17592186044399
+    for i = 1, #name do
+      key = (key * 257 + name:byte(i)) % 17592186044399
+    end
+    if not assigned[key] then
+      nextID = nextID + 1
+      assigned[key] = nextID
+    end
+    return assigned[key]
+  end
+end

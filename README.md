@@ -22,6 +22,8 @@ The folder name must match the `.toc` file name.
 
 QuestieTrace filters out player names, realm names, and player GUIDs before they are recorded or exported. See [`AGENTS.md`](./AGENTS.md) for the complete privacy policy.
 
+With collection enabled, the recorder includes group connectivity and quest progress and visibility updates received by Questie. Group members get consecutive numbers starting at one for each capture. These let replay follow slot changes within a recording. The lookup is discarded at capture end. The recording contains no raw messages or reusable member identifiers. Gameplay and timing can still give context about who was present.
+
 ## Tools
 
 - **[Trace Analyzer](./tools/trace-analyzer/README.md)** — Local web app to inspect recorded sessions. Pick a trace, scrub a timeline, see what any API call returned at that instant.

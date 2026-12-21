@@ -249,6 +249,10 @@ Triggers `IsInGroup` and `GetNumGroupMembers` sampling.
 - `PLAYER_ENTERING_WORLD` *(login-time sampling)*
 - `SPELLS_CHANGED` *(login-time sampling)*
 
+### PartyReplay tracker
+
+Group changes and world entry sample the roster. `UNIT_CONNECTION` is a private trigger only. All five clients supply a unit token and connected flag. Neither argument is saved. A private `ADDON_LOADED` listener installs Questie hooks before the receiver registers. No chat or addon message event is recorded by this tracker.
+
 ### GhostState tracker
 
 Triggers `UnitIsGhost("player")` sampling. `PLAYER_DEAD` and `PLAYER_UNGHOST`

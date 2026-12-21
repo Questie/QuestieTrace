@@ -364,6 +364,8 @@ All tuple-returning functions MUST have `n` on every stored value.
 | `GetMerchantFilter` | scalar (number) | Merchant; the filter the recorded slots were listed with. Only present when the API exists (Forever). Schema 22+ |
 | `IsInGroup` | scalar (boolean) | |
 | `GetNumGroupMembers` | scalar (number) | 0 when not in a group |
+| `PartyReplay` | ordered observations | Roster and accepted Questie changes in arrival order, including ties. See below. Schema 23+ |
+| `PartyUpdatesDropped` | number | Total skipped updates, timestamped at the first gap. Absent when none. Schema 23+ |
 | `GetNumSkillLines` | scalar (number) | Legacy global; only present when it exists, no synthesized fallback |
 | `C_QuestLog.GetTrivialRange` | scalar (number) | UnitLevel; how many levels below the player a quest may be before it is trivial. Changes with the player's level, Forever only. Schema 22+ |
 | `GetQuestGreenRange` | scalar (number) | UnitLevel; the same on clients without `C_QuestLog.GetTrivialRange`. Not recorded by some versions before schema 22 |
@@ -425,6 +427,19 @@ All tuple-returning functions MUST have `n` on every stored value.
 | `GameObjectName` | scalar (string) | *(synthetic)* game object name extracted from TooltipDataProcessor Object tooltips (UnitName line, else the first line); player names redacted |
 | `ObjectCast` | `{ spellID: number, target: string }` | *(synthetic)* the spell and the name of the world object (or item, for a spell that opens both) it was cast on, from `UNIT_SPELLCAST_SENT`; one entry per cast attempt of a `Core.OBJECT_SPELLS` spell (opening, gathering, mining, ...), none for a click without a cast; has no object ID. Player names redacted; restricted (secret) values skipped. ObjectCast tracker; Forever only. Schema 22+ |
 | `GameObjectGUID` | scalar (string) | *(synthetic)* object GUID of the tooltip each `GameObjectName` sample came from, written together with it at the same `t`; `""` when the tooltip has no readable object GUID (always on Forever). Schema 19+ |
+
+### PartyReplay (schema 23+)
+
+Replay entries in array order. A roster replaces the previous roster. Drop state for departed or unidentified members. Never join IDs across captures.
+
+| `kind` | Other fields |
+| --- | --- |
+| `roster` | `group` is `solo`, `party` or `raid`. `members` lists peers as `{slot, id?, online?}`. Slots are native party or raid indices. Unreadable identity or connectivity is omitted. |
+| `progress` | `slot`, `id`, `questID` and `objectives[index] = {fulfilled, required, finished}`. Replaces that quest's rows, including when a full log arrives. |
+| `remove` | `slot`, `id`, `questID`. Remove that peer's quest. |
+| `visibility` | `slot`, `id`, `visibility[questID] = boolean`. Replaces the entire visibility set. After a snapshot, omissions suppress icons. An empty snapshot suppresses all. Before the first snapshot the set is unknown. |
+
+Questie updates start at capture, with no backfill. Missing hooks or unreadable peers limit coverage. The recorder accepts up to 128 updates per second and 8192 per capture, at most 32 objective rows per quest and 100 quests per visibility snapshot. Malformed or oversized changes are skipped whole. Treat `PartyUpdatesDropped` as evidence that replay is incomplete.
 
 ### Parameterized by `"player"`
 

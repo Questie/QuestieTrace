@@ -1694,7 +1694,7 @@ local function TestConsentPromptReopensWithoutChangingConsent()
   runtime.core.ShowConsentPrompt()
   assert(frame.shown, "The prompt must reopen even after consent was declined")
   assert(frame.AcceptButton.text == "Yes" and frame.DeclineButton.text == "No", "Both choices must be labeled")
-  assert(frame.Text.text:find("Help improve Questie", 1, true), "The dialog must display the consent explanation")
+  assert(frame.Text.text:find("group quest progress", 1, true), "The dialog must display the consent explanation")
   assert(frame.height == 162, "Dialog height must include wrapped text, button height, and original popup padding")
   frame:Hide()
   runtime.core.ShowConsentPrompt()
@@ -5620,8 +5620,103 @@ local function TestWorldMap()
   assert(runtime.core.DeepCompare(Session(runtime).functions.WorldMap[1].v, { visible = false }))
 end
 
+local function PartyRuntime()
+  local runtime = NewRuntime({ "Modules/Trackers/PartyReplay.lua", "Modules/Export/ExportReminder.lua" })
+  MockIsResting(runtime, false)
+  local env = runtime.env
+  local units = { party1 = "Alice-Realm", party2 = "Bob Partner" }
+  env.IsInRaid = function() return false end
+  env.IsInGroup = function() return true end
+  env.UnitExists = function(token) return units[token] ~= nil end
+  env.UnitIsUnit = function(token) return token == "raid1" end
+  env.GetUnitName = function(token) return units[token] end
+  env.UnitIsConnected = function() return true end
+  local data = { RegisterTooltip = function() end, RemoveQuestFromPlayer = function() end }
+  local visibility = { remoteQuestVisibility = {} }
+  visibility.OnCommReceived = function(_, payload, _, sender)
+    if type(payload) == "table" then visibility.remoteQuestVisibility[sender] = payload end
+  end
+  env.QuestieLoader = { _modules = { QuestieComms = { data = data }, CommsVisibility = visibility } }
+  SendEvent(runtime, "ADDON_LOADED", "Questie")
+  -- AceComm retains this function when Questie initializes, even if capture starts later.
+  local receive = visibility.OnCommReceived
+  runtime.core.StartCapture()
+  return runtime, units, data, receive
+end
+
+local function TestPartyRoster()
+  local runtime, units, data = PartyRuntime()
+  local env = runtime.env
+  local stream = Session(runtime).functions.PartyReplay
+  assert(stream[1].v.members[1].id == 1 and stream[1].v.members[2].id == 2)
+  env.UnitIsConnected = function(token) return token ~= "party1" end
+  SendEvent(runtime, "UNIT_CONNECTION", "Alice-Realm", false)
+  assert(stream[2].v.members[1].online == false and stream[2].v.members[1].id == 1)
+  units.party1, units.party2 = "Bob Partner", "Carol"
+  SendEvent(runtime, "GROUP_ROSTER_UPDATE")
+  assert(stream[3].v.members[1].id == 2 and stream[3].v.members[2].id == 3)
+  env.IsInRaid = function() return true end
+  units.raid1, units.raid2 = "Self", "Alice-Realm"
+  SendEvent(runtime, "GROUP_ROSTER_UPDATE")
+  assert(stream[4].v.group == "raid" and stream[4].v.members[1].slot == 2 and stream[4].v.members[1].id == 1)
+  env.issecretvalue = function(value) return value == "Alice-Realm" end
+  SendEvent(runtime, "GROUP_ROSTER_UPDATE")
+  assert(not stream[5].v.members[1].id)
+  data:RemoveQuestFromPlayer(42, "Alice-Realm")
+  assert(#stream == 5 and not ContainsString(Session(runtime), "Alice"))
+  env.UnitIsUnit = function() error("comparison restricted") end
+  SendEvent(runtime, "GROUP_ROSTER_UPDATE")
+  assert(#stream[6].v.members == 0, "skip raid slots we cannot distinguish from the player")
+  runtime.core.DiscardCapture()
+  env.IsInRaid = function() return false end
+  runtime.core.StartCapture()
+  assert(Session(runtime).functions.PartyReplay[1].v.members[1].id == 1, "start assigning IDs at one each capture")
+end
+
+local function TestPartyUpdates()
+  local runtime, _, data, receive = PartyRuntime()
+  local session = Session(runtime)
+  local stream = session.functions.PartyReplay
+  for questID = 1, 150 do data:RemoveQuestFromPlayer(questID, "FormerPeer") end
+  assert(not session.functions.PartyUpdatesDropped, "roster cleanup must not consume the update budget")
+  local rows = { { fulfilled = 2, required = 5, finished = false, guid = "Player-1-1234", text = "Alice-Realm" } }
+  data:RegisterTooltip(42, "Alice-Realm", rows)
+  rows[1].fulfilled = 5
+  receive("QuestieV1", { [42] = false, [55] = true }, "PARTY", "Bob Partner")
+  receive("QuestieV1", "raw message", "PARTY", "Bob Partner")
+  receive("QuestieV1", {}, "PARTY", "Bob Partner")
+  data:RemoveQuestFromPlayer(42, "Alice-Realm")
+  assert(#stream == 5 and stream[2].t == stream[5].t, "same-frame updates remain ordered")
+  assert(stream[2].v.id == 1 and stream[2].v.objectives[1].fulfilled == 2 and stream[2].v.objectives[1].finished == false)
+  assert(stream[3].v.id == 2 and stream[3].v.visibility[42] == false and stream[3].v.visibility[55])
+  assert(not next(stream[4].v.visibility) and stream[5].v.kind == "remove")
+  data:RegisterTooltip(42, "Alice-Realm", { { fulfilled = "Alice" } })
+  data:RegisterTooltip(42, "Outsider", rows)
+  receive("QuestieV1", { ["Player-1-1234"] = true }, "PARTY", "Bob Partner")
+  assert(#stream == 5 and not ContainsString(session, "Alice") and not ContainsString(session, "Bob"))
+  assert(not ContainsString(session, "Player-") and not ContainsString(session, "raw message"))
+  for _ = 1, 200 do data:RegisterTooltip(42, "Alice-Realm", rows) end
+  assert(#stream < 205 and session.functions.PartyUpdatesDropped[1].v > 0)
+  AdvanceTo(runtime, 2)
+  local n = #stream
+  data:RemoveQuestFromPlayer(42, "Alice-Realm")
+  assert(#stream == n + 1, "record again after the burst")
+  runtime.core.SetConsent(false)
+  data:RegisterTooltip(42, "Alice-Realm", rows)
+  assert(#stream == n + 1 and not runtime.env.QuestieTraceCharacter.currentSession)
+  receive("QuestieV1", { [55] = true }, "PARTY", "Bob Partner")
+  runtime.core.SetConsent(true)
+  local restarted = Session(runtime).functions.PartyReplay
+  receive("QuestieV1", "invalid", "PARTY", "Bob Partner")
+  assert(#restarted == 1, "rejecting a packet does not replay a pre-capture snapshot")
+  receive("QuestieV1", {}, "PARTY", "Bob Partner")
+  assert(#restarted == 2 and not next(restarted[2].v.visibility))
+end
+
 ---@type { name: string, run: fun() }[]
 local tests = {
+  { name = "party numbers follow people across moves and restart with the capture", run = TestPartyRoster },
+  { name = "accepted party changes are ordered, copied, bounded and scrubbed", run = TestPartyUpdates },
   { name = "world map records actual destinations and visibility through late loading and restart", run = TestWorldMap },
   { name = "native watches retain order and observed emptiness", run = TestQuestWatches },
   { name = "legacy watches resolve complete native rows only", run = TestLegacyQuestWatches },
