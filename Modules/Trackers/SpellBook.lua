@@ -145,6 +145,7 @@ local function AppendPackedIfChanged(funcName, key, prev, t, tp, value)
     functions[funcName][key] = stream
   end
   stream[#stream + 1] = { t = t, tp = tp, v = value }
+  Core.lastRecordAt = t
   prev[key] = value
 end
 
@@ -166,6 +167,7 @@ local function AppendScalarIfChanged(funcName, key, prev, t, tp, value)
     functions[funcName][key] = stream
   end
   stream[#stream + 1] = { t = t, tp = tp, v = value }
+  Core.lastRecordAt = t
   prev[key] = value
 end
 
@@ -182,6 +184,7 @@ local function AppendSpellBookIfChanged(t, tp, ids)
       copy[i] = ids[i]
     end
     stream[#stream + 1] = { t = t, tp = tp, v = copy }
+    Core.lastRecordAt = t
   end
 end
 
@@ -213,6 +216,7 @@ local function AppendKnownSpellDelta(capture, newSet)
     if #removed > 0 then delta.remove = removed end
 
     functionsDelta["PlayerKnownSpells"].delta[#functionsDelta["PlayerKnownSpells"].delta + 1] = delta
+    Core.lastRecordAt = delta.t
   end
 
   currentKnownSpells = newSet

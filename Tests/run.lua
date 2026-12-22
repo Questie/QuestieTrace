@@ -119,7 +119,7 @@ local function NewRuntime(trackerFiles)
   env._G = env
   env.QuestLog = {}
   env.SlashCmdList = {}
-  env.QuestieTrace = { schemaVersion = 22, settings = { dataCollectionConsent = true } }
+  env.QuestieTrace = { schemaVersion = 23, settings = { dataCollectionConsent = true } }
   env.QuestieTraceCharacter = { sessions = {} }
   runtime.printedMessages = {}
   env.print = function(...)
@@ -208,6 +208,42 @@ local function NewRuntime(trackerFiles)
   return runtime
 end
 
+--- Every record must set Core.lastRecordAt to its `t` (Modules/globals.lua), or the thinned player position can drop
+--- the sample that record reads. Checked after every event and timer a test drives, so a tracker that records without
+--- it fails whichever test makes it record.
+---@param runtime TestRuntime
+local function AssertRecordsNoteTheirTime(runtime)
+  local session, source = runtime.core.GetDiagnosticSession()
+  if source ~= "active" or not session then return end
+
+  -- The newest `t` outside the position stream: events, function stream entries at any depth, deltas, frame updates
+  local newest, where = -1, "nothing"
+  local position = session.functions["C_Map.GetPlayerMapPosition"]
+  ---@param entries table[]
+  ---@param name string
+  local function Consider(entries, name)
+    for _, entry in ipairs(entries) do
+      if entry.t > newest then newest, where = entry.t, name end
+    end
+  end
+  ---@param node table
+  ---@param name string
+  local function Walk(node, name)
+    if node == position then return end
+    if type(node[1]) == "table" and type(node[1].t) == "number" then return Consider(node, name) end
+    for key, child in pairs(node) do
+      if type(child) == "table" then Walk(child, name .. "." .. tostring(key)) end
+    end
+  end
+  Consider(session.events, "events")
+  Walk(session.functions, "functions")
+  for key, stream in pairs(session.functionsDelta) do Consider(stream.delta, "functionsDelta." .. key) end
+  Consider(session.frameUpdates or {}, "frameUpdates")
+
+  assert(newest <= runtime.core.lastRecordAt, string.format("%s recorded at t=%s without setting Core.lastRecordAt (%s)",
+    where, tostring(newest), tostring(runtime.core.lastRecordAt)))
+end
+
 ---Fire an event like WoW does: on every frame that registered it, in creation
 ---order. The main frame records and dispatches tracked events; private frames
 ---(e.g. BAG_UPDATE_DELAYED, CVAR_UPDATE) get theirs without any recording.
@@ -220,6 +256,7 @@ local function SendEvent(runtime, event, ...)
       frame.OnEvent(frame, event, ...)
     end
   end
+  AssertRecordsNoteTheirTime(runtime)
 end
 
 ---@param runtime TestRuntime
@@ -236,6 +273,7 @@ local function AdvanceTo(runtime, target)
     local timer = table.remove(runtime.timers, nextIndex)
     runtime.now = timer.at
     timer.callback()
+    AssertRecordsNoteTheirTime(runtime)
   end
   runtime.now = target
 end
@@ -507,7 +545,7 @@ local function TestSessionContract()
 
   runtime.core.StartCapture("new capture")
   local current = Session(runtime)
-  assert(current.schemaVersion == 22 and current.recordingContractVersion == 1,
+  assert(current.schemaVersion == 23 and current.recordingContractVersion == 1,
     "New captures need contract provenance without a storage schema bump")
   assert(current.buildInfo.n == 6 and current.buildInfo[1] == "1.15.9" and current.buildInfo[2] == "70003"
     and current.buildInfo[4] == 11509, "New captures record the client build they were made on")
@@ -817,7 +855,7 @@ local function TestExportSerializationRoundTrips()
   env._G = env
   env.QuestLog = {}
   env.SlashCmdList = {}
-  env.QuestieTrace = { schemaVersion = 22, settings = { dataCollectionConsent = true } }
+  env.QuestieTrace = { schemaVersion = 23, settings = { dataCollectionConsent = true } }
   env.QuestieTraceCharacter = { sessions = {} }
   env.print = function() end
   env.GetTime = function() return runtime.now end
@@ -926,7 +964,7 @@ local function TestSaveCaptureStoresSessionEncoded()
   local saved = runtime.env.QuestieTraceCharacter.sessions[1]
   assert(type(saved.encoded) == "string", "A saved session must be stored as an encoded string")
   assert(saved.events == nil and saved.functions == nil, "The plain session tables must not be stored next to the string")
-  assert(saved.name == "encoded" and saved.schemaVersion == 22 and saved.eventCount == 1 and saved.duration ~= nil,
+  assert(saved.name == "encoded" and saved.schemaVersion == 23 and saved.eventCount == 1 and saved.duration ~= nil,
     "Metadata must stay readable without decoding")
 
   local diagnostic, source = runtime.core.GetDiagnosticSession()
@@ -4514,6 +4552,377 @@ local function TestPositionRecordsExploredMap()
     "IsIndoors is sampled on the next position tick, change-only")
 end
 
+---------------------------------------------------------------------------
+-- Position thinning
+---------------------------------------------------------------------------
+
+--- The thinning tests, kept in one local: the main chunk is near Lua 5.1's limit of 200 locals.
+---@type table<string, fun()>
+local PositionThinning = {}
+do
+  ---@class PositionSample
+  ---@field t number
+  ---@field x number?
+  ---@field y number?
+
+  --- Let the player follow a path in time: C_Map.GetPlayerMapPosition answers path(now), or nil where the path
+  --- returns nothing. Exploration overlays are switched off, so only what a test records keeps position samples.
+  ---@param runtime TestRuntime
+  ---@param path fun(t: number): (number?, number?)
+  ---@return PositionFixture state
+  ---@return PositionSample[] unthinned Every answer that differs from the one before, rounded: the stream as recorded
+  --- before thinning.
+  local function MockPlayerPath(runtime, path)
+    local state = MockPositionApis(runtime)
+    ---@type PositionSample[]
+    local unthinned = {}
+    runtime.env.C_MapExplorationInfo = nil
+    runtime.env.C_Map.GetPlayerMapPosition = function()
+      local x, y = path(runtime.now)
+      local rx, ry = runtime.core.Round(x, 4), runtime.core.Round(y, 4)
+      local previous = unthinned[#unthinned]
+      if not previous or previous.x ~= rx or previous.y ~= ry then
+        unthinned[#unthinned + 1] = { t = runtime.now, x = rx, y = ry }
+      end
+      if not x then return nil end
+      return { GetXY = function() return x, y end }
+    end
+    return state, unthinned
+  end
+
+  ---@param session SessionRecord
+  ---@return FunctionStreamEntry[]
+  local function PositionStream(session)
+    local functions = session.functions --[[@as table<string, any>]]
+    return functions["C_Map.GetPlayerMapPosition"].player
+  end
+
+  ---@param stream FunctionStreamEntry[]
+  ---@return string
+  local function DescribePositions(stream)
+    local parts = {}
+    for i, entry in ipairs(stream) do
+      parts[i] = entry.v and string.format("%.4f:(%.4f, %.4f)", entry.t, entry.v.x, entry.v.y)
+        or string.format("%.4f:nil", entry.t)
+    end
+    return table.concat(parts, " ")
+  end
+
+  --- Assert the stream holds exactly these samples: { t, x, y }, or { t } for no position.
+  ---@param stream FunctionStreamEntry[]
+  ---@param expected number[][]
+  ---@param message string
+  local function AssertPositions(stream, expected, message)
+    local same = #stream == #expected
+    for i = 1, same and #expected or 0 do
+      local entry, t, x, y = stream[i], expected[i][1], expected[i][2], expected[i][3]
+      same = same and math.abs(entry.t - t) < 1e-9 and math.abs(entry.tp - t) < 1e-9
+      if x then
+        same = same and entry.v ~= nil and math.abs(entry.v.x - x) < 1e-9 and math.abs(entry.v.y - y) < 1e-9
+      else
+        same = same and entry.v == nil
+      end
+    end
+    assert(same, message .. ", got " .. DescribePositions(stream))
+  end
+
+  --- The position a consumer reads for something recorded at t: the last entry at or before t.
+  ---@param stream FunctionStreamEntry[]
+  ---@param t number
+  ---@return {x: number, y: number}?
+  local function PositionAt(stream, t)
+    local value
+    for _, entry in ipairs(stream) do
+      if entry.t > t then break end
+      value = entry.v
+    end
+    return value
+  end
+
+  function PositionThinning.KeepsOnlyTheEndsOfAStraightRun()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    -- Diagonally for a minute at a speed of no whole number of 0.0001 steps per tick, so rounding makes the samples
+    -- jitter around the line, then standing
+    local _, unthinned = MockPlayerPath(runtime, function(t)
+      local moved = math.min(t, 60)
+      return 0.4 + 0.00123 * moved, 0.5 - 0.00071 * moved
+    end)
+    runtime.core.StartCapture("straight run")
+    AdvanceTo(runtime, 61)
+    assert(#unthinned == 301, "Every tick of the run read a new position")
+    AssertPositions(PositionStream(Session(runtime)), { { 0, 0.4, 0.5 }, { 60, 0.4738, 0.4574 } },
+      "A straight run keeps only its ends")
+  end
+
+  function PositionThinning.KeepsCorners()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    -- East for a second, then north for a second
+    MockPlayerPath(runtime, function(t)
+      return 0.4 + 0.005 * math.min(t, 1), 0.5 + 0.005 * math.max(0, math.min(t, 2) - 1)
+    end)
+    runtime.core.StartCapture("turn")
+    AdvanceTo(runtime, 3)
+    AssertPositions(PositionStream(Session(runtime)), { { 0, 0.4, 0.5 }, { 1, 0.405, 0.5 }, { 2, 0.405, 0.505 } },
+      "A turn keeps its corner")
+
+    runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    -- East for a second, a second's stop, then on east at the same speed
+    MockPlayerPath(runtime, function(t)
+      return 0.4 + 0.005 * math.min(t, 1) + 0.005 * math.max(0, math.min(t, 3) - 2), 0.5
+    end)
+    runtime.core.StartCapture("stop and go")
+    AdvanceTo(runtime, 4)
+    AssertPositions(PositionStream(Session(runtime)), { { 0, 0.4, 0.5 }, { 1, 0.405, 0.5 }, { 2.2, 0.406, 0.5 }, { 3, 0.41, 0.5 } },
+      "A stop on a straight line keeps where it began and where moving on began")
+
+    runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    -- East for a second, then east at twice the speed
+    MockPlayerPath(runtime, function(t)
+      return 0.4 + 0.005 * math.min(t, 1) + 0.01 * math.max(0, math.min(t, 2) - 1), 0.5
+    end)
+    runtime.core.StartCapture("speed change")
+    AdvanceTo(runtime, 3)
+    AssertPositions(PositionStream(Session(runtime)), { { 0, 0.4, 0.5 }, { 1, 0.405, 0.5 }, { 2, 0.415, 0.5 } },
+      "A change of speed keeps where it changed")
+  end
+
+  function PositionThinning.ThinsACurveWithoutDrift()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    -- A slow arc of 2 radians on a circle with a radius of 5% of the map
+    local _, unthinned = MockPlayerPath(runtime, function(t)
+      local angle = 0.1 * math.min(t, 20)
+      return 0.5 + 0.05 * math.cos(angle), 0.5 + 0.05 * math.sin(angle)
+    end)
+    runtime.core.StartCapture("curve")
+    AdvanceTo(runtime, 21)
+    local stream = PositionStream(Session(runtime))
+
+    assert(#stream < #unthinned / 2, "Most samples of a slow curve are dropped, kept " .. #stream .. " of " .. #unthinned)
+    local kept = 1
+    for _, sample in ipairs(unthinned) do
+      -- The kept samples around this one, at or before and at or after its time
+      while stream[kept + 1] and stream[kept + 1].t <= sample.t do kept = kept + 1 end
+      local before, after = stream[kept], stream[kept + 1] or stream[kept]
+      if before.t == sample.t then
+        assert(before.v.x == sample.x and before.v.y == sample.y, "A kept sample is stored as it was read")
+      else
+        local share = (sample.t - before.t) / (after.t - before.t)
+        local x = before.v.x + (after.v.x - before.v.x) * share
+        local y = before.v.y + (after.v.y - before.v.y) * share
+        assert(math.abs(x - sample.x) <= 1e-4 + 1e-9 and math.abs(y - sample.y) <= 1e-4 + 1e-9, string.format(
+          "A dropped sample stays within 0.0001 of the line between its kept neighbours at its time: (%.4f, %.4f) at %.4f, line at (%.6f, %.6f)",
+          sample.x, sample.y, sample.t, x, y))
+      end
+    end
+    local last = unthinned[#unthinned]
+    assert(stream[#stream].t == last.t and stream[#stream].v.x == last.x, "The arc's end is kept")
+  end
+
+  function PositionThinning.KeepsTheSampleInEffectForEveryRecord()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua", "Modules/Trackers/ItemInfo.lua", "Modules/Trackers/QuestPOI.lua" })
+    local env = runtime.env
+    -- East at constant speed for 3 seconds: every sample lies on one line
+    local _, unthinned = MockPlayerPath(runtime, function(t) return 0.4 + 0.005 * math.min(t, 3), 0.5 end)
+    -- The quest POIs of the map change late, after QUEST_LOG_UPDATE
+    env.C_QuestLog = {
+      GetMapForQuestPOIs = function() return 1453 end,
+      GetQuestsOnMap = function()
+        if runtime.now < 2.4 then return {} end
+        return { { questID = 12345, mapID = 1453, x = 0.5, y = 0.5 } }
+      end,
+    }
+    env.C_Item = {
+      GetItemInfo = function() end,
+      IsItemDataCachedByID = function() return false end,
+      RequestLoadItemDataByID = function() end,
+    }
+    env.GetItemInfo = env.C_Item.GetItemInfo
+    runtime.core.StartCapture("records")
+    local session = Session(runtime)
+
+    -- An event between two samples
+    AdvanceTo(runtime, 0.5)
+    SendEvent(runtime, "PLAYER_REGEN_DISABLED")
+    -- An event the tracker samples on, in the frame of the event
+    AdvanceTo(runtime, 1.1)
+    SendEvent(runtime, "ZONE_CHANGED")
+    -- A function stream entry from a hook, outside any event: an addon asks about an uncached item
+    AdvanceTo(runtime, 1.7)
+    env.GetItemInfo(4306)
+    -- A function stream entry from a timer: the follow-up sample 0.35 s after the event sees the new POIs
+    AdvanceTo(runtime, 2.13)
+    SendEvent(runtime, "QUEST_LOG_UPDATE")
+    AdvanceTo(runtime, 4)
+
+    local stream = PositionStream(Session(runtime))
+    local functions = session.functions --[[@as table<string, any>]]
+    local itemEntry = functions["C_Item.IsItemDataCachedByID"][4306][1]
+    local poiEntry = functions["C_QuestLog.GetQuestsOnMap"][1453][2]
+    assert(session.events[1].t == 0.5 and session.events[2].t == 1.1 and itemEntry.t == 1.7
+      and math.abs(poiEntry.t - 2.48) < 1e-9, "The records are where the test put them")
+    assert(PositionAt(stream, 0.5).x == 0.402, "An event reads the sample before it, got " .. DescribePositions(stream))
+    assert(PositionAt(stream, 1.1).x == 0.4055, "An event reads the sample of its own frame, got " .. DescribePositions(stream))
+    assert(PositionAt(stream, 1.7).x == 0.408, "A hooked entry reads the sample before it, got " .. DescribePositions(stream))
+    assert(PositionAt(stream, poiEntry.t).x == 0.412, "A timer's entry reads the sample before it, got " .. DescribePositions(stream))
+    assert(#stream < #unthinned, "The run is still thinned between the records")
+  end
+
+  function PositionThinning.EndsItsLineWithoutPositionAndOnAnotherMap()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    -- East at constant speed for 3 seconds, without a position for a moment, and on another map from 2.1 seconds
+    local state = MockPlayerPath(runtime, function(t)
+      if t > 1.1 and t < 1.3 then return nil end
+      return 0.4 + 0.005 * math.min(t, 3), 0.5
+    end)
+    runtime.core.StartCapture("lines end")
+    AdvanceTo(runtime, 2.1)
+    state.mapID = 1453
+    AdvanceTo(runtime, 4)
+    AssertPositions(PositionStream(Session(runtime)), {
+      { 0, 0.4, 0.5 }, { 1, 0.405, 0.5 }, { 1.2 }, { 1.4, 0.407, 0.5 }, { 2, 0.41, 0.5 }, { 2.2, 0.411, 0.5 }, { 3, 0.415, 0.5 },
+    }, "No position and a new map keep the samples around them, and start new lines")
+
+    runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    -- The map changes between two ticks, too soon after the last for the rounded position to differ: no sample has the
+    -- new map until the next tick
+    state = MockPlayerPath(runtime, function(t) return 0.4 + 0.005 * math.min(t, 1.4), 0.5 end)
+    runtime.core.StartCapture("map change between ticks")
+    AdvanceTo(runtime, 0.605)
+    state.mapID = 1453
+    SendEvent(runtime, "ZONE_CHANGED")
+    AdvanceTo(runtime, 2)
+    AssertPositions(PositionStream(Session(runtime)), { { 0, 0.4, 0.5 }, { 0.6, 0.403, 0.5 }, { 0.8, 0.404, 0.5 }, { 1.4, 0.407, 0.5 } },
+      "A line never goes on from one map onto another")
+  end
+
+  function PositionThinning.ThinsARestartedCapture()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    local path = function(t) return 0.4 + 0.005 * math.min(t, 10), 0.5 end
+    MockPlayerPath(runtime, path)
+    runtime.core.StartCapture("first")
+    AdvanceTo(runtime, 5)
+    RecordEvents(runtime, 1)
+    -- Stopped in the middle of a run, with a record late in the first capture's time
+    AdvanceTo(runtime, 6.1)
+    runtime.core.SaveCapture()
+
+    runtime.core.StartCapture("second")
+    AdvanceTo(runtime, 9.1)
+    AssertPositions(PositionStream(Session(runtime)), { { 0, 0.4305, 0.5 }, { 3, 0.4455, 0.5 } },
+      "The next capture starts its own stream and thins it from the start")
+  end
+
+  --- Give the runtime an IsPlayerMoving that answers true until told otherwise.
+  ---@param runtime TestRuntime
+  ---@return fun(moving: boolean) setMoving
+  local function MockMoving(runtime)
+    local moving = true
+    runtime.env.IsPlayerMoving = function() return moving end
+    return function(value) moving = value end
+  end
+
+  function PositionThinning.RecordsWhenThePlayerStartsAndStopsMoving()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    local setMoving = MockMoving(runtime)
+    -- East at constant speed, a stop of 0.02 s at 1.1 s, on at the same speed, and a stop at 2.08 s
+    MockPlayerPath(runtime, function(t)
+      if t <= 1.1 then return 0.4 + 0.005 * t, 0.5 end
+      return 0.4055 + 0.005 * math.max(0, math.min(t, 2.08) - 1.12), 0.5
+    end)
+    runtime.core.StartCapture("moving")
+    AdvanceTo(runtime, 1.1)
+    setMoving(false)
+    SendEvent(runtime, "PLAYER_STOPPED_MOVING")
+    AdvanceTo(runtime, 1.12)
+    setMoving(true)
+    SendEvent(runtime, "PLAYER_STARTED_MOVING")
+    AdvanceTo(runtime, 2.08)
+    setMoving(false)
+    SendEvent(runtime, "PLAYER_STOPPED_MOVING")
+    AdvanceTo(runtime, 3)
+
+    local session = Session(runtime)
+    local states = session.functions.IsPlayerMoving --[[@as FunctionStreamEntry[] ]]
+    local expected = { { 0, true }, { 1.1, false }, { 1.12, true }, { 2.08, false } }
+    local same = #states == #expected
+    for i = 1, same and #expected or 0 do
+      same = same and states[i].t == expected[i][1] and states[i].v == expected[i][2]
+    end
+    assert(same, "Each start and stop is recorded once, at its event, and the ticks between record nothing")
+    assert(#session.events == 0, "The movement events themselves stay out of the event stream")
+    -- On its own the stop lies within 0.0001 of the run's line and would be dropped
+    local stream = PositionStream(session)
+    assert(PositionAt(stream, 1.1).x == 0.4055, "A stop keeps the position in effect at the stop, got " .. DescribePositions(stream))
+    assert(PositionAt(stream, 2.08).x == 0.4103, "The last stop keeps its position, got " .. DescribePositions(stream))
+
+    runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    MockPlayerPath(runtime, function(t) return 0.4 + 0.005 * math.min(t, 1), 0.5 end)
+    runtime.core.StartCapture("no moving state")
+    AdvanceTo(runtime, 2)
+    assert(Session(runtime).functions.IsPlayerMoving == nil and #PositionStream(Session(runtime)) == 2,
+      "A client without IsPlayerMoving records no moving state, and positions as before")
+  end
+
+  function PositionThinning.KeepsEverySampleWhileNotMoving()
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    local setMoving = MockMoving(runtime)
+    -- East at constant speed until 2 s, but the client says the player stopped at 1.1 s: momentum, as after letting go
+    -- of the keys mid-jump. The drift stays on the run's line, so thinning alone would drop all of it.
+    MockPlayerPath(runtime, function(t) return 0.4 + 0.005 * math.min(t, 2), 0.5 end)
+    runtime.core.StartCapture("momentum")
+    AdvanceTo(runtime, 1.1)
+    setMoving(false)
+    SendEvent(runtime, "PLAYER_STOPPED_MOVING")
+    AdvanceTo(runtime, 3)
+
+    -- While not moving a gap reads as standing still, so every change of position is kept
+    AssertPositions(PositionStream(Session(runtime)), {
+      { 0, 0.4, 0.5 }, { 1.1, 0.4055, 0.5 }, { 1.2, 0.406, 0.5 }, { 1.4, 0.407, 0.5 },
+      { 1.6, 0.408, 0.5 }, { 1.8, 0.409, 0.5 }, { 2, 0.41, 0.5 },
+    }, "Every sample taken while not moving is kept")
+
+    runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    setMoving = MockMoving(runtime)
+    -- The same drift, but the player moves on at 1.5 s, still on the same line
+    MockPlayerPath(runtime, function(t) return 0.4 + 0.005 * math.min(t, 3), 0.5 end)
+    runtime.core.StartCapture("momentum, then moving on")
+    AdvanceTo(runtime, 1.1)
+    setMoving(false)
+    SendEvent(runtime, "PLAYER_STOPPED_MOVING")
+    AdvanceTo(runtime, 1.5)
+    setMoving(true)
+    SendEvent(runtime, "PLAYER_STARTED_MOVING")
+    AdvanceTo(runtime, 3.5)
+    AssertPositions(PositionStream(Session(runtime)), {
+      { 0, 0.4, 0.5 }, { 1.1, 0.4055, 0.5 }, { 1.2, 0.406, 0.5 }, { 1.4, 0.407, 0.5 }, { 1.5, 0.4075, 0.5 },
+      { 3, 0.415, 0.5 },
+    }, "Moving on never replaces the last sample taken while not moving")
+  end
+
+  function PositionThinning.NeverHoldsBackTheNewestSample()
+    local path = function(t) return 0.4 + 0.005 * math.min(t, 2), 0.5 end
+
+    local runtime = NewRuntime({ "Modules/Trackers/Position.lua" })
+    MockPlayerPath(runtime, path)
+    runtime.core.StartCapture("saved")
+    RecordEvents(runtime, 1)
+    AdvanceTo(runtime, 1.1)
+    runtime.core.SaveCapture()
+    local saved = assert(runtime.core.GetDiagnosticSession())
+    AssertPositions(PositionStream(saved), { { 0, 0.4, 0.5 }, { 1.1, 0.4055, 0.5 } },
+      "A saved capture ends with the sample taken when it stopped")
+
+    runtime = NewRuntime({ "Modules/Trackers/Position.lua", "Modules/Export/Export.lua" })
+    MockPlayerPath(runtime, path)
+    runtime.core.StartCapture("exported")
+    RecordEvents(runtime, 1)
+    AdvanceTo(runtime, 0.9)
+    local exported = runtime.core.BuildExportPayload().sessions[1]
+    AssertPositions(PositionStream(exported), { { 0, 0.4, 0.5 }, { 0.8, 0.404, 0.5 } },
+      "An exported live capture ends with its newest sample")
+  end
+end
+
 local function TestResetTimeRecordsCalendarTime()
   local runtime = NewRuntime({ "Modules/Trackers/ResetTime.lua" })
   local minute = 4
@@ -5550,6 +5959,15 @@ local tests = {
   { name = "quest log records its quest list at once and defers per-quest sampling", run = TestQuestLogDefersInitialSample },
   { name = "quest log records legacy timer slots raw", run = TestQuestLogRecordsLegacyTimerSlots },
   { name = "position records explored map overlays", run = TestPositionRecordsExploredMap },
+  { name = "position keeps only the ends of a straight run", run = PositionThinning.KeepsOnlyTheEndsOfAStraightRun },
+  { name = "position keeps turns, stops and changes of speed", run = PositionThinning.KeepsCorners },
+  { name = "position thins a curve without drifting from it", run = PositionThinning.ThinsACurveWithoutDrift },
+  { name = "position keeps the sample in effect for every record", run = PositionThinning.KeepsTheSampleInEffectForEveryRecord },
+  { name = "position ends its line without a position and on another map", run = PositionThinning.EndsItsLineWithoutPositionAndOnAnotherMap },
+  { name = "position thins a restarted capture", run = PositionThinning.ThinsARestartedCapture },
+  { name = "position records when the player starts and stops moving", run = PositionThinning.RecordsWhenThePlayerStartsAndStopsMoving },
+  { name = "position keeps every sample while not moving", run = PositionThinning.KeepsEverySampleWhileNotMoving },
+  { name = "position never holds back the newest sample", run = PositionThinning.NeverHoldsBackTheNewestSample },
   { name = "reset time records realm calendar time", run = TestResetTimeRecordsCalendarTime },
   { name = "player progress records experience, rested bonus and money", run = TestPlayerProgressRecordsExperienceAndMoney },
   { name = "item info records uncached items until their data arrives", run = TestItemInfoRecordsUncachedItemsUntilArrival },

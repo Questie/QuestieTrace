@@ -70,6 +70,7 @@ local function AppendIfChanged(stream, t, tp, value)
   local previous = stream[#stream]
   if not previous or not DeepCompare(previous.v, value) then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
   end
 end
 

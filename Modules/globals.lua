@@ -172,6 +172,16 @@ function Core.DeepCompare(t1, t2, ignore_mt, visited)
 end
 
 ---------------------------------------------------------------------------
+-- Recording
+---------------------------------------------------------------------------
+
+---@type number Session time `t` of the newest event or stream entry recorded, apart from the player's position.
+--- Whatever appends to the session sets it to that entry's `t`, which is always the current time. Consumers read the
+--- player's position at or before the `t` of other recorded entries, and the Position tracker keeps every position
+--- sample read this way (see Modules/Trackers/Position.lua). Tests/run.lua checks it after every event and timer.
+Core.lastRecordAt = 0
+
+---------------------------------------------------------------------------
 -- Shared helpers used by multiple trackers
 ---------------------------------------------------------------------------
 
@@ -257,6 +267,7 @@ function Core.SampleScalar(stream, t, tp, fn, ...)
   local previous = stream[#stream]
   if not previous or previous.v ~= value then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
   end
 end
 

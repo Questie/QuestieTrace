@@ -1,6 +1,7 @@
 import { useRef, useEffect, useMemo, useState } from "react";
 import type { SessionRecord, FunctionStreamEntry } from "../../core/types.js";
 import { getStream, valueAt } from "../../core/emulator.js";
+import { playerPositionAt } from "../../core/player-position.js";
 import { findMapArt, mapArtUrl } from "../../core/map-art.js";
 import { useMapImage, preloadMapArt } from "../hooks/useMapImage.js";
 
@@ -38,6 +39,15 @@ export function PositionPlot({ session, currentTime }: PositionPlotProps) {
     [session]
   );
   const zoneStream = useMemo(() => getStream(session, "GetZoneText"), [session]);
+  const mapKeyAt = useMemo(
+    () => (t: number) =>
+      mapKeyOf(
+        mapStream ? valueAt(mapStream, t) : undefined,
+        zoneStream ? valueAt(zoneStream, t) : undefined
+      ),
+    [mapStream, zoneStream]
+  );
+  const movingStream = useMemo(() => getStream(session, "IsPlayerMoving"), [session]);
 
   // Extract all position points, tagging each with the map it was recorded on
   const { points, stream } = useMemo(() => {
@@ -53,29 +63,19 @@ export function PositionPlot({ session, currentTime }: PositionPlotProps) {
             x: pos.x,
             y: pos.y,
             t: entry.t,
-            mapKey: mapKeyOf(
-              mapStream ? valueAt(mapStream, entry.t) : undefined,
-              zoneStream ? valueAt(zoneStream, entry.t) : undefined
-            ),
+            mapKey: mapKeyAt(entry.t),
           });
         }
       }
     }
     return { points: pts, stream: s as FunctionStreamEntry[] };
-  }, [session, mapStream, zoneStream]);
+  }, [session, mapKeyAt]);
 
-  // Current position
-  const currentPos = useMemo(() => {
-    if (!stream) return null;
-    const v = valueAt(stream, currentTime);
-    if (v && typeof v === "object") {
-      const pos = v as { x?: number; y?: number };
-      if (typeof pos.x === "number" && typeof pos.y === "number") {
-        return { x: pos.x, y: pos.y };
-      }
-    }
-    return null;
-  }, [stream, currentTime]);
+  // Current position: thinned traces keep only the ends of straight runs, so it is interpolated while moving
+  const currentPos = useMemo(
+    () => (stream ? playerPositionAt(stream, currentTime, mapKeyAt, movingStream) : null),
+    [stream, currentTime, mapKeyAt, movingStream]
+  );
 
   // Map art for whichever zone the player is in at the current time
   const { activeMapId, activeKey, art } = useMemo(() => {

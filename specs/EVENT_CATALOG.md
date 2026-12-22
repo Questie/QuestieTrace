@@ -97,11 +97,13 @@ Triggers `UnitLevel("player")` and trivial quest range sampling.
 ### Position tracker
 
 Triggers position function sampling (in addition to 0.2s timer), `IsIndoors`
-included.
+and `IsPlayerMoving` included.
 Also registers a private event frame for `PLAYER_STARTED_MOVING` and
-`PLAYER_STOPPED_MOVING` so position is sampled immediately on movement
-transitions. These movement events are intentionally not recorded in the main
-event stream to avoid trace noise.
+`PLAYER_STOPPED_MOVING` so position and `IsPlayerMoving` are sampled
+immediately on movement transitions. These movement events are intentionally
+not recorded in the main event stream to avoid trace noise; from schema 23 the
+change-only `IsPlayerMoving` stream records when the player started and stopped
+moving instead.
 
 - `ZONE_CHANGED`
 - `ZONE_CHANGED_NEW_AREA`

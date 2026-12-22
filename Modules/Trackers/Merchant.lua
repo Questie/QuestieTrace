@@ -127,6 +127,7 @@ local function AppendScalarIfChanged(stream, t, tp, value)
   local prev = stream[#stream]
   if not prev or prev.v ~= value then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
   end
 end
 
@@ -151,6 +152,7 @@ local function AppendIfChanged(stream, t, tp, value)
 
   if changed then
     stream[#stream + 1] = { t = t, tp = tp, v = value }
+    Core.lastRecordAt = t
   end
 end
 
