@@ -204,6 +204,8 @@ impl Accumulator {
             npc_drops,
             object_drops,
             object_spawns,
+            // Read only to leave a submission out; nothing is collected from it.
+            object_loot_ids: _,
             lookups,
         } = staged;
         let contributor = self.contributor(contributor_id);

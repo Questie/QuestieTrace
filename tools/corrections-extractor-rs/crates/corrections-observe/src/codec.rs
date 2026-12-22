@@ -196,6 +196,7 @@ codec_struct!(StagedSession {
     npc_drops,
     object_drops,
     object_spawns,
+    object_loot_ids,
     lookups
 });
 codec_struct!(ObservedSubmission {
