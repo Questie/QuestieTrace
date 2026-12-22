@@ -240,6 +240,23 @@ function Core.Round(num, decimals)
   return math.floor(num * mult + 0.5) / mult
 end
 
+--- Append a fresh snapshot to a flat stream only when it changes.
+---@param capture CaptureState
+---@param key string
+---@param value table
+function Core.RecordChange(capture, key, value)
+  local functions = capture.session.functions
+  local stream = functions[key] or {}
+  ---@cast stream FunctionStreamEntry[]
+  if #stream > 0 and Core.DeepCompare(stream[#stream].v, value) then return end
+  functions[key] = stream
+  stream[#stream + 1] = {
+    t = GetTime() - capture.startedAt,
+    tp = GetTimePreciseSec() - capture.startedAtPrecise,
+    v = value,
+  }
+end
+
 --- Call a client function and append its answer to a stream if it differs from
 --- the last entry. A failing call is reported like any Lua error and records
 --- nothing, so the capture and the other trackers go on.

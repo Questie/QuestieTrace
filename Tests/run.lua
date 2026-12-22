@@ -119,7 +119,7 @@ local function NewRuntime(trackerFiles)
   env._G = env
   env.QuestLog = {}
   env.SlashCmdList = {}
-  env.QuestieTrace = { schemaVersion = 22, settings = { dataCollectionConsent = true } }
+  env.QuestieTrace = { schemaVersion = 23, settings = { dataCollectionConsent = true } }
   env.QuestieTraceCharacter = { sessions = {} }
   runtime.printedMessages = {}
   env.print = function(...)
@@ -507,7 +507,7 @@ local function TestSessionContract()
 
   runtime.core.StartCapture("new capture")
   local current = Session(runtime)
-  assert(current.schemaVersion == 22 and current.recordingContractVersion == 1,
+  assert(current.schemaVersion == 23 and current.recordingContractVersion == 1,
     "New captures need contract provenance without a storage schema bump")
   assert(current.buildInfo.n == 6 and current.buildInfo[1] == "1.15.9" and current.buildInfo[2] == "70003"
     and current.buildInfo[4] == 11509, "New captures record the client build they were made on")
@@ -817,7 +817,7 @@ local function TestExportSerializationRoundTrips()
   env._G = env
   env.QuestLog = {}
   env.SlashCmdList = {}
-  env.QuestieTrace = { schemaVersion = 22, settings = { dataCollectionConsent = true } }
+  env.QuestieTrace = { schemaVersion = 23, settings = { dataCollectionConsent = true } }
   env.QuestieTraceCharacter = { sessions = {} }
   env.print = function() end
   env.GetTime = function() return runtime.now end
@@ -926,7 +926,7 @@ local function TestSaveCaptureStoresSessionEncoded()
   local saved = runtime.env.QuestieTraceCharacter.sessions[1]
   assert(type(saved.encoded) == "string", "A saved session must be stored as an encoded string")
   assert(saved.events == nil and saved.functions == nil, "The plain session tables must not be stored next to the string")
-  assert(saved.name == "encoded" and saved.schemaVersion == 22 and saved.eventCount == 1 and saved.duration ~= nil,
+  assert(saved.name == "encoded" and saved.schemaVersion == 23 and saved.eventCount == 1 and saved.duration ~= nil,
     "Metadata must stay readable without decoding")
 
   local diagnostic, source = runtime.core.GetDiagnosticSession()
@@ -5539,8 +5539,53 @@ function tooltipTests.TooltipsWithoutLinesAreSkipped()
   assert(Session(runtime).functions.Tooltip == nil, "no tooltip must be recorded")
 end
 
+local function TestQuestWatches()
+  local runtime = NewRuntime({ "Modules/Trackers/QuestWatches.lua" })
+  local env = runtime.env
+  local watches = { 41, 12 }
+  env.C_QuestLog = {
+    GetNumQuestWatches = function() return #watches end,
+    GetQuestIDForQuestWatchIndex = function(index) return watches[index] end,
+  }
+  env.GetNumQuestWatches = function() return 0 end
+  env.issecurevariable = function(owner) return owner == env.C_QuestLog end
+  runtime.core.StartCapture()
+  local stream = Session(runtime).functions.QuestWatches
+  assert(stream[1].t == 0 and runtime.core.DeepCompare(stream[1].v, { 41, 12 }))
+  SendEvent(runtime, "QUEST_WATCH_LIST_CHANGED", 12, true)
+  watches = { 12, 41 }
+  SendEvent(runtime, "QUEST_WATCH_LIST_CHANGED")
+  watches = {}
+  SendEvent(runtime, "QUEST_WATCH_LIST_CHANGED")
+  assert(#stream == 3 and stream[2].v[1] == 12 and #stream[3].v == 0, "keep order and observed empty lists")
+end
+
+local function TestLegacyQuestWatches()
+  local runtime = NewRuntime({ "Modules/Trackers/QuestWatches.lua" })
+  local env = runtime.env
+  env.issecurevariable = function() return true end
+  env.GetNumQuestWatches = function() return 2 end
+  env.GetQuestIndexForWatch = function(i) return i + 2 end
+  local id = "Player-1-1234"
+  env.GetQuestLogTitle = function(index)
+    return "PlayerName", nil, nil, false, nil, nil, nil, index == 3 and 120 or id
+  end
+  runtime.core.StartCapture()
+  local f = Session(runtime).functions
+  assert(not f.QuestWatches, "unresolved rows must not publish a partial list")
+  id = 80
+  SendEvent(runtime, "QUEST_LOG_UPDATE")
+  assert(runtime.core.DeepCompare(f.QuestWatches[1].v, { 120, 80 }), "only resolved IDs, never titles or GUIDs")
+  runtime.core.DiscardCapture()
+  env.issecurevariable = function(_, name) return name ~= "GetNumQuestWatches" end
+  runtime.core.StartCapture()
+  assert(not Session(runtime).functions.QuestWatches, "an addon count does not describe native watches")
+end
+
 ---@type { name: string, run: fun() }[]
 local tests = {
+  { name = "native watches retain order and observed emptiness", run = TestQuestWatches },
+  { name = "legacy watches resolve complete native rows only", run = TestLegacyQuestWatches },
   { name = "every tracked event is reviewed for personal arguments", run = TestEveryTrackedEventIsReviewedForPersonalArguments },
   { name = "personal event arguments are not recorded", run = TestPersonalEventArgumentsAreNotRecorded },
   { name = "export scrubs personal event arguments recorded by older versions", run = TestExportScrubsEventsOfOlderVersions },
