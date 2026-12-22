@@ -109,6 +109,10 @@ pub struct StagedSession {
     pub npc_drops: Vec<Observation<NpcDrop>>,
     pub object_drops: Vec<Observation<ObjectDrop>>,
     pub object_spawns: Vec<Observation<SpawnObservation>>,
+    /// The ids of the objects looted above the highest Classic knows, each once. A loot outside
+    /// an instance has no position, and one under a redacted tooltip no name, so this can be the
+    /// only trace of an unofficial object.
+    pub object_loot_ids: Vec<i64>,
 
     // Translations: every locale but enUS, whose names already go into the corrections.
     pub lookups: StagedLookups,
@@ -135,6 +139,17 @@ fn above<T>(observations: Vec<Observation<T>>, max_id: i64) -> Vec<Observation<T
 
 fn translations<T: Clone + Eq + Hash>(observations: Vec<Observation<Localized<T>>>) -> SessionScalars<Localized<T>> {
     SessionScalars::new(observations.into_iter().filter(|obs| obs.value.locale != SKIPPED_LOCALE).collect())
+}
+
+fn looted_object_ids_above(session: &Session, max_id: i64) -> Vec<i64> {
+    let mut ids: Vec<i64> = object::loots::object_loots(session)
+        .into_iter()
+        .map(|loot| loot.object_id)
+        .filter(|&id| id > max_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// Runs every observer over one session; None for sessions that are not observed (not Forever).
@@ -177,6 +192,7 @@ pub fn observe_session(session: &Session) -> Option<StagedSession> {
         npc_drops: above(item::npc_drops::observe(session), max_ids.item),
         object_drops: above(item::object_drops::observe(session), max_ids.item),
         object_spawns: above(object::spawns::observe(session), max_ids.object),
+        object_loot_ids: looted_object_ids_above(session, max_ids.object),
         lookups: StagedLookups {
             npc_name: translations(npc::name::observe_localized(session)),
             npc_sub_name: translations(npc::sub_name::observe_localized(session)),

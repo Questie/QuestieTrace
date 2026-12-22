@@ -55,6 +55,7 @@ fn unofficial_ids(staged: &StagedSession) -> impl Iterator<Item = String> + '_ {
         }))
         .chain(staged.object_spawns.iter().map(|obs| obs.entity_id))
         .chain(staged.object_drops.iter().map(|obs| obs.value.object_id))
+        .chain(staged.object_loot_ids.iter().copied())
         .filter(|&id| id >= UNOFFICIAL_OBJECT_ID_FROM)
         .map(|id| format!("object {id}"));
     npc_ids.chain(object_ids)
@@ -227,5 +228,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(unofficial_reasons(&submission(vec![session])), None);
+    }
+
+    #[test]
+    fn leaves_out_a_submission_that_looted_an_unofficial_object_seen_only_by_a_redacted_tooltip() {
+        use corrections_observe::observe::observe_session;
+        use corrections_observe::test_support::{event, session_json, stream, with_session};
+        use serde_json::json;
+        let functions = json!({
+            "GetLocale": { "player": [{ "t": 0, "tp": 0, "v": "enUS" }] },
+            "GameObjectName": stream([(2.0, json!("<name>'s Chest"))]),
+            "GetLootSourceInfo": { "1": [{ "t": 5, "tp": 5, "v": { "1": "GameObject-0-5208-0-7-1000000-0000399", "2": 1, "n": 2 } }] },
+        });
+        let session = session_json(functions, vec![event(5.0, "LOOT_READY", json!({ "n": 0 }))]);
+        let staged = with_session(&session, observe_session).unwrap();
+        assert_eq!(unofficial_reasons(&submission(vec![staged])).unwrap().1, ["object 1000000"]);
     }
 }
