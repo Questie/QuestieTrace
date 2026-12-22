@@ -125,6 +125,7 @@ Tests/
     Empty.lua             - Empty test file
 tools/
     trace-analyzer/       - TypeScript/React trace analysis tool
+    corrections-extractor-rs/ - Rust tools for the trace archive: corrections extractor, relations, packs
 Traces/                   - Example trace files
 Libs/                     - Third-party libraries
 ```
@@ -468,6 +469,53 @@ All design decisions are documented in `specs/`. Before implementing significant
 - Primary: https://warcraft.wiki.gg
 - What was tried on a live Forever client (tooltips, objects, lookups): `docs/forever-client-findings.md`
 - Local: `./Documentation/WoW-API/Functions-AI/` and `./Documentation/WoW-Event/`
+
+## Corrections extractor
+
+`tools/corrections-extractor-rs` is the corrections extractor, in Rust. Its `README.md` says how
+to run it, `DESIGN.md` how it is built and `OUTPUT.md` what it writes and by which rules. It was
+ported from a TypeScript tool that was removed in December 2026: a comment that names a `.ts`
+file refers to that tool's sources in the git history (`7f427da`).
+
+## Rust tools: keep them fast and lean
+
+The tools in `tools/corrections-extractor-rs` read the whole trace archive: more than 667,000
+submissions and 425 GiB of packs in December 2026, about 15 GiB more every day. Their speed and
+their memory were worked for (`HISTORY.md` and `FUTURE.md` there) and are easy to lose with a
+change that looks harmless on a sample. Treat both as part of the behaviour you must not break.
+
+Be on the lookout for:
+
+- **Memory or work that grows with the archive.** Do not hold every submission, session or
+  observation when one pass, a summary or a file on disk does. Ask what the consumer needs: five
+  examples shown means five kept.
+- **Allocation and copying on the hot path.** Decoding a submission is most of a run. The reader
+  is lazy and decodes into an arena on purpose: do not decode what nothing reads, clone values, or
+  build a string or a collection per event.
+- **Work on the one thread that folds.** Workers observe side by side; what they hand over is
+  folded in order on one thread. Anything added there is paid once per submission, in series.
+- **Reading the archive again for nothing.** A change to `corrections-observe`, `trace-data` or
+  `spill` gives the observation store another version, and the next run reads the whole archive
+  again: more than an hour from a local copy, and from the bucket the download of all of it as
+  well. Code that only a merge needs belongs in `corrections`, where a change costs a replay of
+  minutes.
+- **An experiment that was already made.** `HISTORY.md` lists what was tried, with numbers, and
+  what was dropped. Read it before you optimize.
+
+When a change can touch speed or memory:
+
+- **Measure before and after**, back to back on an idle machine, more than once: one run is
+  noise. In that directory `scripts/ab.sh` times two builds alternately, and
+  `scripts/measure-memory.sh` puts each peak next to the step that ran. Find what holds the
+  memory before you guess.
+- **Check at the real size.** A sample is for the loop. The fold, the merges and the memory grow
+  with the archive, and a claim about them needs the whole archive.
+- **Keep the output.** A faster run must write what the slower one wrote. Compare the output with
+  the one from before the change; `--offline` makes that a matter of minutes.
+- **Give the numbers** in the commit message: elapsed time, peak memory, how many submissions and
+  threads. Revert a change that does not help, and note it where the next person will look.
+- **Say so when you make something slower or heavier on purpose**, with the numbers and the
+  reason.
 
 ## Forbidden Patterns
 

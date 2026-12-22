@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { TINY_EXPORT } from "../../../corrections-extractor/src/core/trace-data/fixtures";
+import { TINY_EXPORT } from "../core/trace-data/fixtures";
 import { traceApiPlugin } from "./middleware";
 
 const tempDirs: string[] = [];
@@ -15,11 +15,11 @@ afterEach(() => {
   }
 });
 
-/** Creates `<tmp>/corrections-extractor/output` with `files`; returns the matching trace-analyzer root. */
+/** Creates `<tmp>/corrections-extractor-rs/output` with `files`; returns the matching trace-analyzer root. */
 function createExtractorOutput(files: Record<string, string>): string {
   const toolsDir = mkdtempSync(join(tmpdir(), "trace-analyzer-"));
   tempDirs.push(toolsDir);
-  const outputDir = join(toolsDir, "corrections-extractor", "output");
+  const outputDir = join(toolsDir, "corrections-extractor-rs", "output");
   mkdirSync(outputDir, { recursive: true });
   for (const [name, content] of Object.entries(files)) {
     writeFileSync(join(outputDir, name), content);
@@ -102,10 +102,10 @@ describe("traceApiPlugin middleware", () => {
 
     await vi.waitFor(() => expect(response.end).toHaveBeenCalledOnce());
     expect(response.statusCode).toBe(404);
-    expect(response.end.mock.calls[0]?.[0]).toContain("npm run extract");
+    expect(response.end.mock.calls[0]?.[0]).toContain("Run the extractor in tools/corrections-extractor-rs");
   });
 
-  it("should serve generated corrections and meta from the corrections-extractor output", async () => {
+  it("should serve generated corrections and meta from the extractor's output", async () => {
     const root = createExtractorOutput({
       "foreverQuestTraces.lua": "function ForeverQuestTraces:Load()\nend",
       "meta.json": JSON.stringify({ sessionCount: 3, submissionCount: 2, skippedFiles: [{ name: "2026-10/bad.json", error: "boom" }], partialFiles: [{ name: "2026-10/partial.json", droppedExports: ["export 1 has no matching end marker"] }] }),

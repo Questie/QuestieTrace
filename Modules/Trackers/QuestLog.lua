@@ -64,6 +64,10 @@ local C_After = C_Timer.After
 -- QuestLogZone[questId] -> string? headerTitle -- derived: the quest-log
 --                                                 header title immediately
 --                                                 preceding this quest
+-- QuestLogZoneKey[questId] -> number? headerSortKey -- derived: C_QuestLog.GetInfo(headerIndex).headerSortKey
+--                                                 of that header (only headers have it). The client builds it
+--                                                 as 0x40000000 + areaID for zones and 0x20000000 + questSortID
+--                                                 for sorts, so unlike the title it tells same-named areas apart.
 ---------------------------------------------------------------------------
 
 ---@type number[]
@@ -105,12 +109,12 @@ local getLogIndexForQuestID -- C_QuestLog.GetLogIndexForQuestID, if it is record
 --- precedes each quest). The actual raw API results are recorded separately
 --- and independently by ProbeQuestLogIndexAndTitle.
 ---@param questLogIndex number
----@return { questID: number?, isHeader: boolean?, title: string? }? row
+---@return { questID: number?, isHeader: boolean?, title: string?, headerSortKey: number? }? row
 local function ReadQuestLogRow(questLogIndex)
   if getQuestLogInfo then
     local info = getQuestLogInfo(questLogIndex)
     if not info then return nil end
-    return { questID = info.questID, isHeader = info.isHeader, title = info.title }
+    return { questID = info.questID, isHeader = info.isHeader, title = info.title, headerSortKey = info.headerSortKey }
   elseif getQuestLogTitle then
     local title, _, _, isHeader, _, _, _, questID = getQuestLogTitle(questLogIndex)
     if not title then return nil end
@@ -133,28 +137,35 @@ end
 --- title that immediately precedes each quest.
 ---@return number[] questIds Array of quest IDs
 ---@return table<number, string?> questZones [questId] -> preceding header title
+---@return table<number, number?> questZoneKeys [questId] -> headerSortKey of the preceding header
 local function GetAllQuestIdsInLog()
   ---@type number[]
   local questIds = {}
   ---@type table<number, string?>
   local questZones = {}
+  ---@type table<number, number?>
+  local questZoneKeys = {}
   ---@type string?
   local currentHeaderTitle = nil
+  ---@type number?
+  local currentHeaderSortKey = nil
 
   for questLogIndex = 1, 80 do -- Forever allows 40 quests (+40 individual zones)
     local row = ReadQuestLogRow(questLogIndex)
     if not row then
-      return questIds, questZones
+      return questIds, questZones, questZoneKeys
     end
 
     if row.isHeader then
       currentHeaderTitle = row.title
+      currentHeaderSortKey = row.headerSortKey
     elseif row.questID and row.questID > 0 then
       questIds[#questIds + 1] = row.questID
       questZones[row.questID] = currentHeaderTitle
+      questZoneKeys[row.questID] = currentHeaderSortKey
     end
   end
-  return questIds, questZones
+  return questIds, questZones, questZoneKeys
 end
 
 ---------------------------------------------------------------------------
@@ -752,7 +763,7 @@ local function SampleQuestLog(capture)
 
   ---@type number[]
   ---@type table<number, string?>
-  local questIds, questZones = GetAllQuestIdsInLog()
+  local questIds, questZones, questZoneKeys = GetAllQuestIdsInLog()
   RecordQuestLogMembership(capture, t, tp, questIds)
 
   -- Timer APIs are native parameterless varargs; these questId-keyed streams are
@@ -794,6 +805,13 @@ local function SampleQuestLog(capture)
       GetOrCreateParamStream("QuestLogZone", questId),
       t, tp, questZones[questId], questId, "QuestLogZone"
     )
+    -- QuestLogZoneKey -- derived: sort key of that header, absent on clients without it
+    if questZoneKeys[questId] ~= nil then
+      AppendIfChanged(
+        GetOrCreateParamStream("QuestLogZoneKey", questId),
+        t, tp, questZoneKeys[questId], questId, "QuestLogZoneKey"
+      )
+    end
 
     -- Quest-log index, title-family, and text APIs: each raw API is probed
     -- and recorded independently, only when it actually exists.

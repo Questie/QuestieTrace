@@ -1,6 +1,8 @@
 # 0003: Observer code changes rebuild the store
 
-Status: Accepted · 2026-11-09
+Status: Accepted · 2026-11-09 · superseded for the Rust extractor on 2026-12-08, see the note
+
+> **Since 2026-12-08** the Rust extractor is the primary one. Its observer version is a hash of its observing crates, and another version gets another store file: see [0007](0007-rust-extractor-is-primary.md). This record describes the TypeScript tool.
 
 ## Context
 Stored observations are only valid for the code that made them. A forgotten manual version bump would silently mix old and new observations.

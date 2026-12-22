@@ -1,0 +1,13 @@
+[package]
+name = "spill"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Records in a compact binary format, and keyed logs on disk read back one bounded segment at a time"
+
+[dependencies]
+anyhow.workspace = true
+indexmap.workspace = true
+rustc-hash.workspace = true
+rayon.workspace = true
