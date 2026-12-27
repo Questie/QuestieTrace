@@ -107,10 +107,18 @@ impl ParquetExport {
             std::fs::remove_dir_all(&staging).map_err(failed)?;
         }
         std::fs::create_dir_all(&staging).map_err(failed)?;
+        let tables = SessionTable::create(&staging.join(SESSIONS)).and_then(|s| Ok((s, ObservationTable::create(&staging.join(OBSERVATIONS))?)));
+        let (sessions, observations) = match tables {
+            Ok(tables) => tables,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(error);
+            }
+        };
         Ok(ParquetExport {
             dir: dir.to_owned(),
-            sessions: SessionTable::create(&staging.join(SESSIONS))?,
-            observations: ObservationTable::create(&staging.join(OBSERVATIONS))?,
+            sessions,
+            observations,
             staging,
             error: None,
         })
@@ -147,11 +155,29 @@ impl ParquetExport {
         sessions.close()?;
         observations.close()?;
         let failed = |error: std::io::Error| format!("Writing the parquet files to {} failed: {error}", self.dir.display());
-        std::fs::write(self.staging.join(VIEWS), VIEWS_SQL).map_err(failed)?;
-        for name in [SESSIONS, OBSERVATIONS, VIEWS] {
-            std::fs::rename(self.staging.join(name), self.dir.join(name)).map_err(failed)?;
-        }
+        let generation = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let (sessions_name, observations_name) = (format!("sessions-{generation}.parquet"), format!("observations-{generation}.parquet"));
+        let views = VIEWS_SQL.replace(SESSIONS, &sessions_name).replace(OBSERVATIONS, &observations_name);
+        std::fs::write(self.staging.join(VIEWS), views).map_err(failed)?;
+        // The views come last: until they are in place the last run's files are the ones they read.
+        std::fs::rename(self.staging.join(SESSIONS), self.dir.join(&sessions_name)).map_err(failed)?;
+        std::fs::rename(self.staging.join(OBSERVATIONS), self.dir.join(&observations_name)).map_err(failed)?;
+        std::fs::rename(self.staging.join(VIEWS), self.dir.join(VIEWS)).map_err(failed)?;
+        remove_older_generations(&self.dir, &sessions_name, &observations_name);
         Ok(self.dir.clone())
+    }
+}
+
+fn remove_older_generations(dir: &Path, sessions: &str, observations: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let generated = (name.starts_with("sessions-") || name.starts_with("observations-")) && name.ends_with(".parquet");
+        if generated && name != sessions && name != observations {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -672,13 +698,9 @@ impl ToJson for FinishedByFinisher {
 }
 
 impl ToJson for FactionRecord {
-    /// Its (faction id, amount) pairs in order. They are private to their crate but for its
-    /// codec, which writes them as a list.
+    /// Its (faction id, amount) pairs in order.
     fn to_json(&self) -> Json {
-        let mut bytes = Vec::new();
-        spill::Encode::encode(self, &mut bytes);
-        let pairs = <Vec<(f64, f64)> as spill::Decode>::decode(&mut spill::Input::new(&bytes)).expect("a FactionRecord reads back as its pairs");
-        pairs.to_json()
+        Json::Array(self.iter().map(|pair| pair.to_json()).collect())
     }
 }
 

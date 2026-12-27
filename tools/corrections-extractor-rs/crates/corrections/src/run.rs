@@ -401,6 +401,9 @@ fn run_as(options: &Options, version: &str, log: &dyn Fn(&str)) -> Result<Meta, 
         }
     };
 
+    if let Some(dir) = options.parquet.as_deref() {
+        refuse_parquet_inside_spill(dir, &options.spill_dir)?;
+    }
     let spill = SpillDir::create(&options.spill_dir)?;
     let written = options
         .parquet
@@ -562,6 +565,37 @@ fn replay(
         generated_at,
     };
     Ok((bundle, meta))
+}
+
+/// `path` with its symlinks resolved as far as it exists.
+fn resolved(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut rest = Vec::new();
+    let mut base = absolute.as_path();
+    loop {
+        if let Ok(real) = base.canonicalize() {
+            return rest.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (base.file_name(), base.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name.to_owned());
+                base = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+/// The spill directory is emptied and removed with the run, so Parquet files must not live in it.
+fn refuse_parquet_inside_spill(parquet: &Path, spill: &Path) -> Result<(), String> {
+    if resolved(parquet).starts_with(resolved(spill)) {
+        return Err(format!(
+            "--parquet {} is the spill directory {} or inside it: choose another",
+            parquet.display(),
+            spill.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Marks a spill directory as the extractor's: what is in it is only ever its own observations.
@@ -1821,7 +1855,7 @@ mod tests {
         run(&options, &|_| {}).unwrap();
 
         let sessions = parquet_rows(
-            &parquet.0.join("sessions.parquet"),
+            &generated(&parquet.0, "sessions-"),
             &[
                 "submission",
                 "rank",
@@ -1843,7 +1877,7 @@ mod tests {
             ]
         );
         let observations = parquet_rows(
-            &parquet.0.join("observations.parquet"),
+            &generated(&parquet.0, "observations-"),
             &["submission", "idx", "kind", "field", "entity", "locale", "value", "count"],
         );
         assert!(
@@ -1871,8 +1905,28 @@ mod tests {
 
         checkout.run(&output.0, 2).unwrap();
 
-        for name in ["sessions.parquet", "observations.parquet", "views.sql", ".parquet-staging"] {
+        for name in ["views.sql", ".parquet-staging"] {
             assert!(!output.0.join(name).exists(), "{name}");
         }
+        assert!(std::fs::read_dir(&output.0).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".parquet")));
+    }
+
+    fn generated(dir: &Path, prefix: &str) -> PathBuf {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found.remove(0)
+    }
+
+    #[test]
+    fn should_refuse_a_parquet_directory_inside_the_spill_directory() {
+        let dir = TempDir::new("spill");
+        assert!(refuse_parquet_inside_spill(&dir.0.join("out"), &dir.0).is_err());
+        assert!(refuse_parquet_inside_spill(&dir.0, &dir.0).is_err());
+        assert!(refuse_parquet_inside_spill(&dir.0.join("other"), &dir.0.join("spill")).is_ok());
     }
 }
