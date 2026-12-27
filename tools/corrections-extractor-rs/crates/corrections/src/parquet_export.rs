@@ -1,16 +1,17 @@
 //! `--parquet`: what was observed in each replayed session, as Parquet files with a `views.sql`
 //! that DuckDB opens (`duckdb -init views.sql` in their directory).
 //!
-//! - **`sessions.parquet`**: one row per session of every replayed submission, with its `status`:
+//! - **`sessions-<generation>.parquet`**: one row per session of every replayed submission, with its `status`:
 //!   `used` when it went into the output, `duplicate` when a newer copy did, `unofficial` or
 //!   `blocked` when its submission was left out.
-//! - **`observations.parquet`**: one row per observation of every one of those sessions. Fields
+//! - **`observations-<generation>.parquet`**: one row per observation of every one of those sessions. Fields
 //!   with a custom merge (`kind` `custom`) have a row per observation. Scalar fields (`scalar`)
 //!   and translations (`lookup`) are summarized per session and value when observed, so their
 //!   row stands for `count` observations. `value` is JSON.
 //!
-//! Every run writes them anew, into a staging directory first: a run that fails before its output
-//! is written leaves the files of the last one. A submission that could not be read has no rows.
+//! Every run writes them anew as a new generation, into a staging directory first. `views.sql` is
+//! put in place last and names the files of its generation, so a run that fails before its output
+//! is written leaves the last one's; older generations are removed after it. A submission that could not be read has no rows.
 //!
 //! What is rendered as JSON lives here, not in `corrections-observe`: code there is part of the
 //! observer version, and a change to it would cost every stored observation.
@@ -43,6 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use trace_data::SessionKey;
 
+/// The staging names of the files, and what `VIEWS_SQL` calls them until a generation names them.
 const SESSIONS: &str = "sessions.parquet";
 const OBSERVATIONS: &str = "observations.parquet";
 const VIEWS: &str = "views.sql";
@@ -168,14 +170,22 @@ impl ParquetExport {
     }
 }
 
+/// Whether `name` is `sessions-<digits>.parquet` or `observations-<digits>.parquet`.
+fn is_generated(name: &str) -> bool {
+    let generation = name
+        .strip_prefix("sessions-")
+        .or_else(|| name.strip_prefix("observations-"))
+        .and_then(|rest| rest.strip_suffix(".parquet"));
+    generation.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn remove_older_generations(dir: &Path, sessions: &str, observations: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let generated = (name.starts_with("sessions-") || name.starts_with("observations-")) && name.ends_with(".parquet");
-        if generated && name != sessions && name != observations {
+        if is_generated(&name) && name != sessions && name != observations {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -333,7 +343,7 @@ struct ObservationTable {
     latest_t: Float64Builder,
 }
 
-/// One row of `observations.parquet`.
+/// One row of the observations file.
 struct Row<'a> {
     kind: &'static str,
     field: &'static str,
@@ -825,5 +835,50 @@ mod tests {
         assert_eq!(StartedByStarter::Item(5).to_json(), json!({ "kind": "item", "id": 5 }));
         assert_eq!((Num(5.0), Num(2.0)).to_json(), json!([5.0, 2.0]));
         assert_eq!(FactionRecord::default().to_json(), json!([]));
+    }
+
+    #[test]
+    fn should_only_recognize_generated_file_names() {
+        assert!(is_generated("sessions-123.parquet"));
+        assert!(is_generated("observations-0.parquet"));
+        for name in [
+            "sessions-2025-old.parquet",
+            "sessions-.parquet",
+            "sessions.parquet",
+            "other-1.parquet",
+            "sessions-1.csv",
+        ] {
+            assert!(!is_generated(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn should_replace_the_last_generation_and_leave_other_files() {
+        let dir = std::env::temp_dir().join(format!("parquet-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sessions-2025-mine.parquet"), "").unwrap();
+        let generated = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.retain(|name| is_generated(name));
+            names
+        };
+
+        ParquetExport::create(&dir).unwrap().finish().unwrap();
+        let first = generated();
+        ParquetExport::create(&dir).unwrap().finish().unwrap();
+        let second = generated();
+
+        assert_eq!((first.len(), second.len()), (2, 2));
+        assert!(first.iter().all(|name| !second.contains(name)));
+        let views = std::fs::read_to_string(dir.join(VIEWS)).unwrap();
+        assert!(second.iter().all(|name| views.contains(name.as_str())));
+        assert!(dir.join("sessions-2025-mine.parquet").exists());
+        assert!(!dir.join(".parquet-staging").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

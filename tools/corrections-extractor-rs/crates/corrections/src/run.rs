@@ -418,7 +418,9 @@ fn run_as(options: &Options, version: &str, log: &dyn Fn(&str)) -> Result<Meta, 
             let (bundle, meta) = replay(options, store.path(), &names, &spill.path, &mut export, log)?;
             write_outputs(&options.output, &bundle, &meta).map_err(|e| format!("Writing {} failed: {e}", options.output.display()))?;
             if let Some(export) = export {
-                let dir = export.finish()?;
+                let dir = export
+                    .finish()
+                    .map_err(|e| format!("The output was written, but the parquet export failed: {e}"))?;
                 log(&format!("Wrote the observations as parquet to {}", dir.display()));
             }
             Ok(meta)
@@ -1908,7 +1910,10 @@ mod tests {
         for name in ["views.sql", ".parquet-staging"] {
             assert!(!output.0.join(name).exists(), "{name}");
         }
-        assert!(std::fs::read_dir(&output.0).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".parquet")));
+        assert!(std::fs::read_dir(&output.0)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".parquet")));
     }
 
     fn generated(dir: &Path, prefix: &str) -> PathBuf {
