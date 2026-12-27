@@ -2193,6 +2193,258 @@ function lootNameTests.AnErroringApiDoesNotLoseTheLoot()
 end
 
 ---@type table<string, any> A table, because a Lua chunk can have 200 local variables at most
+local npcLookupTests = {}
+
+---@class NpcLookupRuntime : LootNameRuntime
+---@field inInstance boolean Whether the player is inside a dungeon
+---@field answer any What C_TooltipInfo.GetHyperlink returns as the first line's text
+---@field asked string[] Links C_TooltipInfo.GetHyperlink was called with
+---@field askedAt number[] The time of each call in asked
+---@field LoadingScreen fun() A loading screen ends
+---@field Leave fun() Leave the instance: a loading screen ends outside it
+
+npcLookupTests.CREATURE = "Creature-0-3065-12636559-263390-0000A1B2C3"
+npcLookupTests.OTHER_CREATURE = "Creature-0-3065-12636559-263389-0000A1B2C4"
+
+---The loot tracker inside a dungeon, where the client hides unit names.
+---@return NpcLookupRuntime
+function npcLookupTests.NewRuntime()
+  local runtime = lootNameTests.NewRuntime(function() return nil end) --[[@as NpcLookupRuntime]]
+  runtime.inInstance = true
+  runtime.answer = "Tormented Soul"
+  runtime.asked = {}
+  runtime.env.IsInInstance = function() return runtime.inInstance, runtime.inInstance and "party" or "none" end
+  runtime.askedAt = {}
+  runtime.env.C_TooltipInfo = {
+    GetHyperlink = function(link)
+      runtime.asked[#runtime.asked + 1] = link
+      runtime.askedAt[#runtime.askedAt + 1] = runtime.now
+      return { lines = { { leftText = runtime.answer } } }
+    end,
+  }
+
+  function runtime.LoadingScreen()
+    for _, frame in ipairs(runtime.frames) do
+      if frame.registered.PLAYER_ENTERING_WORLD then frame.OnEvent(frame, "PLAYER_ENTERING_WORLD") end
+    end
+  end
+
+  function runtime.Leave()
+    runtime.inInstance = false
+    runtime.LoadingScreen()
+  end
+  return runtime
+end
+
+function npcLookupTests.NamesALootedNpcAfterLeavingTheInstance()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.core.StartCapture("dungeon loot")
+
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  AdvanceTo(runtime, runtime.now + 20)
+  runtime.LoadingScreen()
+  AdvanceTo(runtime, runtime.now + 20)
+  assert(#runtime.asked == 0, "Nothing must be asked while the player is inside the instance, also after a loading screen")
+  assert(#runtime.timers == 0, "Nothing must be scheduled while the player is inside the instance")
+
+  runtime.Leave()
+  local leftAt = runtime.now
+  AdvanceTo(runtime, leftAt + 2.9)
+  assert(#runtime.asked == 0, "The lookups must wait for the client to settle after the loading screen")
+  AdvanceTo(runtime, leftAt + 20)
+
+  assert(runtime.asked[1] == "unit:Creature-0-0-0-0-263390-0000000000", "The NPC must be asked for by ID, got " .. tostring(runtime.asked[1]))
+  local entry = Session(runtime).functions.NpcLookup[263390][1]
+  assert(entry.v == "Tormented Soul", "The name must be recorded")
+  assert(entry.t >= leftAt + 3 and entry.t <= leftAt + 20, "The name must have the time it was read")
+end
+
+function npcLookupTests.IgnoresNpcsLootedOutsideInstances()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.inInstance = false
+  runtime.core.StartCapture("open world loot")
+
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  AdvanceTo(runtime, runtime.now + 20)
+
+  assert(#runtime.asked == 0, "A name that unit tokens can read must not be looked up")
+  assert(next(Session(runtime).functions.NpcLookup) == nil, "No name must be recorded")
+end
+
+function npcLookupTests.OnlyLooksUpCreaturesAndVehicles()
+  -- Only the link is built from an ID, so the assertion is on what was asked.
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.core.StartCapture("other sources")
+
+  runtime.Loot("Player-4620-00572164", 1)
+  runtime.Loot("Pet-0-4234-0-6610-165189-0202F859E9", 1)
+  runtime.Loot(lootNameTests.TIN_VEIN, 1)
+  runtime.Loot("Item-4620-0-4000000A369860E1", 1)
+  runtime.Loot("Corpse-0-6783-1-269-2980-00002C50D7", 1)
+  runtime.Loot(nil)
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.Leave()
+  AdvanceTo(runtime, runtime.now + 20)
+
+  assert(#runtime.asked == 1 and runtime.asked[1]:find("263390", 1, true), "Only the creature must be looked up, asked " .. #runtime.asked)
+  runtime.inInstance = true
+  runtime.Loot("Vehicle-0-6783-1-269-2980-00002C50D7", 1)
+  runtime.Leave()
+  AdvanceTo(runtime, runtime.now + 20)
+  assert(runtime.asked[2] == "unit:Creature-0-0-0-0-2980-0000000000", "A vehicle must be looked up by its ID")
+end
+
+function npcLookupTests.LooksUpEachNpcOnce()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.core.StartCapture("repeated loot")
+
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.Loot(npcLookupTests.OTHER_CREATURE, 1, npcLookupTests.CREATURE, 1)
+  runtime.Leave()
+  AdvanceTo(runtime, runtime.now + 20)
+  runtime.inInstance = true
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.Leave()
+  AdvanceTo(runtime, runtime.now + 20)
+
+  assert(#runtime.asked == 2, "Each NPC must be looked up once, got " .. #runtime.asked)
+  local names = Session(runtime).functions.NpcLookup
+  assert(#names[263390] == 1 and #names[263389] == 1, "Each name must be recorded once")
+end
+
+function npcLookupTests.SpacesTheLookups()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.core.StartCapture("many npcs")
+
+  for id = 1, 10 do runtime.Loot("Creature-0-3065-12636559-" .. id .. "-0000A1B2C3", 1) end
+  runtime.Leave()
+  AdvanceTo(runtime, runtime.now + 10)
+
+  assert(#runtime.askedAt == 10, "Every NPC must be looked up, got " .. #runtime.askedAt)
+  for i = 2, #runtime.askedAt do
+    local gap = runtime.askedAt[i] - runtime.askedAt[i - 1]
+    assert(math.abs(gap - 0.5) < 0.001, "Lookups must be 0.5 seconds apart, got " .. gap)
+  end
+end
+
+function npcLookupTests.AsksAgainWhenTheAnswerIsEmptyOrHidden()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.env.issecretvalue = function(value) return value == "hidden" end
+  runtime.core.StartCapture("unreadable answers")
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.Leave()
+
+  local leftAt = runtime.now
+  for i, unusable in ipairs({ "", "hidden" }) do
+    runtime.answer = unusable
+    AdvanceTo(runtime, leftAt + 3 + (i - 1) * 0.5)
+  end
+  assert(#runtime.asked == 2, "The NPC must be asked again, got " .. #runtime.asked)
+  assert(Session(runtime).functions.NpcLookup[263390] == nil, "An empty or secret name must not be recorded")
+
+  runtime.answer = "Tormented Soul"
+  AdvanceTo(runtime, runtime.now + 10)
+  assert(Session(runtime).functions.NpcLookup[263390][1].v == "Tormented Soul", "A readable name must be recorded on a later try")
+end
+
+function npcLookupTests.GivesUpOnAnNpcTheClientDoesNotKnow()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.answer = ""
+  runtime.core.StartCapture("unknown npc")
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.Leave()
+
+  AdvanceTo(runtime, runtime.now + 100)
+
+  assert(#runtime.asked == 5, "An NPC must be asked for 5 times at most, got " .. #runtime.asked)
+  assert(Session(runtime).functions.NpcLookup[263390] == nil, "No name must be recorded")
+end
+
+function npcLookupTests.StopsWhenTheCaptureStops()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.core.StartCapture("stopped")
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.core.StopCapture()
+  runtime.Leave()
+
+  AdvanceTo(runtime, runtime.now + 20)
+  assert(#runtime.asked == 0, "A stopped capture must not look anything up")
+
+  runtime.core.StartCapture("next")
+  AdvanceTo(runtime, runtime.now + 20)
+  assert(#runtime.asked == 0, "The next capture must not inherit the queue")
+
+  runtime.inInstance = true
+  runtime.Loot(npcLookupTests.OTHER_CREATURE, 1)
+  runtime.Leave()
+  AdvanceTo(runtime, runtime.now + 20)
+  assert(#runtime.asked == 1 and runtime.asked[1]:find("263389", 1, true), "The next capture must look up its own NPCs")
+end
+
+function npcLookupTests.IgnoresAPendingLookupOfAnEarlierCapture()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.core.StartCapture("first")
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.Leave()
+  runtime.core.StopCapture()
+  runtime.core.StartCapture("second")
+  runtime.inInstance = true
+  runtime.Loot(npcLookupTests.OTHER_CREATURE, 1)
+  runtime.Leave()
+
+  AdvanceTo(runtime, runtime.now + 2.9)
+  assert(#runtime.asked == 0, "The timer of the first capture must not start the lookups of the second")
+  AdvanceTo(runtime, runtime.now + 20)
+  assert(#runtime.asked == 1 and runtime.asked[1]:find("263389", 1, true), "Only the second capture's NPC must be looked up")
+  assert(next(Session(runtime).functions.NpcLookup, nil) == 263389, "Only the second capture's NPC must be recorded")
+end
+
+function npcLookupTests.WaitsAfterEveryExit()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.core.StartCapture("two exits")
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.Leave()
+  AdvanceTo(runtime, runtime.now + 2)
+  runtime.inInstance = true
+  runtime.LoadingScreen()
+  runtime.Leave()
+  local leftAt = runtime.now
+
+  AdvanceTo(runtime, leftAt + 2.9)
+  assert(#runtime.asked == 0, "The delay must restart with the second exit")
+  AdvanceTo(runtime, leftAt + 3.1)
+  assert(#runtime.asked == 1, "The NPC must be looked up after the second delay, got " .. #runtime.asked)
+end
+
+function npcLookupTests.RedactsPlayerNamesInTheName()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.answer = "Cruxdruid's Spirit"
+  runtime.env.UnitName = function(token) if token == "player" then return "Cruxdruid" end end
+  runtime.core.StartCapture("player name")
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.Leave()
+
+  AdvanceTo(runtime, runtime.now + 10)
+
+  assert(Session(runtime).functions.NpcLookup[263390][1].v == "<name>'s Spirit", "The player's name must be redacted")
+end
+
+function npcLookupTests.ClientsWithoutTheApiRecordNothing()
+  local runtime = npcLookupTests.NewRuntime()
+  runtime.env.C_TooltipInfo = nil
+  runtime.core.StartCapture("no api")
+  runtime.Loot(npcLookupTests.CREATURE, 1)
+  runtime.Leave()
+
+  AdvanceTo(runtime, runtime.now + 10)
+
+  local functions = Session(runtime).functions
+  assert(functions.NpcLookup == nil, "No stream must exist without the API")
+  assert(functions.GetLootSourceInfo[1][1].v[1] == npcLookupTests.CREATURE, "The loot itself must still be recorded")
+end
+
+---@type table<string, any> A table, because a Lua chunk can have 200 local variables at most
 local objectCastTests = {
   OPENING = 6247, MINING = 3564, HERBALISM = 2366, HEAL = 2061, ARCANE_INTELLECT = 1459, TERMITE_BARREL = 18952,
 }
@@ -5688,6 +5940,18 @@ local tests = {
   { name = "Loot redacts player names in object names", run = lootNameTests.PlayerNamesInObjectNamesAreRedacted },
   { name = "Loot records the same as before without UnitNameFromGUID", run = lootNameTests.ClientsWithoutTheApiRecordTheSameAsBefore },
   { name = "Loot survives an erroring UnitNameFromGUID", run = lootNameTests.AnErroringApiDoesNotLoseTheLoot },
+  { name = "should name a looted npc by its ID after leaving the instance", run = npcLookupTests.NamesALootedNpcAfterLeavingTheInstance },
+  { name = "should not look up npcs looted outside instances", run = npcLookupTests.IgnoresNpcsLootedOutsideInstances },
+  { name = "should only look up creatures and vehicles", run = npcLookupTests.OnlyLooksUpCreaturesAndVehicles },
+  { name = "should look up each npc once", run = npcLookupTests.LooksUpEachNpcOnce },
+  { name = "should space the npc lookups", run = npcLookupTests.SpacesTheLookups },
+  { name = "should ask again when the npc answer is empty or hidden", run = npcLookupTests.AsksAgainWhenTheAnswerIsEmptyOrHidden },
+  { name = "should give up on an npc the client does not know", run = npcLookupTests.GivesUpOnAnNpcTheClientDoesNotKnow },
+  { name = "should stop npc lookups when the capture stops", run = npcLookupTests.StopsWhenTheCaptureStops },
+  { name = "should ignore a pending npc lookup of an earlier capture", run = npcLookupTests.IgnoresAPendingLookupOfAnEarlierCapture },
+  { name = "should wait the full delay after every instance exit", run = npcLookupTests.WaitsAfterEveryExit },
+  { name = "should redact player names in a looked up npc name", run = npcLookupTests.RedactsPlayerNamesInTheName },
+  { name = "should record no npc names without C_TooltipInfo", run = npcLookupTests.ClientsWithoutTheApiRecordNothing },
   { name = "UnitInteraction skips an unrecognized guid kind", run = TestUnitInteractionSkipsUnrecognizedGuidKind },
   { name = "SanitizeText escapes pattern-magic characters in names", run = TestSanitizeTextEscapesSpecialCharactersInNames },
   { name = "CHAT_MSG_LOOT args dispatched to trackers are sanitized", run = TestChatMsgLootDispatchArgsAreSanitized },

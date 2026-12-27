@@ -188,6 +188,7 @@ Every stored function maps directly to `session.functions[key]`, `session.functi
 | `GetLootSlotInfo(slot)` | `functions["GetLootSlotInfo"][slot]` |
 | `GetLootSourceInfo(slot)` | `functions["GetLootSourceInfo"][slot]` |
 | `UnitNameFromGUID(guid)` | `functions["UnitNameFromGUID"][guid]` (only looted game objects; without the realm) |
+| `C_TooltipInfo.GetHyperlink("unit:Creature-0-0-0-0-<npcID>-0000000000")` | `functions["NpcLookup"][npcID]` (the name only; NPCs looted inside an instance) |
 | `GetLootSlotLink(slot)` | `functions["GetLootSlotLink"][slot]` |
 | `GetLootSlotType(slot)` | `functions["GetLootSlotType"][slot]` |
 | `GetMerchantNumItems()` / `GetMerchantFilter()` | `functions["GetMerchantNumItems"]` / `functions["GetMerchantFilter"]` (the latter on clients that have it) |

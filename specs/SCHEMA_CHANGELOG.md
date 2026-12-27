@@ -15,6 +15,10 @@ Streams are listed with their exact names in [SCHEMA_SPEC.md](./SCHEMA_SPEC.md).
 
 Releases and their version: 9 = v1.0.0, v1.0.1 · 10 = v1.1.0, v1.1.1 · 11 = v1.2.0 · 12 = v1.3.0, v1.4.0 · 13 = v1.5.0, v1.6.0 · 14 = v1.6.1 · 15 = v1.7.0 · 16 = v1.8.0 to v1.9.1 · 17 = v1.9.2 · 18 = v1.10.0 to v1.12.0 · 19 = v1.13.0, v1.13.1 · 20 = v1.13.2 · 21 = v1.14.0. For later releases, `git show <tag>:QuestieTrace.lua` has the number, so this list does not have to be kept up to date.
 
+## 23
+
+- **Added** `NpcLookup[npcID]`, the name of an NPC looted inside an instance (dungeon or raid), on clients with `C_TooltipInfo.GetHyperlink`. It is read by ID with `C_TooltipInfo.GetHyperlink` once the player has left, so its time is later than the loot. **Consumers**: this is the only source of the name of an NPC that is met only inside an instance, where `UnitName`, `UnitNameFromGUID` and the unit tooltips are all secret. Sessions below 23 have no name for such an NPC. A capture stopped before the player leaves the instance has none either, and an NPC given up on after 5 tries has no entry, so a missing entry does not mean the NPC was not looted.
+
 ## 22
 
 - **Added** `QuestLogZoneKey`, the `headerSortKey` of the quest-log header above each quest: `0x40000000` plus the area ID for zones, `0x20000000` plus the quest sort ID for sorts. **Consumers**: below this, only the header title (`QuestLogZone`) tells the zone, and areas with the same name cannot be told apart.
