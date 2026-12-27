@@ -2,11 +2,17 @@
 //!
 //! UnitName(token) at each NPC encounter. `observe` keeps enUS names only;
 //! `observe_localized` keeps every locale (for the lookup export).
+//!
+//! Inside a dungeon or raid every unit name is hidden, so an NPC met only there has no encounter.
+//! `NpcLookup[npcID]` (schema 23+, Modules/Trackers/Loot.lua) names the NPCs looted there: the
+//! client's answer for the ID, asked for after the player left the instance.
 
+use crate::js;
 use crate::observation::{Confidence, Localized, Observation};
 use crate::observers::npc::encounters::npc_encounters;
 use crate::probes::{locale_at, unit_name_at};
-use trace_data::Session;
+use trace_data::stream::{entry_t, entry_v, get_stream, param_keys};
+use trace_data::{KeyRef, Session, Value};
 
 pub fn observe_localized(session: &Session) -> Vec<Observation<Localized<String>>> {
     let mut observations = Vec::new();
@@ -18,6 +24,33 @@ pub fn observe_localized(session: &Session) -> Vec<Observation<Localized<String>
                 value: name,
             };
             observations.push(Observation::new(encounter.npc_id, value, Confidence::High, encounter.t));
+        }
+    }
+    observations.extend(looked_up_names(session));
+    observations
+}
+
+fn looked_up_names(session: &Session) -> Vec<Observation<Localized<String>>> {
+    let mut observations = Vec::new();
+    let Some(root) = session.function("NpcLookup").filter(|root| !root.is_array()) else {
+        return observations;
+    };
+    for npc_id_key in param_keys(root) {
+        let npc_id = js::number(&npc_id_key);
+        if !npc_id.is_finite() {
+            continue;
+        }
+        for entry in get_stream(session, "NpcLookup", &[KeyRef::Str(&npc_id_key)]).unwrap_or(&[]) {
+            let t = entry_t(entry);
+            let Some(locale) = locale_at(session, t) else { continue };
+            let Some(name) = entry_v(entry).and_then(Value::as_str).map(js::trim).filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let value = Localized {
+                locale: locale.to_owned(),
+                value: name.to_owned(),
+            };
+            observations.push(Observation::new(npc_id as i64, value, Confidence::High, t));
         }
     }
     observations
@@ -68,6 +101,33 @@ mod tests {
             "GetLocale": { "player": [{ "t": 0, "tp": 0, "v": "deDE" }] },
             "UnitGUID": { "target": [{ "t": 3, "tp": 3, "v": "Creature-0-5208-0-7-823-000031" }] },
             "UnitName": { "target": [{ "t": 3, "tp": 3, "v": { "1": "Kobold Ungeziefer", "n": 2 } }] },
+        });
+        assert_eq!(observed(functions), []);
+    }
+
+    #[test]
+    fn observes_the_name_looked_up_by_id_for_an_npc_met_only_in_an_instance() {
+        let functions = json!({
+            "GetLocale": { "player": [{ "t": 0, "tp": 0, "v": "enUS" }] },
+            "NpcLookup": { "263390": [{ "t": 400, "tp": 400, "v": "Tormented Soul" }] },
+        });
+        assert_eq!(observed(functions), [(263390, "Tormented Soul".to_owned(), Confidence::High, 400.0)]);
+    }
+
+    #[test]
+    fn skips_looked_up_names_that_are_empty() {
+        let functions = json!({
+            "GetLocale": { "player": [{ "t": 0, "tp": 0, "v": "enUS" }] },
+            "NpcLookup": { "263389": [{ "t": 400, "tp": 400, "v": "  " }] },
+        });
+        assert_eq!(observed(functions), []);
+    }
+
+    #[test]
+    fn skips_looked_up_names_under_a_non_en_us_locale() {
+        let functions = json!({
+            "GetLocale": { "player": [{ "t": 0, "tp": 0, "v": "deDE" }] },
+            "NpcLookup": { "263390": [{ "t": 400, "tp": 400, "v": "Gequaelte Seele" }] },
         });
         assert_eq!(observed(functions), []);
     }
