@@ -354,6 +354,72 @@ local function TestGreetingRestart()
   assert(#oldSession.functions.GetAvailableTitle[2] == 1, "Stopped capture must not receive delayed writes")
 end
 
+local function TestGreetingLevels()
+  local runtime = NewRuntime({ "Modules/Trackers/QuestDialog.lua" })
+  GreetingApis(runtime)
+  runtime.env.GetActiveQuestID = function(index) return 100 + index end
+  runtime.env.GetAvailableQuestInfo = function(index) return true, 1, false, false, 300 + index, false end
+  runtime.env.GetActiveLevel = function(index) return 10 + index end
+  runtime.env.GetAvailableLevel = function(index) return 20 + index end
+  runtime.core.StartCapture("greeting levels")
+  SendEvent(runtime, "QUEST_GREETING")
+  AdvanceTo(runtime, 2)
+
+  local functions = Session(runtime).functions
+  local active = functions.GetActiveLevel[2]
+  assert(#active == 1 and active[1].v.questID == 102 and active[1].v.level == 12,
+    "Active greeting levels are recorded with their quest ID per index, change-only")
+  local available = functions.GetAvailableLevel[2]
+  assert(#available == 1 and available[1].v.questID == 302 and available[1].v.level == 22,
+    "Available greeting levels are recorded with their quest ID per index, change-only")
+end
+
+local function TestGreetingLevelOfAnotherQuestAtTheSameIndex()
+  local runtime = NewRuntime({ "Modules/Trackers/QuestDialog.lua" })
+  GreetingApis(runtime)
+  local questID = 100
+  runtime.env.GetActiveQuestID = function() return questID end
+  runtime.env.GetActiveLevel = function() return 10 end
+  runtime.core.StartCapture("same level")
+  SendEvent(runtime, "QUEST_GREETING")
+  questID = 200
+  AdvanceTo(runtime, 1)
+  SendEvent(runtime, "QUEST_GREETING")
+
+  local levels = Session(runtime).functions.GetActiveLevel[1]
+  assert(#levels == 2 and levels[1].v.questID == 100 and levels[2].v.questID == 200 and levels[2].v.level == 10,
+    "A quest of the same level at the same index is recorded again")
+end
+
+local function TestGreetingLevelWaitsForTheQuestID()
+  local runtime = NewRuntime({ "Modules/Trackers/QuestDialog.lua" })
+  GreetingApis(runtime)
+  local questID = 0
+  runtime.env.GetActiveQuestID = function() return questID end
+  runtime.env.GetActiveLevel = function() return 10 end
+  runtime.core.StartCapture("late quest id")
+  SendEvent(runtime, "QUEST_GREETING")
+  assert(Session(runtime).functions.GetActiveLevel == nil, "A level without a quest ID is not recorded")
+
+  questID = 100
+  AdvanceTo(runtime, 2)
+  local levels = Session(runtime).functions.GetActiveLevel[1]
+  assert(#levels == 1 and levels[1].v.questID == 100 and levels[1].v.level == 10,
+    "The level is recorded once the quest ID is read, though it did not change")
+end
+
+local function TestGreetingLevelsWithoutApis()
+  local runtime = NewRuntime({ "Modules/Trackers/QuestDialog.lua" })
+  GreetingApis(runtime)
+  runtime.core.StartCapture("no level apis")
+  SendEvent(runtime, "QUEST_GREETING")
+  AdvanceTo(runtime, 2)
+
+  local functions = Session(runtime).functions
+  assert(functions.GetActiveLevel == nil and functions.GetAvailableLevel == nil,
+    "Absent greeting level APIs create no streams")
+end
+
 local function TestGreetingQuestIDs()
   local runtime = NewRuntime({ "Modules/Trackers/QuestDialog.lua" })
   GreetingApis(runtime)
@@ -5820,6 +5886,10 @@ local tests = {
   { name = "greeting close cancels delayed samples", run = TestGreetingClose },
   { name = "greeting capture restart resets probes", run = TestGreetingRestart },
   { name = "greeting records quest ids per index", run = TestGreetingQuestIDs },
+  { name = "should record greeting quest levels per index", run = TestGreetingLevels },
+  { name = "should record the level of another quest at the same greeting index", run = TestGreetingLevelOfAnotherQuestAtTheSameIndex },
+  { name = "should record a greeting level once its quest id is read", run = TestGreetingLevelWaitsForTheQuestID },
+  { name = "should record no greeting quest levels when the APIs are absent", run = TestGreetingLevelsWithoutApis },
   { name = "quest log flags are recorded only while on the quest", run = TestQuestLogFlagsOnlyWhileOnQuest },
   { name = "quest log flags append only on change", run = TestQuestLogFlagsChangeOnly },
   { name = "quest log flags skip failed and absent APIs", run = TestQuestLogFlagsFailedAndAbsentApis },

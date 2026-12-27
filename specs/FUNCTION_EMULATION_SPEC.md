@@ -99,8 +99,10 @@ Every stored function maps directly to `session.functions[key]`, `session.functi
 | `GetGreetingText()` | `functions["GetGreetingText"]` |
 | `GetNumActiveQuests()` | `functions["GetNumActiveQuests"]` |
 | `GetActiveTitle(index)` | `functions["GetActiveTitle"][index]` |
+| `GetActiveLevel(index)` | `functions["GetActiveLevel"][index]` |
 | `GetNumAvailableQuests()` | `functions["GetNumAvailableQuests"]` |
 | `GetAvailableTitle(index)` | `functions["GetAvailableTitle"][index]` |
+| `GetAvailableLevel(index)` | `functions["GetAvailableLevel"][index]` |
 | `GetAvailableQuestInfo(index)` | `functions["GetAvailableQuestInfo"][index]` |
 | `GetActiveQuestID(index)` | `functions["GetActiveQuestID"][index]` |
 | `GetQuestID()` | `functions["GetQuestID"]` |

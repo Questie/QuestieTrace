@@ -441,7 +441,9 @@ Called with a quest ID as the argument.
 | Function key | Return type | Description |
 |---|---|---|
 | `GetActiveTitle` | tuple (n=2) | title, isComplete |
+| `GetActiveLevel` | table | `{ questID, level }`: the active quest the index named (`GetActiveQuestID`) and its level; recorded only when both reads succeed |
 | `GetAvailableTitle` | scalar string/nil | available quest title |
+| `GetAvailableLevel` | table | `{ questID, level }`: the available quest the index named (`GetAvailableQuestInfo` 5th value) and its level; recorded only when both reads succeed |
 | `GetAvailableQuestInfo` | tuple (n varies) | isTrivial, frequency, isRepeatable, isLegendary, questID, isImportant, ... |
 | `GetActiveQuestID` | scalar number | active quest ID; Forever only |
 

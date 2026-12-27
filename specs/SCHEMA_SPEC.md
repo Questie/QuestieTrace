@@ -497,7 +497,9 @@ All tuple-returning functions MUST have `n` on every stored value.
 | Function key | Return type | Notes |
 |---|---|---|
 | `GetActiveTitle` | tuple (n=2) | title, isComplete |
+| `GetActiveLevel` | table | `{ questID, level }`: the active quest the index named (`GetActiveQuestID`) and its level; recorded only when both reads succeed |
 | `GetAvailableTitle` | scalar (string/nil) | title; stale indices are probed with the actual API when counts shrink |
+| `GetAvailableLevel` | table | `{ questID, level }`: the available quest the index named (`GetAvailableQuestInfo` 5th value) and its level; recorded only when both reads succeed |
 | `GetAvailableQuestInfo` | tuple (n varies) | isTrivial, frequency, isRepeatable, isLegendary, questID, isImportant; Blizzard's Forever UI also reads isMeta, questInfoID (Gethe/wow-ui-source `forever` @ 9437644, 1.60.1 (70338), `Blizzard_UIPanels_Game/Mainline/QuestFrame.lua:390`; not verified in-client); older clients may stop before questID |
 | `GetActiveQuestID` | scalar (number) | questID; Forever only, undocumented, recorded only when the API exists |
 

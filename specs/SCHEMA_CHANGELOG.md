@@ -17,6 +17,7 @@ Releases and their version: 9 = v1.0.0, v1.0.1 · 10 = v1.1.0, v1.1.1 · 11 = v1
 
 ## 23
 
+- **Added** `GetActiveLevel[index]` and `GetAvailableLevel[index]`, the quest level of each quest of a `QUEST_GREETING` list, as `{ questID, level }`, on clients that have the APIs and a quest ID for the index. **Consumers**: the quest log is the only other place a quest level is recorded outside the gossip lists (`C_GossipInfo.GetAvailableQuests` and `GetActiveQuests`, which carry `questLevel`), so a quest that is turned in without being accepted (the same NPC starts and finishes it) has no level without them. The quest ID is recorded with the level in the same sample, so no pairing with other streams is needed or safe: they only record changes. Sessions below 23 have none.
 - **Added** `NpcLookup[npcID]`, the name of an NPC looted inside an instance (dungeon or raid), on clients with `C_TooltipInfo.GetHyperlink`. It is read by ID with `C_TooltipInfo.GetHyperlink` once the player has left, so its time is later than the loot. **Consumers**: this is the only source of the name of an NPC that is met only inside an instance, where `UnitName`, `UnitNameFromGUID` and the unit tooltips are all secret. Sessions below 23 have no name for such an NPC. A capture stopped before the player leaves the instance has none either, and an NPC given up on after 5 tries has no entry, so a missing entry does not mean the NPC was not looted.
 
 ## 22

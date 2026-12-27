@@ -18,7 +18,11 @@ local C_After = C_Timer.After
 --   title, questLevel, isTrivial, isComplete, isLegendary, isIgnored
 --
 -- GetActiveTitle(index)        -> title, isComplete
+-- GetActiveLevel(index)        -> number questLevel
+--   stored with the quest the same index named: { questID = number, level = number }
 -- GetAvailableTitle(index)     -> title
+-- GetAvailableLevel(index)     -> number questLevel
+--   stored as GetActiveLevel is
 -- GetAvailableQuestInfo(index) -> isTrivial, frequency, isRepeatable, isLegendary, questID, isImportant
 --   Blizzard's Forever UI also reads isMeta, questInfoID (Gethe/wow-ui-source `forever` @ 9437644,
 --   1.60.1 (70338), Blizzard_UIPanels_Game/Mainline/QuestFrame.lua:390); not verified in-client.
@@ -372,6 +376,25 @@ local function AddQuestID(questIDs, questID)
   end
 end
 
+---Record the level of a greeting quest together with its quest ID, so the pair survives
+---change-only recording: another quest of the same level at this index still records.
+---Nothing is recorded when the level or the quest ID could not be read.
+---@param t number
+---@param tp number
+---@param functionName string
+---@param fn function?
+---@param index number
+---@param questID any The quest the index named, as read in the same sample
+local function SampleGreetingLevel(t, tp, functionName, fn, index, questID)
+  if type(questID) ~= "number" or questID <= 0 then return end
+
+  local ok, level = SafeScalarCall(fn, index)
+  if not ok or type(level) ~= "number" then return end
+
+  AppendIfChanged(GetOrCreateIndexStream(functionName, index), t, tp, functionName .. ":" .. index,
+    { questID = questID, level = level })
+end
+
 ---Sample greeting APIs keyed by active/available quest index.
 ---Keep the highest counts for this capture so delayed samples retry stale
 ---indices even when the first shrink probe errors or returns unsettled data.
@@ -385,7 +408,10 @@ local function SampleGreetingStreams(t, tp, questIDs)
     maxActiveQuestCount = math.max(maxActiveQuestCount, count)
     for index = 1, maxActiveQuestCount do
       SampleParamStream(t, tp, "GetActiveTitle", GetActiveTitle, index, true)
-      SampleParamStream(t, tp, "GetActiveQuestID", GetActiveQuestID, index, false)
+      local idOk, questID = SampleParamStream(t, tp, "GetActiveQuestID", GetActiveQuestID, index, false)
+      if idOk then
+        SampleGreetingLevel(t, tp, "GetActiveLevel", GetActiveLevel, index, questID)
+      end
     end
   end
 
@@ -397,6 +423,7 @@ local function SampleGreetingStreams(t, tp, questIDs)
       local infoOk, info = SampleParamStream(t, tp, "GetAvailableQuestInfo", GetAvailableQuestInfo, index, true)
       if infoOk then
         AddQuestID(questIDs, info[5])
+        SampleGreetingLevel(t, tp, "GetAvailableLevel", GetAvailableLevel, index, info[5])
       end
     end
   end
