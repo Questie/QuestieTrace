@@ -326,6 +326,16 @@ mod tests {
     }
 
     #[test]
+    fn should_leave_out_a_build_that_is_not_a_positive_integer_below_2_pow_63() {
+        for bad in [json!(0), json!(-5), json!(1.5), json!(1e300), json!(9223372036854775808.0), json!("abc")] {
+            let mut session = with_build_info(json!({}), json!(16001));
+            session["buildInfo"]["2"] = bad.clone();
+            let client = with_session(&session, observe_session).expect("a Forever session").client;
+            assert_eq!(client.build, None, "{bad}");
+        }
+    }
+
+    #[test]
     fn accepts_a_session_that_has_no_version_information() {
         assert!(with_session(&session_json(json!({}), vec![]), is_forever_session));
     }
