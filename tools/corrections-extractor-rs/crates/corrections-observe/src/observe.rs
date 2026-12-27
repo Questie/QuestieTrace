@@ -91,6 +91,12 @@ fn positive_integer(value: &Value) -> Option<i64> {
     (number.fract() == 0.0 && number > 0.0 && number < 9_223_372_036_854_775_808.0).then_some(number as i64)
 }
 
+/// A client locale code such as "enUS": two lowercase and two uppercase ASCII letters.
+fn is_locale_code(locale: &str) -> bool {
+    let bytes = locale.as_bytes();
+    bytes.len() == 4 && bytes[..2].iter().all(u8::is_ascii_lowercase) && bytes[2..].iter().all(u8::is_ascii_uppercase)
+}
+
 fn session_client(session: &Session) -> SessionClient {
     SessionClient {
         interface_version: interface_version(session)
@@ -102,7 +108,7 @@ fn session_client(session: &Session) -> SessionClient {
             .and_then(|stream| stream.first())
             .and_then(entry_v)
             .and_then(Value::as_str)
-            .filter(|locale| !locale.is_empty())
+            .filter(|locale| is_locale_code(locale))
             .map(str::to_owned),
     }
 }
@@ -332,6 +338,15 @@ mod tests {
             session["buildInfo"]["2"] = bad.clone();
             let client = with_session(&session, observe_session).expect("a Forever session").client;
             assert_eq!(client.build, None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn should_leave_out_a_locale_that_is_not_a_locale_code() {
+        for bad in ["", "en", "enus", "Hello, World", "deDE "] {
+            let session = with_build_info(json!({ "GetLocale": { "player": stream([(0.0, json!(bad))]) } }), json!(16001));
+            let client = with_session(&session, observe_session).expect("a Forever session").client;
+            assert_eq!(client.locale, None, "{bad:?}");
         }
     }
 
