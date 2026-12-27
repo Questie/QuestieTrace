@@ -88,7 +88,7 @@ fn positive_integer(value: &Value) -> Option<i64> {
         Value::Str(s) => js::number(s),
         _ => return None,
     };
-    (number.fract() == 0.0 && number > 0.0 && number <= i64::MAX as f64).then_some(number as i64)
+    (number.fract() == 0.0 && number > 0.0 && number < 9_223_372_036_854_775_808.0).then_some(number as i64)
 }
 
 fn session_client(session: &Session) -> SessionClient {
