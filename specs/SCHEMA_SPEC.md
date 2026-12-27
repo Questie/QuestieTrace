@@ -537,6 +537,7 @@ Only `UnitGUID` is recorded for nameplate tokens: Questie reads the GUID for the
 | Function key | Return type | Notes |
 |---|---|---|
 | `UnitNameFromGUID` | tuple (n=1) | Loot; Forever only. The name of every `GameObject-` GUID in `GetLootSourceInfo`; join by the GUID. One entry per GUID, the first readable name: restricted (secret) names, `UNKNOWNOBJECT` and `""` are read again at the next probe. Player names redacted; the realm the API also returns is not stored. Schema 22+ |
+| `NpcLookup` | scalar (string) keyed by npcID | Loot; clients with `C_TooltipInfo.GetHyperlink`. The name of an NPC looted inside an instance (dungeons and raids, where every unit name is secret), from the first line of `C_TooltipInfo.GetHyperlink("unit:Creature-0-0-0-0-<npcID>-0000000000")`. Asked for once the player has left the instance, throttled, and given up after 5 empty or secret answers, with no entry written. Nothing is asked after the capture stops, so NPCs still queued when it stops (the player never left the instance) have no entry either. One entry per NPC, with the time it was read, which is later than the loot. Sanitized. Schema 23+ |
 
 ### Parameterized by unit token (`"target"`, `"mouseover"`)
 
