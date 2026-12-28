@@ -198,6 +198,11 @@ const KILL_CREDIT_MIN_UNAMBIGUOUS: usize = 2;
 /// the one that does was killed without being targeted (93949: 251314 beside 251727).
 const KILL_CREDIT_MIN_UNAMBIGUOUS_SHARE: f64 = 0.1;
 
+/// Share of the most common NPC's contributors an NPC needs to be part of a kill credit, however
+/// unambiguously it was matched: units targeted while fighting the real one are not credited
+/// (92745: Kobold Diggers 95 and 504 with 20 contributors beside 1236 with 12792).
+const KILL_CREDIT_MIN_CONTRIBUTOR_SHARE: f64 = 0.1;
+
 /// Contributors an NPC whose name shares no word with its objective needs: it is only the target
 /// at the step, which any unit the player had targeted can be.
 const UNSHARED_MIN_CONTRIBUTORS: usize = 10;
@@ -265,20 +270,26 @@ struct ProgressCandidates {
 /// about, and those left out. None when those left explain too few completions. `completed` are
 /// the contributors who completed the objective, when known. NPCs whose names share no word with
 /// the objective are only taken, under a stricter rule, when none of the others is.
-fn progress_candidates(candidates: Candidates, text: &str, completed: Option<usize>) -> Option<ProgressCandidates> {
+fn progress_candidates(candidates: Candidates, text: &str, completed: Option<usize>, most_contributors: usize) -> Option<ProgressCandidates> {
     let (unshared, shared): (Candidates, Candidates) = candidates.into_iter().partition(|(_, candidate)| candidate.unshared);
-    shared_progress_candidates(shared, text, completed).or_else(|| unshared_progress_candidates(unshared, completed))
+    shared_progress_candidates(shared, text, completed, most_contributors).or_else(|| unshared_progress_candidates(unshared, completed, most_contributors))
 }
 
-/// Ranked by contributors, the candidates enough contributors matched unambiguously (no other NPC
+/// Ranked by contributors, the candidates with [`KILL_CREDIT_MIN_CONTRIBUTOR_SHARE`] of
+/// `most_contributors`, those of the slot's most common NPC however it was matched, that enough
+/// contributors matched unambiguously (no other NPC
 /// scored as high): [`KILL_CREDIT_MIN_UNAMBIGUOUS`], and [`KILL_CREDIT_MIN_UNAMBIGUOUS_SHARE`] of
 /// the most unambiguously matched one's. They alone make a kill credit. Without any, the most
 /// common one.
-fn split_unambiguous(mut ranked: Candidates) -> (Candidates, Candidates) {
+fn split_unambiguous(mut ranked: Candidates, most_contributors: usize) -> (Candidates, Candidates) {
     ranked.sort_by(by_contributors);
+    let min_contributors = (most_contributors as f64 * KILL_CREDIT_MIN_CONTRIBUTOR_SHARE).ceil() as usize;
+    let (ranked, rare): (Candidates, Candidates) = ranked.into_iter().partition(|(_, candidate)| candidate.contributors.len() >= min_contributors);
     let most = ranked.iter().map(|(_, candidate)| candidate.unambiguous.len()).max().unwrap_or(0);
     let needed = KILL_CREDIT_MIN_UNAMBIGUOUS.max((most as f64 * KILL_CREDIT_MIN_UNAMBIGUOUS_SHARE).ceil() as usize);
     let (mut kept, mut dropped): (Candidates, Candidates) = ranked.into_iter().partition(|(_, candidate)| candidate.unambiguous.len() >= needed);
+    dropped.extend(rare);
+    dropped.sort_by(by_contributors);
     if kept.is_empty() && !dropped.is_empty() {
         kept.push(dropped.remove(0));
     }
@@ -286,7 +297,7 @@ fn split_unambiguous(mut ranked: Candidates) -> (Candidates, Candidates) {
 }
 
 /// TS `progressCandidates`, of the NPCs whose names share a word with the objective.
-fn shared_progress_candidates(mut candidates: Candidates, text: &str, completed: Option<usize>) -> Option<ProgressCandidates> {
+fn shared_progress_candidates(mut candidates: Candidates, text: &str, completed: Option<usize>, most_contributors: usize) -> Option<ProgressCandidates> {
     // An NPC named only partly after what the objective did must explain half its completions.
     candidates.retain(|(_, candidate)| {
         !candidate.weak || completed.is_some_and(|completed| candidate.contributors.len() as f64 >= completed as f64 * PARTLY_NAMED_MIN_EXPLAINED)
@@ -305,7 +316,7 @@ fn shared_progress_candidates(mut candidates: Candidates, text: &str, completed:
                 .retain(|(_, candidate)| names_npc(text, &candidate.name) || candidate.contributors.len() as f64 >= completed as f64 * PROGRESS_MIN_EXPLAINED);
         }
     }
-    let (kept, mut dropped) = split_unambiguous(ranked);
+    let (kept, mut dropped) = split_unambiguous(ranked, most_contributors);
     // What is exported must explain the completions, not what was left out.
     let contributors = kept.iter().flat_map(|(_, candidate)| &candidate.contributors).collect::<HashSet<_>>().len();
     let named = kept.iter().any(|(_, candidate)| names_npc(text, &candidate.name));
@@ -324,7 +335,7 @@ fn shared_progress_candidates(mut candidates: Candidates, text: &str, completed:
 /// The NPCs whose names share no word with the objective, the targets at its steps: each must
 /// have [`UNSHARED_MIN_CONTRIBUTORS`] and explain [`UNSHARED_MIN_EXPLAINED`] of the completions, or when those are not
 /// known, [`UNSHARED_MIN_SHARE`] of the contributors whose objective progressed with such an NPC.
-fn unshared_progress_candidates(candidates: Candidates, completed: Option<usize>) -> Option<ProgressCandidates> {
+fn unshared_progress_candidates(candidates: Candidates, completed: Option<usize>, most_contributors: usize) -> Option<ProgressCandidates> {
     let progressed = candidates
         .iter()
         .flat_map(|(_, candidate)| &candidate.contributors)
@@ -341,7 +352,7 @@ fn unshared_progress_candidates(candidates: Candidates, completed: Option<usize>
     if passing.is_empty() {
         return None;
     }
-    let (kept, ambiguous) = split_unambiguous(passing);
+    let (kept, ambiguous) = split_unambiguous(passing, most_contributors);
     dropped.extend(ambiguous);
     dropped.sort_by(by_contributors);
     Some(ProgressCandidates { kept, dropped })
@@ -428,9 +439,10 @@ pub fn merge(
         };
         // Creatures matched by their name are what the objective is about whatever its progress
         // shows; those its progress made must pass progress_candidates.
+        let most_contributors = candidates.iter().map(|(_, candidate)| candidate.contributors.len()).max().unwrap_or(0);
         let exact: Candidates = candidates.iter().filter(|(_, candidate)| candidate.exact).cloned().collect();
         let progressed: Candidates = candidates.into_iter().filter(|(_, candidate)| candidate.progressed).collect();
-        let progressed = progress_candidates(progressed, text, completions.get(text).copied());
+        let progressed = progress_candidates(progressed, text, completions.get(text).copied(), most_contributors);
         let icon = progress_icon(text);
         let progressed_kept = progressed.as_ref().map_or(0, |progressed| progressed.kept.len());
         if !exact.is_empty() && progressed_kept < 2 {
@@ -994,6 +1006,38 @@ mod tests {
         .concat();
         let value = merged(&quest);
         assert_eq!((value.creatures, value.kill_credits), (vec![251727.0], vec![]));
+    }
+
+    #[test]
+    fn leaves_an_npc_out_of_a_kill_credit_below_a_tenth_of_the_most_common_ones_contributors_though_matched_unambiguously() {
+        // 92745: the Kobold Diggers 95 and 504 were only targeted while killing 1236, whose matches
+        // were all ties, so only the two rare ones were matched unambiguously.
+        let text = "0/4 Kobold Digger slain";
+        let quest = [
+            progressed_tied(1236.0, "Kobold Digger", text, 200, 0),
+            progressed(95.0, "Kobold Digger", text, 19, 0, 1000),
+            progressed(504.0, "Kobold Digger", text, 19, 0, 2000),
+        ]
+        .concat();
+        let value = merged(&quest);
+        assert_eq!((value.creatures, value.kill_credits), (vec![1236.0], vec![]));
+    }
+
+    #[test]
+    fn counts_an_npc_matched_only_by_name_when_leaving_rare_npcs_out_of_a_kill_credit() {
+        let text = "Malduko Cloudcrush slain: 0/1";
+        let unshared = |name: &str, id: f64| ObjectiveMatch {
+            unshared: true,
+            ..by_progress(name, text, id, 0)
+        };
+        let quest = [
+            matched_in(matched(ObjectiveKind::Monster, "Malduko Cloudcrush", text, 256935.0, 0), 200, 0),
+            matched_in(unshared("Al'Aketh Brute", 251145.0), 19, 1000),
+            matched_in(unshared("Al'Aketh Neophyte", 251448.0), 19, 2000),
+        ]
+        .concat();
+        let value = merged(&quest);
+        assert_eq!((value.creatures, value.kill_credits), (vec![256935.0], vec![]));
     }
 
     #[test]
