@@ -134,7 +134,8 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
 
     /// aggregate.ts `aggregateNewestScalarSummary`, for values that change over time (a renamed
     /// NPC): among the values seen in at least two sessions with a server time, the one seen in
-    /// the newest session wins; without such a value, the default policy decides.
+    /// the newest session wins, provided it has at least [`NEWEST_MIN_SHARE`] of the sessions of the
+    /// best supported value; without such a value, the default policy decides.
     pub fn aggregate_newest(&self) -> IndexMap<i64, T> {
         self.entities
             .iter()
@@ -259,6 +260,10 @@ impl<T: Eq + Hash + crate::memory::HeapSize> ScalarSummary<T> {
 /// Sessions a value needs before it can win by being the newest.
 const NEWEST_MIN_SESSIONS: usize = 2;
 
+/// Share of the sessions of the best supported value a value needs before it can win by being the
+/// newest, so a few sessions that mislabel an entity cannot override a value many sessions agree on.
+const NEWEST_MIN_SHARE: f64 = 0.05;
+
 /// Sessions a value needs before it can win by being the highest.
 const HIGHEST_MIN_SESSIONS: usize = 2;
 
@@ -310,8 +315,14 @@ fn newest_first(a: f64, b: f64) -> Ordering {
 }
 
 /// The winner of [`ScalarSummary::aggregate_newest`] among one entity's values, of which there is at least one.
+/// Only values seen in [`NEWEST_MIN_SESSIONS`] sessions and [`NEWEST_MIN_SHARE`] of the best supported value's sessions can win by being newest.
 fn newest_winner<T>(mut all: Vec<&ScalarGroup<T>>) -> &ScalarGroup<T> {
-    let mut candidates: Vec<&ScalarGroup<T>> = all.iter().copied().filter(|g| g.timed_session_count >= NEWEST_MIN_SESSIONS).collect();
+    let best = all.iter().map(|group| group.timed_session_count).max().unwrap_or(0);
+    let mut candidates: Vec<&ScalarGroup<T>> = all
+        .iter()
+        .copied()
+        .filter(|g| g.timed_session_count >= NEWEST_MIN_SESSIONS && g.timed_session_count as f64 >= best as f64 * NEWEST_MIN_SHARE)
+        .collect();
     // Candidates were seen in timed sessions, so they all have a newest session time.
     candidates.sort_by(|a, b| newest_first(session_time(a), session_time(b)).then_with(|| default_order(a, b)));
     if let Some(winner) = candidates.first() {
@@ -397,6 +408,22 @@ mod tests {
         let newer = sessions.add(Some(400.0), ContributorId(0));
         summary.add([obs(1, "New Name", Confidence::High, 1.0, newer)], &sessions);
         assert_eq!(summary.aggregate_newest()[&1], "New Name");
+    }
+
+    #[test]
+    fn should_not_let_a_newest_value_with_a_small_share_of_the_sessions_win() {
+        assert_eq!(seen_in_sessions(&[("Corruptor's", 100), ("Minion's", 4)]).aggregate_newest()[&1], "Corruptor's");
+    }
+
+    #[test]
+    fn should_let_a_newest_value_with_enough_of_the_sessions_win() {
+        assert_eq!(seen_in_sessions(&[("Old Name", 100), ("New Name", 5)]).aggregate_newest()[&1], "New Name");
+        assert_eq!(seen_in_sessions(&[("Old Name", 100), ("New Name", 10)]).aggregate_newest()[&1], "New Name");
+    }
+
+    #[test]
+    fn should_not_let_a_newest_name_with_a_small_share_of_the_sessions_win() {
+        assert_eq!(newest_name_of(&[("Corruptor's", 100), ("Minion's", 4)]), "Corruptor's");
     }
 
     /// A quest revealing its objectives in stages: one, then two. The higher count wins once two
