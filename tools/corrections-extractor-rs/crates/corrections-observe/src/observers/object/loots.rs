@@ -13,9 +13,11 @@ use std::collections::HashSet;
 use trace_data::stream::{entry_t, entry_v, get_stream, param_keys};
 use trace_data::{KeyRef, Session, Value};
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct ObjectLoot {
     pub object_id: i64,
+    /// The object's GUID, which keys the streams recorded per looted object (UnitNameFromGUID).
+    pub guid: String,
     pub t: f64,
 }
 
@@ -44,7 +46,14 @@ pub fn object_loots(session: &Session) -> Vec<ObjectLoot> {
                 if let Some(guid) = source.get(i).and_then(Value::as_str) {
                     let parsed = parse_guid(Some(guid));
                     if let (GuidKind::Object, Some(id)) = (parsed.kind, parsed.id) {
-                        loots.insert((Num(t), guid), ObjectLoot { object_id: id as i64, t });
+                        loots.insert(
+                            (Num(t), guid),
+                            ObjectLoot {
+                                object_id: id as i64,
+                                guid: guid.to_owned(),
+                                t,
+                            },
+                        );
                     }
                 }
                 i += 2.0;
