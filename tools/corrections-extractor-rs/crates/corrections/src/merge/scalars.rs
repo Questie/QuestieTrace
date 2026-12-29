@@ -278,6 +278,7 @@ const NEWEST_MIN_SHARE: f64 = 0.05;
 /// is most of what is seen since it first appeared, a mislabel never is.
 const NEWEST_MIN_SHARE_SINCE_FIRST: f64 = 0.5;
 
+/// Sessions are counted per day of server time.
 const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// Sessions a value needs before it can win by being the highest.
@@ -341,20 +342,33 @@ fn record_day(days: &mut Vec<(i32, u32)>, day: i32) {
     }
 }
 
+/// For each day any of the values was seen, the sessions of all the values from that day on, oldest day first.
+fn sessions_from_day_on<T>(all: &[&ScalarGroup<T>]) -> Vec<(i32, u32)> {
+    let mut days: Vec<(i32, u32)> = Vec::new();
+    for &(day, count) in all.iter().flat_map(|group| group.session_days.iter()) {
+        match days.binary_search_by_key(&day, |&(seen, _)| seen) {
+            Ok(at) => days[at].1 += count,
+            Err(at) => days.insert(at, (day, count)),
+        }
+    }
+    let mut from_day_on = 0;
+    for (_, count) in days.iter_mut().rev() {
+        from_day_on += *count;
+        *count = from_day_on;
+    }
+    days
+}
+
 /// The share of the timed sessions since the group's first day that saw the group's value. The
 /// day of the first session counts whole, so sessions of that day before it count against it.
-fn share_since_first<T>(group: &ScalarGroup<T>, all: &[&ScalarGroup<T>]) -> f64 {
+fn share_since_first<T>(group: &ScalarGroup<T>, sessions_from_day_on: &[(i32, u32)]) -> f64 {
     let Some(&(first_day, _)) = group.session_days.first() else {
         return 0.0;
     };
-    let others: u32 = all
-        .iter()
-        .filter(|other| !std::ptr::eq(**other, group))
-        .flat_map(|other| other.session_days.iter())
-        .filter(|&&(day, _)| day >= first_day)
-        .map(|&(_, count)| count)
-        .sum();
-    group.timed_session_count as f64 / (group.timed_session_count as f64 + f64::from(others))
+    let from_first_day = sessions_from_day_on
+        .binary_search_by_key(&first_day, |&(day, _)| day)
+        .map_or(0, |at| sessions_from_day_on[at].1);
+    group.timed_session_count as f64 / f64::from(from_first_day)
 }
 
 /// The winner of [`ScalarSummary::aggregate_newest`] among one entity's values, of which there is at least one.
@@ -363,12 +377,14 @@ fn share_since_first<T>(group: &ScalarGroup<T>, all: &[&ScalarGroup<T>]) -> f64 
 /// [`NEWEST_MIN_SHARE_SINCE_FIRST`] of the sessions since their first.
 fn newest_winner<T>(mut all: Vec<&ScalarGroup<T>>) -> &ScalarGroup<T> {
     let best = all.iter().map(|group| group.timed_session_count).max().unwrap_or(0);
+    let from_day_on = std::cell::OnceCell::new();
     let mut candidates: Vec<&ScalarGroup<T>> = all
         .iter()
         .copied()
         .filter(|g| {
             g.timed_session_count >= NEWEST_MIN_SESSIONS
-                && (g.timed_session_count as f64 >= best as f64 * NEWEST_MIN_SHARE || share_since_first(g, &all) >= NEWEST_MIN_SHARE_SINCE_FIRST)
+                && (g.timed_session_count as f64 >= best as f64 * NEWEST_MIN_SHARE
+                    || share_since_first(g, from_day_on.get_or_init(|| sessions_from_day_on(&all))) >= NEWEST_MIN_SHARE_SINCE_FIRST)
         })
         .collect();
     // Candidates were seen in timed sessions, so they all have a newest session time.
