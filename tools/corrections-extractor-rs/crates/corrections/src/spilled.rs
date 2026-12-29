@@ -243,6 +243,8 @@ mod tests {
                 SpawnToken::QuestNpc,
                 SpawnToken::QuestPoi,
                 SpawnToken::Loot,
+                SpawnToken::Instance,
+                SpawnToken::SoftInteract,
             ]
             .map(spawn),
         );

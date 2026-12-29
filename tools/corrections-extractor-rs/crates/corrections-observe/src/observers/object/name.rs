@@ -4,6 +4,9 @@
 //! UnitName(token) at each object encounter. `observe` keeps enUS names only;
 //! `observe_localized` keeps every locale (for the lookup export).
 //!
+//! The names of the objects a session soft-interacted with come with their GUID (SoftInteractObject,
+//! schema 24+), so each is the name of its ID.
+//!
 //! Looted objects are rarely targeted, so their names come from other streams, the first that has one:
 //! - UnitNameFromGUID[guid] (schema 22+): the client's own name of the looted GUID.
 //! - ObjectCast (schema 22+): the target of the last spell cast on an object shortly before the
@@ -18,6 +21,7 @@ use crate::observation::{Confidence, Localized, Observation};
 use crate::observers::object::casts::{object_casts, ObjectCast};
 use crate::observers::object::encounters::object_encounters;
 use crate::observers::object::loots::{object_loots, ObjectLoot};
+use crate::observers::object::soft_interact::soft_interacts;
 use crate::probes::{locale_at, unit_name_at};
 use trace_data::stream::{entry_v, get_stream, unpack, value_at, Stream};
 use trace_data::{KeyRef, Session, Value};
@@ -71,6 +75,9 @@ pub fn observe_localized(session: &Session) -> Vec<Observation<Localized<String>
 
     for encounter in object_encounters(session) {
         observe(encounter.object_id, encounter.t, unit_name_at(session, encounter.token, encounter.t));
+    }
+    for object in soft_interacts(session) {
+        observe(object.object_id, object.t, object.name);
     }
     let casts = object_casts(session);
     let mut retired = 0;
@@ -257,5 +264,17 @@ mod tests {
     fn should_not_name_a_looted_object_by_a_cast_after_the_loot() {
         let extra = json!({ "ObjectCast": stream([(6.0, json!({ "spellID": 6247, "target": "Solid Chest" }))]) });
         assert_eq!(looted_with(extra), [(673206, "Mailbox".to_owned(), Confidence::High, 5.0)]);
+    }
+
+    #[test]
+    fn should_name_an_object_soft_interact_offered_by_the_name_the_client_gave_it() {
+        let functions = json!({
+            "GetLocale": { "player": [{ "t": 0, "tp": 0, "v": "enUS" }] },
+            "SoftInteractObject": stream([
+                (3.0, json!({ "guid": "GameObject-0-4539-1-760891-707086-DF2E661549", "name": "Crow Effigy" })),
+                (9.0, json!({ "guid": "GameObject-0-4539-1-760891-562111-DF2E661549", "name": "" })),
+            ]),
+        });
+        assert_eq!(observed(functions), [(707086, "Crow Effigy".to_owned(), Confidence::High, 3.0)]);
     }
 }
