@@ -23,8 +23,8 @@ pub struct ScalarGroup<T> {
     pub latest_t: f64,
     /// Distinct sessions with a server time that observed this value.
     pub timed_session_count: usize,
-    /// Those sessions per day of server time, oldest day first.
-    session_days: Vec<(i32, u32)>,
+    /// The oldest day of server time of those sessions.
+    first_day: Option<i32>,
     last_session: SessionId,
     /// Newest server time among those sessions; None when none had one.
     pub newest_session_time: Option<f64>,
@@ -35,15 +35,31 @@ pub struct ScalarGroup<T> {
 /// Per entity, the distinct values observed, in the order they were first observed.
 pub struct ScalarSummary<T: Eq + Hash> {
     entities: IndexMap<i64, IndexMap<T, ScalarGroup<T>, FxBuildHasher>, FxBuildHasher>,
+    session_days: IndexMap<i64, EntitySessionDays, FxBuildHasher>,
+}
+
+/// The sessions with a server time that observed any value of one entity, each counted once, per
+/// day of server time, oldest day first.
+#[derive(Default)]
+struct EntitySessionDays {
+    days: Vec<(i32, u32)>,
+    last_session: Option<SessionId>,
 }
 
 impl<T: Eq + Hash> Default for ScalarSummary<T> {
     fn default() -> Self {
-        ScalarSummary { entities: IndexMap::default() }
+        ScalarSummary {
+            entities: IndexMap::default(),
+            session_days: IndexMap::default(),
+        }
     }
 }
 
 impl<T: Clone + Eq + Hash> ScalarSummary<T> {
+    fn days_of(&self, entity: i64) -> &[(i32, u32)] {
+        self.session_days.get(&entity).map_or(&[], |entity| &entity.days)
+    }
+
     /// aggregate.ts `addToScalarSummary`. Observations of one session must be added together.
     pub fn add(&mut self, observations: impl IntoIterator<Item = Observation<T>>, sessions: &Sessions) {
         let mut run: Vec<Observation<T>> = Vec::new();
@@ -71,6 +87,14 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
     /// Merges a session's group into the entity's group of the same value, exactly as adding its
     /// observations one by one would.
     fn add_group(&mut self, part: SessionGroup<T>, session: SessionId, session_time: Option<f64>) {
+        if let Some(time) = session_time {
+            // A session observing several values of the entity is one session of the entity.
+            let entity = self.session_days.entry(part.entity_id).or_default();
+            if entity.last_session != Some(session) {
+                entity.last_session = Some(session);
+                record_day(&mut entity.days, day_of(time));
+            }
+        }
         let groups = self.entities.entry(part.entity_id).or_default();
         match groups.get_mut(&part.value) {
             None => {
@@ -84,7 +108,7 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
                         count: part.count,
                         latest_t,
                         timed_session_count: usize::from(session_time.is_some()),
-                        session_days: session_time.map(|time| vec![(day_of(time), 1)]).unwrap_or_default(),
+                        first_day: session_time.map(day_of),
                         last_session: session,
                         newest_session_time: session_time,
                         newest_session_t: session_time.map(|_| part.latest_t),
@@ -98,9 +122,11 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
                     group.latest_t = part.max_t;
                 }
                 // A new session id means a new session: one session's groups come together.
-                if let (Some(time), true) = (session_time, session != group.last_session) {
+                if session_time.is_some() && session != group.last_session {
                     group.timed_session_count += 1;
-                    record_day(&mut group.session_days, day_of(time));
+                }
+                if let Some(time) = session_time {
+                    group.first_day = Some(group.first_day.map_or(day_of(time), |first| first.min(day_of(time))));
                 }
                 group.last_session = session;
                 if let Some(time) = session_time {
@@ -122,6 +148,8 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
             groups.retain(|value, _| keep(value));
             !groups.is_empty()
         });
+        let entities = &self.entities;
+        self.session_days.retain(|id, _| entities.contains_key(id));
     }
 
     /// aggregate.ts `aggregateScalarSummary`: one fact per entity by the default policy.
@@ -144,7 +172,7 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
     pub fn aggregate_newest(&self) -> IndexMap<i64, T> {
         self.entities
             .iter()
-            .map(|(&id, groups)| (id, newest_winner(groups.values().collect(), false).value.clone()))
+            .map(|(&id, groups)| (id, newest_winner(groups.values().collect(), self.days_of(id), false).value.clone()))
             .collect()
     }
 
@@ -155,7 +183,7 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
     pub fn aggregate_newest_taken_over(&self) -> IndexMap<i64, T> {
         self.entities
             .iter()
-            .map(|(&id, groups)| (id, newest_winner(groups.values().collect(), true).value.clone()))
+            .map(|(&id, groups)| (id, newest_winner(groups.values().collect(), self.days_of(id), true).value.clone()))
             .collect()
     }
 
@@ -202,16 +230,19 @@ impl ScalarSummary<String> {
     /// change with whichever session is newest. A name without such variants, such as a rename, is
     /// decided as in [`Self::aggregate_newest`].
     pub fn aggregate_newest_name(&self) -> IndexMap<i64, String> {
-        self.entities.iter().map(|(&id, groups)| (id, newest_name(groups.values().collect()))).collect()
+        self.entities
+            .iter()
+            .map(|(&id, groups)| (id, newest_name(groups.values().collect(), self.days_of(id))))
+            .collect()
     }
 }
 
 /// The winner of [`ScalarSummary::aggregate_newest_name`] among one entity's names.
-fn newest_name(all: Vec<&ScalarGroup<String>>) -> String {
+fn newest_name(all: Vec<&ScalarGroup<String>>, entity_days: &[(i32, u32)]) -> String {
     let best = all.iter().map(|group| group.timed_session_count).max().unwrap_or(0);
     let is_strong =
         |group: &ScalarGroup<String>| group.timed_session_count >= VARIANT_MIN_SESSIONS && group.timed_session_count as f64 >= best as f64 * VARIANT_MIN_SHARE;
-    let winner = newest_winner(all.clone(), false);
+    let winner = newest_winner(all.clone(), entity_days, false);
     if !is_strong(winner) {
         return winner.value.clone();
     }
@@ -266,12 +297,13 @@ impl<T: Eq + Hash + crate::memory::HeapSize> ScalarSummary<T> {
             rows += groups.len();
             bytes += crate::memory::MAP_ENTRY_OVERHEAD + std::mem::size_of::<(i64, IndexMap<T, ScalarGroup<T>>)>();
             for (key, group) in groups {
-                bytes += crate::memory::MAP_ENTRY_OVERHEAD
-                    + std::mem::size_of::<(T, ScalarGroup<T>)>()
-                    + key.heap_size()
-                    + group.value.heap_size()
-                    + group.session_days.capacity() * std::mem::size_of::<(i32, u32)>();
+                bytes += crate::memory::MAP_ENTRY_OVERHEAD + std::mem::size_of::<(T, ScalarGroup<T>)>() + key.heap_size() + group.value.heap_size();
             }
+        }
+        for entity in self.session_days.values() {
+            bytes += crate::memory::MAP_ENTRY_OVERHEAD
+                + std::mem::size_of::<(i64, EntitySessionDays)>()
+                + entity.days.capacity() * std::mem::size_of::<(i32, u32)>();
         }
         (rows, bytes)
     }
@@ -353,16 +385,10 @@ fn record_day(days: &mut Vec<(i32, u32)>, day: i32) {
     }
 }
 
-/// For each day any of the values was seen, the sessions of all the values from that day on, oldest day first.
-fn sessions_from_day_on<T>(all: &[&ScalarGroup<T>]) -> Vec<(i32, u32)> {
-    let mut days: Vec<(i32, u32)> = Vec::new();
-    for &(day, count) in all.iter().flat_map(|group| group.session_days.iter()) {
-        match days.binary_search_by_key(&day, |&(seen, _)| seen) {
-            Ok(at) => days[at].1 += count,
-            Err(at) => days.insert(at, (day, count)),
-        }
-    }
+/// For each day the entity was seen, the sessions of the entity from that day on, oldest day first.
+fn sessions_from_day_on(entity_days: &[(i32, u32)]) -> Vec<(i32, u32)> {
     let mut from_day_on = 0;
+    let mut days = entity_days.to_vec();
     for (_, count) in days.iter_mut().rev() {
         from_day_on += *count;
         *count = from_day_on;
@@ -371,7 +397,7 @@ fn sessions_from_day_on<T>(all: &[&ScalarGroup<T>]) -> Vec<(i32, u32)> {
 }
 
 fn first_day<T>(group: &ScalarGroup<T>) -> Option<i32> {
-    group.session_days.first().map(|&(day, _)| day)
+    group.first_day
 }
 
 /// The share of the timed sessions since the group's first day that saw the group's value. The
@@ -390,7 +416,7 @@ fn share_since_first<T>(group: &ScalarGroup<T>, sessions_from_day_on: &[(i32, u3
 /// Only values seen in [`NEWEST_MIN_SESSIONS`] sessions can win by being newest, and of those only
 /// the ones with [`NEWEST_MIN_SHARE`] of the best supported value's sessions or
 /// [`NEWEST_MIN_SHARE_SINCE_FIRST`] of the sessions since their first.
-fn newest_winner<T>(mut all: Vec<&ScalarGroup<T>>, taken_over: bool) -> &ScalarGroup<T> {
+fn newest_winner<'a, T>(mut all: Vec<&'a ScalarGroup<T>>, entity_days: &[(i32, u32)], taken_over: bool) -> &'a ScalarGroup<T> {
     let best = all.iter().map(|group| group.timed_session_count).max().unwrap_or(0);
     let from_day_on = std::cell::OnceCell::new();
     let mut candidates: Vec<&ScalarGroup<T>> = all
@@ -399,11 +425,11 @@ fn newest_winner<T>(mut all: Vec<&ScalarGroup<T>>, taken_over: bool) -> &ScalarG
         .filter(|g| {
             g.timed_session_count >= NEWEST_MIN_SESSIONS
                 && (g.timed_session_count as f64 >= best as f64 * NEWEST_MIN_SHARE
-                    || share_since_first(g, from_day_on.get_or_init(|| sessions_from_day_on(&all))) >= NEWEST_MIN_SHARE_SINCE_FIRST)
+                    || share_since_first(g, from_day_on.get_or_init(|| sessions_from_day_on(entity_days))) >= NEWEST_MIN_SHARE_SINCE_FIRST)
         })
         .collect();
     if taken_over {
-        let from_day_on = from_day_on.get_or_init(|| sessions_from_day_on(&all));
+        let from_day_on = from_day_on.get_or_init(|| sessions_from_day_on(entity_days));
         let takers: Vec<&ScalarGroup<T>> = candidates
             .iter()
             .copied()
@@ -570,6 +596,35 @@ mod tests {
         sessions.push(("Minion's", 45));
         let summary = seen_on_days(&sessions);
         assert_eq!(summary.aggregate_newest_taken_over(), summary.aggregate_newest());
+    }
+
+    #[test]
+    fn should_count_a_session_that_observed_two_values_of_an_entity_once_in_the_share_since_first() {
+        let mut sessions = Sessions::default();
+        let mut summary = ScalarSummary::default();
+        let day = |day: u32, hour: u32| Some(f64::from(day) * SECONDS_PER_DAY + f64::from(hour) * 3600.0);
+        for _ in 0..200 {
+            let session = sessions.add(day(0, 1), ContributorId(0));
+            summary.add([obs(1, "Old", Confidence::High, 1.0, session)], &sessions);
+        }
+        for _ in 0..4 {
+            let session = sessions.add(day(1, 1), ContributorId(0));
+            summary.add([obs(1, "Old", Confidence::High, 1.0, session)], &sessions);
+        }
+        for _ in 0..3 {
+            let session = sessions.add(day(1, 2), ContributorId(0));
+            summary.add(
+                [obs(1, "Old", Confidence::High, 1.0, session), obs(1, "New", Confidence::High, 2.0, session)],
+                &sessions,
+            );
+        }
+        for _ in 0..3 {
+            let session = sessions.add(day(1, 3), ContributorId(0));
+            summary.add([obs(1, "New", Confidence::High, 1.0, session)], &sessions);
+        }
+        // "New" is in 6 of the 10 sessions of day 1, and in under 5% of all sessions.
+        assert_eq!(summary.aggregate_newest()[&1], "New");
+        assert_eq!(summary.aggregate_newest_taken_over()[&1], "New");
     }
 
     /// A quest revealing its objectives in stages: one, then two. The higher count wins once two
