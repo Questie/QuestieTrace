@@ -40,6 +40,7 @@ codec_enum!(SpawnToken {
     QuestPoi = 3,
     Loot = 4,
     Instance = 5,
+    SoftInteract = 6,
 });
 codec_struct!(ObjectiveSlot {
     kind,

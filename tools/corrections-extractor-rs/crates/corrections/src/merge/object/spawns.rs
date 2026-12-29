@@ -69,7 +69,7 @@ fn merge_positions(observations: &[Observation<SpawnObservation>], single_spawn_
 mod tests {
     use super::*;
     use crate::observation::{Confidence, SessionId};
-    use crate::observers::spawn::SpawnToken::{self, Instance, Loot, Npc, QuestNpc, QuestPoi, Target};
+    use crate::observers::spawn::SpawnToken::{self, Instance, Loot, Npc, QuestNpc, QuestPoi, SoftInteract, Target};
 
     fn obs(zone_id: f64, x: f64, y: f64, t: f64, token: SpawnToken) -> Observation<SpawnObservation> {
         Observation::new(2843, SpawnObservation { zone_id, x, y, token }, Confidence::High, t)
@@ -100,6 +100,18 @@ mod tests {
     #[test]
     fn only_keeps_loot_coordinates_when_an_object_was_looted() {
         let observations = [obs(40.0, 30.0, 30.0, 1.0, Loot), obs(40.0, 60.0, 60.0, 2.0, Target)];
+        assert_eq!(merge_spawns(&observations, false), [(40.0, vec![[30.0, 30.0]])]);
+    }
+
+    #[test]
+    fn only_keeps_loot_coordinates_when_an_object_was_looted_and_soft_interacted_with() {
+        let observations = [obs(40.0, 30.0, 30.0, 1.0, Loot), obs(40.0, 60.0, 60.0, 2.0, SoftInteract)];
+        assert_eq!(merge_spawns(&observations, false), [(40.0, vec![[30.0, 30.0]])]);
+    }
+
+    #[test]
+    fn keeps_the_soft_interact_position_where_it_shares_a_coordinate_with_a_target() {
+        let observations = [obs(40.0, 30.0, 30.0, 1.0, Target), obs(40.0, 30.0, 30.0, 2.0, SoftInteract)];
         assert_eq!(merge_spawns(&observations, false), [(40.0, vec![[30.0, 30.0]])]);
     }
 

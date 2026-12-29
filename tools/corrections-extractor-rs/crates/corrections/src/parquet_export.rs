@@ -703,6 +703,7 @@ impl ToJson for SpawnToken {
             SpawnToken::QuestPoi => "questPoi",
             SpawnToken::Loot => "loot",
             SpawnToken::Instance => "instance",
+            SpawnToken::SoftInteract => "softInteract",
         })
     }
 }

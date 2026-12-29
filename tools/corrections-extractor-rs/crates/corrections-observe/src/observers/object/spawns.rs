@@ -13,6 +13,7 @@ use crate::guid::GuidKind;
 use crate::observation::{Confidence, Observation};
 use crate::observers::object::encounters::object_encounters;
 use crate::observers::object::loots::object_loots;
+use crate::observers::object::soft_interact::soft_interacts;
 use crate::observers::spawn::{instance_spawns, SpawnObservation, SpawnToken};
 use crate::probes::{player_pos_at, player_zone_at, to_questie_map_position};
 use trace_data::Session;
@@ -22,11 +23,15 @@ pub fn observe(session: &Session) -> Vec<Observation<SpawnObservation>> {
         let token = SpawnToken::from_unit_token(encounter.token).expect("every tracked unit token is a spawn token");
         (encounter.object_id, encounter.t, token)
     });
+    // An object the client offered for interaction is where the player stood when it first did.
+    let soft_interacts = soft_interacts(session)
+        .into_iter()
+        .map(|object| (object.object_id, object.t, SpawnToken::SoftInteract));
     // Looted objects (chests, crates, ...) are mostly never targeted, so their loots are a source of their own.
     let loots = object_loots(session).into_iter().map(|loot| (loot.object_id, loot.t, SpawnToken::Loot));
 
     let mut observations = Vec::new();
-    for (object_id, t, token) in encounters.chain(loots) {
+    for (object_id, t, token) in encounters.chain(soft_interacts).chain(loots) {
         let Some(zone_id) = player_zone_at(session, t) else { continue };
         let Some(pos) = player_pos_at(session, t) else { continue };
         let questie_pos = to_questie_map_position(pos);
@@ -45,7 +50,7 @@ pub fn observe(session: &Session) -> Vec<Observation<SpawnObservation>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{event, session_json, with_session};
+    use crate::test_support::{event, session_json, stream, with_session};
     use serde_json::json;
 
     fn observed(functions: serde_json::Value) -> Vec<(i64, SpawnObservation, Confidence, f64)> {
@@ -117,6 +122,26 @@ mod tests {
         };
         let events = vec![event(5.0, "LOOT_READY", json!({ "n": 0 }))];
         assert_eq!(observed_with_events(functions, events), [(673206, expected, Confidence::High, 5.0)]);
+    }
+
+    #[test]
+    fn should_observe_an_object_soft_interact_offered_at_the_players_position_with_the_soft_interact_token() {
+        let functions = json!({
+            "SoftInteractObject": stream([
+                (3.0, json!({ "guid": "GameObject-0-4539-1-760891-707086-DF2E661549", "name": "" })),
+                (4.0, json!({ "guid": "Creature-0-5208-0-7-823-000031", "name": "Hogger" })),
+            ]),
+            // uiMapID 1436 is Westfall, area 40.
+            "C_Map.GetBestMapForUnit": { "player": [{ "t": 0, "tp": 0, "v": 1436 }] },
+            "C_Map.GetPlayerMapPosition": { "player": [{ "t": 0, "tp": 0, "v": { "x": 0.5611, "y": 0.6164 } }] },
+        });
+        let expected = SpawnObservation {
+            zone_id: 40.0,
+            x: 56.11,
+            y: 61.64,
+            token: SpawnToken::SoftInteract,
+        };
+        assert_eq!(observed(functions), [(707086, expected, Confidence::High, 3.0)]);
     }
 
     #[test]

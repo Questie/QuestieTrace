@@ -18,7 +18,7 @@ use std::collections::HashSet;
 /// order `Object.entries` gives the Lua writer.
 pub type Spawns = Vec<(f64, Vec<[f64; 2]>)>;
 
-/// The zone the most observations were made in: questnpc and loot count 3, npc 2 and target 1. When
+/// The zone the most observations were made in: questnpc and loot count 3, npc and softinteract 2, target and instance 1. When
 /// questpoi observations exist only they count. 0 (the schema default) without observations.
 /// The npc and object merges' mergeZoneID are identical.
 pub fn merge_zone_id(observations: &[Observation<SpawnObservation>]) -> f64 {

@@ -19,6 +19,9 @@ pub enum SpawnToken {
     QuestPoi,
     /// A loot of an object: the player stood next to it. Only objects are looted.
     Loot,
+    /// An object the client offered the player to interact with, as the player came close: the
+    /// player is within the soft interact range, which is no click, but closer than a target.
+    SoftInteract,
     /// An npc looted inside a dungeon or raid, whose GUID and name the client hides from unit
     /// tokens there. It says the dungeon, not a position: the spawn is `-1, -1`, as Questie writes
     /// dungeon spawns.
@@ -43,7 +46,7 @@ impl SpawnToken {
         match self {
             SpawnToken::QuestPoi => 4,
             SpawnToken::QuestNpc | SpawnToken::Loot => 3,
-            SpawnToken::Npc => 2,
+            SpawnToken::Npc | SpawnToken::SoftInteract => 2,
             SpawnToken::Target | SpawnToken::Instance => 1,
         }
     }
