@@ -12,6 +12,7 @@
 
 use crate::js;
 use crate::observation::{Confidence, Localized, Observation};
+use crate::observers::quest::objectives::REDACTED_NAME;
 use crate::probes::locale_at;
 use trace_data::stream::emulated_list;
 use trace_data::stream::{entry_t, entry_v, get_stream, param_keys};
@@ -55,7 +56,9 @@ pub fn observe_localized(session: &Session) -> Vec<Observation<Localized<QuestOb
             let t = entry_t(entry);
             // Older traces may not contain GetLocale: no locale is the legacy enUS default.
             let locale = locale_at(session, t).unwrap_or("enUS");
-            let Some(text) = read_objectives_text(entry_v(entry)) else { continue };
+            let Some(text) = read_objectives_text(entry_v(entry)).filter(|text| !text.contains(REDACTED_NAME)) else {
+                continue;
+            };
             let lines = split_lines(text);
             if lines.is_empty() {
                 continue;
@@ -163,6 +166,17 @@ mod tests {
             ]) },
         }));
         assert_eq!(observations.iter().map(|o| o.t).collect::<Vec<_>>(), [10.0, 40.0]);
+    }
+
+    #[test]
+    fn skips_objectives_text_with_a_redacted_player_name() {
+        let observations = observed(json!({
+            "GetQuestLogQuestText": { "33": stream([
+                (10.0, quest_text("d", "Bring the letter to <name> in Goldshire.")),
+                (40.0, quest_text("d", "Bring the letter to Marshal Dughan in Goldshire.")),
+            ]) },
+        }));
+        assert_eq!(observations.iter().map(|o| o.t).collect::<Vec<_>>(), [40.0]);
     }
 
     #[test]

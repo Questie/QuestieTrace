@@ -13,6 +13,7 @@
 use crate::observation::{Confidence, Localized, Observation};
 use crate::observers::object::encounters::object_encounters;
 use crate::observers::object::loots::object_loots;
+use crate::observers::quest::objectives::REDACTED_NAME;
 use crate::probes::{locale_at, unit_name_at};
 use trace_data::stream::{get_stream, value_at};
 use trace_data::{Session, Value};
@@ -35,7 +36,7 @@ pub fn observe_localized(session: &Session) -> Vec<Observation<Localized<String>
     }
     if let Some(tooltips) = get_stream(session, "GameObjectName", &[]) {
         for loot in object_loots(session) {
-            let name = value_at(tooltips, loot.t).and_then(Value::as_str);
+            let name = value_at(tooltips, loot.t).and_then(Value::as_str).filter(|name| !name.contains(REDACTED_NAME));
             observe(loot.object_id, loot.t, name.map(str::to_owned));
         }
     }
@@ -109,6 +110,11 @@ mod tests {
     fn names_a_looted_object_by_the_last_tooltip_before_the_loot() {
         let tooltips = stream([(2.0, json!("Mailbox")), (4.0, json!("Stolen Explosives")), (9.0, json!("Mailbox"))]);
         assert_eq!(looted(tooltips), [(673206, "Stolen Explosives".to_owned(), Confidence::High, 5.0)]);
+    }
+
+    #[test]
+    fn does_not_name_a_looted_object_by_a_tooltip_with_a_redacted_player_name() {
+        assert_eq!(looted(stream([(4.0, json!("<name>'s Chest"))])), []);
     }
 
     #[test]
