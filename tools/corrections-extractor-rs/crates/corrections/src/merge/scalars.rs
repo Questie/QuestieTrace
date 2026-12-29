@@ -23,6 +23,8 @@ pub struct ScalarGroup<T> {
     pub latest_t: f64,
     /// Distinct sessions with a server time that observed this value.
     pub timed_session_count: usize,
+    /// Those sessions per day of server time, oldest day first.
+    session_days: Vec<(i32, u32)>,
     last_session: SessionId,
     /// Newest server time among those sessions; None when none had one.
     pub newest_session_time: Option<f64>,
@@ -82,6 +84,7 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
                         count: part.count,
                         latest_t,
                         timed_session_count: usize::from(session_time.is_some()),
+                        session_days: session_time.map(|time| vec![(day_of(time), 1)]).unwrap_or_default(),
                         last_session: session,
                         newest_session_time: session_time,
                         newest_session_t: session_time.map(|_| part.latest_t),
@@ -95,8 +98,9 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
                     group.latest_t = part.max_t;
                 }
                 // A new session id means a new session: one session's groups come together.
-                if session_time.is_some() && session != group.last_session {
+                if let (Some(time), true) = (session_time, session != group.last_session) {
                     group.timed_session_count += 1;
+                    record_day(&mut group.session_days, day_of(time));
                 }
                 group.last_session = session;
                 if let Some(time) = session_time {
@@ -135,7 +139,8 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
     /// aggregate.ts `aggregateNewestScalarSummary`, for values that change over time (a renamed
     /// NPC): among the values seen in at least two sessions with a server time, the one seen in
     /// the newest session wins, provided it has at least [`NEWEST_MIN_SHARE`] of the sessions of the
-    /// best supported value; without such a value, the default policy decides.
+    /// best supported value or [`NEWEST_MIN_SHARE_SINCE_FIRST`] of the sessions since its first;
+    /// without such a value, the default policy decides.
     pub fn aggregate_newest(&self) -> IndexMap<i64, T> {
         self.entities
             .iter()
@@ -250,7 +255,11 @@ impl<T: Eq + Hash + crate::memory::HeapSize> ScalarSummary<T> {
             rows += groups.len();
             bytes += crate::memory::MAP_ENTRY_OVERHEAD + std::mem::size_of::<(i64, IndexMap<T, ScalarGroup<T>>)>();
             for (key, group) in groups {
-                bytes += crate::memory::MAP_ENTRY_OVERHEAD + std::mem::size_of::<(T, ScalarGroup<T>)>() + key.heap_size() + group.value.heap_size();
+                bytes += crate::memory::MAP_ENTRY_OVERHEAD
+                    + std::mem::size_of::<(T, ScalarGroup<T>)>()
+                    + key.heap_size()
+                    + group.value.heap_size()
+                    + group.session_days.capacity() * std::mem::size_of::<(i32, u32)>();
             }
         }
         (rows, bytes)
@@ -263,6 +272,13 @@ const NEWEST_MIN_SESSIONS: usize = 2;
 /// Share of the sessions of the best supported value a value needs before it can win by being the
 /// newest, so a few sessions that mislabel an entity cannot override a value many sessions agree on.
 const NEWEST_MIN_SHARE: f64 = 0.05;
+
+/// Share of the sessions seen since its first session a value needs to win by being the newest
+/// even below [`NEWEST_MIN_SHARE`] overall: a value that took over (Blizzard fixing a quest's zone)
+/// is most of what is seen since it first appeared, a mislabel never is.
+const NEWEST_MIN_SHARE_SINCE_FIRST: f64 = 0.5;
+
+const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// Sessions a value needs before it can win by being the highest.
 const HIGHEST_MIN_SESSIONS: usize = 2;
@@ -314,14 +330,46 @@ fn newest_first(a: f64, b: f64) -> Ordering {
     key(b).partial_cmp(&key(a)).expect("NaN was mapped away")
 }
 
+fn day_of(server_time: f64) -> i32 {
+    (server_time / SECONDS_PER_DAY).floor() as i32
+}
+
+fn record_day(days: &mut Vec<(i32, u32)>, day: i32) {
+    match days.binary_search_by_key(&day, |&(seen, _)| seen) {
+        Ok(at) => days[at].1 += 1,
+        Err(at) => days.insert(at, (day, 1)),
+    }
+}
+
+/// The share of the timed sessions since the group's first day that saw the group's value. The
+/// day of the first session counts whole, so sessions of that day before it count against it.
+fn share_since_first<T>(group: &ScalarGroup<T>, all: &[&ScalarGroup<T>]) -> f64 {
+    let Some(&(first_day, _)) = group.session_days.first() else {
+        return 0.0;
+    };
+    let others: u32 = all
+        .iter()
+        .filter(|other| !std::ptr::eq(**other, group))
+        .flat_map(|other| other.session_days.iter())
+        .filter(|&&(day, _)| day >= first_day)
+        .map(|&(_, count)| count)
+        .sum();
+    group.timed_session_count as f64 / (group.timed_session_count as f64 + f64::from(others))
+}
+
 /// The winner of [`ScalarSummary::aggregate_newest`] among one entity's values, of which there is at least one.
-/// Only values seen in [`NEWEST_MIN_SESSIONS`] sessions and [`NEWEST_MIN_SHARE`] of the best supported value's sessions can win by being newest.
+/// Only values seen in [`NEWEST_MIN_SESSIONS`] sessions can win by being newest, and of those only
+/// the ones with [`NEWEST_MIN_SHARE`] of the best supported value's sessions or
+/// [`NEWEST_MIN_SHARE_SINCE_FIRST`] of the sessions since their first.
 fn newest_winner<T>(mut all: Vec<&ScalarGroup<T>>) -> &ScalarGroup<T> {
     let best = all.iter().map(|group| group.timed_session_count).max().unwrap_or(0);
     let mut candidates: Vec<&ScalarGroup<T>> = all
         .iter()
         .copied()
-        .filter(|g| g.timed_session_count >= NEWEST_MIN_SESSIONS && g.timed_session_count as f64 >= best as f64 * NEWEST_MIN_SHARE)
+        .filter(|g| {
+            g.timed_session_count >= NEWEST_MIN_SESSIONS
+                && (g.timed_session_count as f64 >= best as f64 * NEWEST_MIN_SHARE || share_since_first(g, &all) >= NEWEST_MIN_SHARE_SINCE_FIRST)
+        })
         .collect();
     // Candidates were seen in timed sessions, so they all have a newest session time.
     candidates.sort_by(|a, b| newest_first(session_time(a), session_time(b)).then_with(|| default_order(a, b)));
@@ -424,6 +472,44 @@ mod tests {
     #[test]
     fn should_not_let_a_newest_name_with_a_small_share_of_the_sessions_win() {
         assert_eq!(newest_name_of(&[("Corruptor's", 100), ("Minion's", 4)]), "Corruptor's");
+    }
+
+    /// Entity 1's values after one session per `(value, day)`, each an hour into its day.
+    fn seen_on_days(sessions_by_value_and_day: &[(&str, u32)]) -> ScalarSummary<String> {
+        let mut sessions = Sessions::default();
+        let mut summary = ScalarSummary::default();
+        for &(value, day) in sessions_by_value_and_day {
+            let session = sessions.add(Some(f64::from(day) * SECONDS_PER_DAY + 3600.0), ContributorId(0));
+            summary.add([obs(1, value, Confidence::High, 1.0, session)], &sessions);
+        }
+        summary
+    }
+
+    fn repeated(value: &str, days: std::ops::Range<u32>, per_day: usize) -> Vec<(&str, u32)> {
+        days.flat_map(|day| std::iter::repeat_n((value, day), per_day)).collect()
+    }
+
+    #[test]
+    fn should_let_a_value_that_took_over_win_though_it_has_a_small_share_of_all_sessions() {
+        let mut sessions = repeated("Dungeon", 0..40, 50);
+        sessions.extend(repeated("Dungeon", 40..45, 2));
+        sessions.extend(repeated("Outside", 40..46, 10));
+        assert_eq!(seen_on_days(&sessions).aggregate_newest()[&1], "Outside");
+    }
+
+    #[test]
+    fn should_not_let_a_value_seen_among_the_others_throughout_win_with_a_small_share() {
+        let mut sessions = repeated("Corruptor's", 0..45, 50);
+        sessions.extend(repeated("Minion's", 0..45, 1));
+        sessions.push(("Minion's", 45));
+        assert_eq!(seen_on_days(&sessions).aggregate_newest()[&1], "Corruptor's");
+    }
+
+    #[test]
+    fn should_not_let_a_value_that_took_over_win_with_a_single_session() {
+        let mut sessions = repeated("Dungeon", 0..45, 50);
+        sessions.push(("Outside", 45));
+        assert_eq!(seen_on_days(&sessions).aggregate_newest()[&1], "Dungeon");
     }
 
     /// A quest revealing its objectives in stages: one, then two. The higher count wins once two
