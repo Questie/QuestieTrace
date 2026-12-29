@@ -21,7 +21,7 @@ local DeepCompare = Core.DeepCompare
 
 ---Privacy: the only CVars whose values are recorded. Some CVars hold account,
 ---realm or character identifiers, so this is an allowlist of display and
----quest UI settings. A CVar a client lacks records nil.
+---quest UI settings, and the interact key, which the SoftInteract tracker needs. A CVar a client lacks records nil.
 ---@type string[]
 local RECORDED_CVARS = {
   "useUiScale",
@@ -37,7 +37,7 @@ local RECORDED_CVARS = {
   "instantQuestText",  -- Questie's options read it
   "displayQuestID",    -- Questie reads it with GetCVarBool; nil on Forever 1.60.1
   "closedInfoFrames",  -- bitfield string of the first-time help tips the player closed
-  "softTargetInteract", -- 0 to 3: whether the interact key is on, which SoftInteractObject needs
+  "softTargetInteract",  -- 0 to 3: whether the interact key is on, which SoftInteractObject needs
 }
 
 ---@type table<string, FunctionStream>

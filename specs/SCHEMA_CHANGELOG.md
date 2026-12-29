@@ -17,7 +17,7 @@ Releases and their version: 9 = v1.0.0, v1.0.1 · 10 = v1.1.0, v1.1.1 · 11 = v1
 
 ## 24
 
-- **Added** `SoftInteractObject`, the GUID and name of each world object the client offers the player to interact with (`PLAYER_SOFT_INTERACT_CHANGED`), on Forever. **Consumers**: the GUID has the object's ID, so this names objects that are only clicked, with no loot window and no GUID in their tooltip, and places them where the player stood. It only has entries when the player has the interact key on (`softTargetInteract` 2 or 3, in `GetCVar`): the CVar is 1 by default, so a session without entries does not mean that no object was near. An empty `name` is an object whose name the client did not give within about four seconds; the ID and the position are still good.
+- **Added** `SoftInteractObject`, the GUID and name of each world object the client offers the player to interact with (`PLAYER_SOFT_INTERACT_CHANGED`), on Forever. **Consumers**: the GUID has the object's ID, so this names objects that are only clicked, with no loot window and no GUID in their tooltip, and places them where the player stood. It only has entries when the player has the interact key on (`softTargetInteract` 2 or 3, in `GetCVar`): the CVar is 1 by default, so a session without entries does not mean that no object was near. An empty `name` is an object whose name the client did not give within about three and a half seconds, or before the target changed; the ID and the position are still good.
 - **Added** `softtargetinteract` to the recorded CVars of `GetCVar`. **Consumers**: sessions below 24 do not say whether the interact key was on.
 
 ## 23
