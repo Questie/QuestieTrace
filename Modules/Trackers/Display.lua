@@ -37,6 +37,7 @@ local RECORDED_CVARS = {
   "instantQuestText",  -- Questie's options read it
   "displayQuestID",    -- Questie reads it with GetCVarBool; nil on Forever 1.60.1
   "closedInfoFrames",  -- bitfield string of the first-time help tips the player closed
+  "softTargetInteract", -- 0 to 3: whether the interact key is on, which SoftInteractObject needs
 }
 
 ---@type table<string, FunctionStream>

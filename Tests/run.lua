@@ -2652,6 +2652,244 @@ function objectCastTests.NothingIsRecordedOutsideACapture()
   assert(#first.functions.ObjectCast == 1, "A new capture must not write to the old one")
 end
 
+---@type table<string, any> A table, because a Lua chunk can have 200 local variables at most
+local softInteractTests = {
+  VEIN = "GameObject-0-4539-1-760891-562111-DF2E661549",
+  CAULDRON = "GameObject-0-4539-1-760891-707086-DF2E661549",
+}
+
+---@class SoftInteractRuntime : TestRuntime
+---@field softinteract { guid: any, name: any } What the "softinteract" unit is
+---@field Change fun(oldTarget: any, newTarget: any) Fire PLAYER_SOFT_INTERACT_CHANGED a second later
+
+---The soft interact tracker, with a "softinteract" unit the test sets.
+---@return SoftInteractRuntime
+function softInteractTests.NewRuntime()
+  local runtime = NewRuntime({ "Modules/Trackers/SoftInteract.lua" }) --[[@as SoftInteractRuntime]]
+  runtime.softinteract = {}
+  runtime.env.UnitGUID = function(token) if token == "softinteract" then return runtime.softinteract.guid end end
+  runtime.env.UnitName = function(token) if token == "softinteract" then return runtime.softinteract.name end end
+
+  function runtime.Change(oldTarget, newTarget)
+    AdvanceTo(runtime, runtime.now + 1)
+    SendEvent(runtime, "PLAYER_SOFT_INTERACT_CHANGED", oldTarget, newTarget)
+  end
+  return runtime
+end
+
+---Assert what the stream holds, as { guid, name } rows.
+---@param runtime TestRuntime
+---@param expected string[][]
+function softInteractTests.AssertObjects(runtime, expected)
+  local objects = Session(runtime).functions.SoftInteractObject
+  for row = 1, math.max(#expected, #objects) do
+    local where = "row " .. row
+    assert(expected[row], where .. " must not be recorded, got " .. tostring(objects[row] and objects[row].v.guid))
+    assert(objects[row], where .. " must be recorded")
+    assert(objects[row].v.guid == expected[row][1], where .. " must have the GUID, got " .. tostring(objects[row].v.guid))
+    assert(objects[row].v.name == expected[row][2], where .. " must have the name, got " .. tostring(objects[row].v.name))
+  end
+end
+
+function softInteractTests.ObjectsAreRecordedWithTheirName()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  AdvanceTo(runtime, 100)
+  runtime.core.StartCapture("soft interact")
+
+  runtime.softinteract = { guid = t.VEIN, name = "Poor Copper Vein" }
+  runtime.Change(nil, t.VEIN)
+  runtime.softinteract = { guid = t.CAULDRON, name = "Crow Effigy" }
+  runtime.Change(t.VEIN, t.CAULDRON)
+
+  t.AssertObjects(runtime, { { t.VEIN, "Poor Copper Vein" }, { t.CAULDRON, "Crow Effigy" } })
+  local objects = Session(runtime).functions.SoftInteractObject
+  assert(objects[1].t == 1 and objects[2].t == 2, "every object must have its own time since the capture started, so its position can be found")
+end
+
+function softInteractTests.TheSameObjectIsRecordedOnce()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  runtime.core.StartCapture("repeats")
+
+  runtime.softinteract = { guid = t.VEIN, name = "Poor Copper Vein" }
+  runtime.Change(nil, t.VEIN)
+  runtime.Change(t.VEIN, t.VEIN)
+  runtime.Change(t.VEIN, nil)
+  runtime.Change(nil, nil)
+  runtime.Change(nil, t.VEIN)
+
+  t.AssertObjects(runtime, { { t.VEIN, "Poor Copper Vein" } })
+end
+
+function softInteractTests.AnObjectIsRecordedAgainAfterAnotherOne()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  runtime.core.StartCapture("back and forth")
+
+  runtime.softinteract = { guid = t.VEIN, name = "Poor Copper Vein" }
+  runtime.Change(nil, t.VEIN)
+  runtime.softinteract = { guid = t.CAULDRON, name = "Crow Effigy" }
+  runtime.Change(t.VEIN, t.CAULDRON)
+  runtime.softinteract = { guid = t.VEIN, name = "Poor Copper Vein" }
+  runtime.Change(t.CAULDRON, t.VEIN)
+
+  t.AssertObjects(runtime, { { t.VEIN, "Poor Copper Vein" }, { t.CAULDRON, "Crow Effigy" }, { t.VEIN, "Poor Copper Vein" } })
+end
+
+function softInteractTests.UnitsAndPlayersAreNeverRecorded()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  runtime.core.StartCapture("units")
+
+  for _, guid in ipairs({
+    "Player-970-0002FD64", "Creature-0-1465-0-2105-448-000043F59F", "Pet-0-4234-0-6610-165189-0202F859E9",
+    "Vehicle-0-3-1-1-1-1", "Item-1598-0-4000000A369860E1", "Corpse-0-6783-1-269-2980-00002C50D7", "", 42,
+  }) do
+    runtime.softinteract = { guid = guid, name = "Somebody" }
+    runtime.Change(nil, guid)
+  end
+
+  t.AssertObjects(runtime, {})
+end
+
+function softInteractTests.TheRawEventIsNotRecorded()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  runtime.core.StartCapture("raw event")
+
+  runtime.softinteract = { guid = t.VEIN, name = "Poor Copper Vein" }
+  runtime.Change("Player-970-0002FD64", t.VEIN)
+
+  for _, event in ipairs(Session(runtime).events) do
+    assert(event.e ~= "PLAYER_SOFT_INTERACT_CHANGED", "The event's arguments can hold a player's GUID")
+  end
+end
+
+function softInteractTests.SecretValuesAreSkipped()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  local hidden = {}
+  runtime.env.issecretvalue = function(value) return hidden[value] == true end
+  runtime.core.StartCapture("secrets")
+
+  hidden = { [t.CAULDRON] = true }
+  runtime.softinteract = { guid = t.CAULDRON, name = "Crow Effigy" }
+  runtime.Change(nil, t.CAULDRON)
+  hidden = { ["Poor Copper Vein"] = true }
+  runtime.softinteract = { guid = t.VEIN, name = "Poor Copper Vein" }
+  runtime.Change(nil, t.VEIN)
+
+  t.AssertObjects(runtime, { { t.VEIN, "" } })
+  AdvanceTo(runtime, runtime.now + 10)
+  t.AssertObjects(runtime, { { t.VEIN, "" } })
+end
+
+function softInteractTests.TheNameIsOnlyReadFromTheSameObject()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  runtime.core.StartCapture("other unit")
+
+  -- The target changed before the event was handled: "softinteract" is somebody else by now.
+  runtime.softinteract = { guid = "Player-970-0002FD64", name = "Cruxdruid" }
+  runtime.Change(nil, t.VEIN)
+  AdvanceTo(runtime, runtime.now + 10)
+
+  t.AssertObjects(runtime, { { t.VEIN, "" } })
+end
+
+function softInteractTests.PlayerNamesInNamesAreRedacted()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  runtime.env.UnitName = function(token)
+    if token == "player" then return "Cruxdruid" end
+    if token == "softinteract" then return "Cruxdruid's Portal" end
+  end
+  runtime.softinteract = { guid = t.VEIN }
+  runtime.core.StartCapture("redaction")
+
+  runtime.Change(nil, t.VEIN)
+
+  t.AssertObjects(runtime, { { t.VEIN, "<name>'s Portal" } })
+end
+
+function softInteractTests.ANameThatArrivesLateIsAddedToTheEntry()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  runtime.core.StartCapture("uncached name")
+
+  -- The first call has no name; the client has it a moment later.
+  runtime.softinteract = { guid = t.CAULDRON }
+  runtime.Change(nil, t.CAULDRON)
+  t.AssertObjects(runtime, { { t.CAULDRON, "" } })
+  local enteredAt = Session(runtime).functions.SoftInteractObject[1].t
+
+  runtime.softinteract.name = "Crow Effigy"
+  AdvanceTo(runtime, runtime.now + 0.6)
+
+  t.AssertObjects(runtime, { { t.CAULDRON, "Crow Effigy" } })
+  assert(Session(runtime).functions.SoftInteractObject[1].t == enteredAt, "the time must stay the one of the first sighting")
+end
+
+function softInteractTests.ANameIsAskedForUntilTheTriesAreUsedUp()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  runtime.core.StartCapture("slow name")
+  local asked = 0
+  runtime.env.UnitName = function()
+    asked = asked + 1
+    return nil
+  end
+  runtime.softinteract = { guid = t.CAULDRON }
+
+  runtime.Change(nil, t.CAULDRON)
+  AdvanceTo(runtime, runtime.now + 60)
+
+  assert(asked == 4, "the name must be asked for once, and three more times, got " .. asked)
+  t.AssertObjects(runtime, { { t.CAULDRON, "" } })
+
+  -- The name is still found the next time the object is the target.
+  runtime.softinteract.name = "Crow Effigy"
+  runtime.env.UnitName = function(token) if token == "softinteract" then return "Crow Effigy" end end
+  runtime.Change(t.CAULDRON, t.CAULDRON)
+  t.AssertObjects(runtime, { { t.CAULDRON, "Crow Effigy" } })
+end
+
+function softInteractTests.ALateNameIsNotAddedToAnotherCapture()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  runtime.core.StartCapture("first")
+  runtime.softinteract = { guid = t.CAULDRON }
+  runtime.Change(nil, t.CAULDRON)
+  local first = Session(runtime)
+  runtime.core.StopCapture()
+
+  runtime.softinteract.name = "Crow Effigy"
+  AdvanceTo(runtime, runtime.now + 10)
+
+  assert(first.functions.SoftInteractObject[1].v.name == "", "A stopped capture must not get a name afterwards")
+end
+
+function softInteractTests.NothingIsRecordedOutsideACapture()
+  local t = softInteractTests
+  local runtime = t.NewRuntime()
+  runtime.softinteract = { guid = t.VEIN, name = "Poor Copper Vein" }
+  runtime.Change(nil, t.VEIN)
+  runtime.core.StartCapture("first")
+  runtime.Change(nil, t.VEIN)
+  local first = Session(runtime)
+  runtime.core.StopCapture()
+  runtime.softinteract = { guid = t.CAULDRON, name = "Crow Effigy" }
+  runtime.Change(nil, t.CAULDRON)
+  assert(#first.functions.SoftInteractObject == 1, "Nothing must be recorded after the capture")
+
+  runtime.core.StartCapture("second")
+  runtime.Change(nil, t.CAULDRON)
+
+  t.AssertObjects(runtime, { { t.CAULDRON, "Crow Effigy" } })
+  assert(#first.functions.SoftInteractObject == 1, "A new capture must not write to the old one")
+end
+
 local function TestUnitInteractionSkipsUnrecognizedGuidKind()
   local runtime = NewRuntime({ "Modules/Trackers/UnitInteraction.lua" })
   runtime.env.UnitGUID = function(token)
@@ -4347,7 +4585,7 @@ end
 local function TestDisplayRecordsOnlyAllowlistedCVars()
   local runtime = NewRuntime({ "Modules/Trackers/Display.lua" })
   local env = runtime.env
-  local cvars = { uiScale = "0.65", useUiScale = "0", questPOI = "1", closedInfoFrames = "\002@@B", realmName = "Secret Realm" }
+  local cvars = { uiScale = "0.65", useUiScale = "0", questPOI = "1", closedInfoFrames = "\002@@B", softTargetInteract = "3", realmName = "Secret Realm" }
   env.GetCVar = function(name) return cvars[name] end
   env.GetPhysicalScreenSize = function() return 2560, 1440 end
   env.GetScreenWidth = function() return 1920 end
@@ -4365,6 +4603,7 @@ local function TestDisplayRecordsOnlyAllowlistedCVars()
   assert(cvarStreams.uiscale[1].v == "0.65" and cvarStreams.uiScale == nil, "CVar streams are keyed by lowercase name")
   assert(#cvarStreams.mapfade == 1 and cvarStreams.mapfade[1].v == nil, "A nil CVar answer is recorded explicitly")
   assert(cvarStreams.closedinfoframes[1].v == "\002@@B", "The help-tip bitfield is recorded as the raw string")
+  assert(cvarStreams.softtargetinteract[1].v == "3", "Whether the interact key is on is recorded, for the SoftInteract tracker")
 
   -- SetCVar can pass an event name instead of the CVar name, so any update re-reads the allowlist.
   cvars.questPOI = "0"
@@ -6001,6 +6240,18 @@ local tests = {
   { name = "ObjectCast skips secret and unreadable casts", run = objectCastTests.SecretAndUnreadableCastsAreSkipped },
   { name = "ObjectCast redacts player names in targets", run = objectCastTests.PlayerNamesInTargetsAreRedacted },
   { name = "ObjectCast records nothing outside a capture", run = objectCastTests.NothingIsRecordedOutsideACapture },
+  { name = "SoftInteract records objects with their name", run = softInteractTests.ObjectsAreRecordedWithTheirName },
+  { name = "SoftInteract records the same object once", run = softInteractTests.TheSameObjectIsRecordedOnce },
+  { name = "SoftInteract records an object again after another one", run = softInteractTests.AnObjectIsRecordedAgainAfterAnotherOne },
+  { name = "SoftInteract never records units and players", run = softInteractTests.UnitsAndPlayersAreNeverRecorded },
+  { name = "SoftInteract does not record the raw event", run = softInteractTests.TheRawEventIsNotRecorded },
+  { name = "SoftInteract skips secret values", run = softInteractTests.SecretValuesAreSkipped },
+  { name = "SoftInteract only reads the name of the same object", run = softInteractTests.TheNameIsOnlyReadFromTheSameObject },
+  { name = "SoftInteract redacts player names in names", run = softInteractTests.PlayerNamesInNamesAreRedacted },
+  { name = "SoftInteract adds a name that arrives late", run = softInteractTests.ANameThatArrivesLateIsAddedToTheEntry },
+  { name = "SoftInteract asks for a name until the tries are used up", run = softInteractTests.ANameIsAskedForUntilTheTriesAreUsedUp },
+  { name = "SoftInteract does not add a late name to another capture", run = softInteractTests.ALateNameIsNotAddedToAnotherCapture },
+  { name = "SoftInteract records nothing outside a capture", run = softInteractTests.NothingIsRecordedOutsideACapture },
   { name = "Loot names a looted object by its GUID", run = lootNameTests.LootedObjectIsNamed },
   { name = "Loot reads a looted object's name once", run = lootNameTests.LootedObjectIsNamedOnce },
   { name = "Loot names a looted object again in the next capture", run = lootNameTests.LootedObjectIsNamedAgainInTheNextCapture },

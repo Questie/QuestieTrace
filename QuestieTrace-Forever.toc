@@ -62,6 +62,7 @@ Modules/Trackers/QuestDialog.lua
 Modules/Trackers/UnitInteraction.lua
 Modules/Trackers/GameObject.lua
 Modules/Trackers/ObjectCast.lua
+Modules/Trackers/SoftInteract.lua
 Modules/Trackers/UnitState.lua
 Modules/Trackers/Tooltip.lua
 Modules/Trackers/GroupState.lua

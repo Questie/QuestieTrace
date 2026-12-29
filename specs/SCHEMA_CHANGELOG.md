@@ -15,6 +15,11 @@ Streams are listed with their exact names in [SCHEMA_SPEC.md](./SCHEMA_SPEC.md).
 
 Releases and their version: 9 = v1.0.0, v1.0.1 · 10 = v1.1.0, v1.1.1 · 11 = v1.2.0 · 12 = v1.3.0, v1.4.0 · 13 = v1.5.0, v1.6.0 · 14 = v1.6.1 · 15 = v1.7.0 · 16 = v1.8.0 to v1.9.1 · 17 = v1.9.2 · 18 = v1.10.0 to v1.12.0 · 19 = v1.13.0, v1.13.1 · 20 = v1.13.2 · 21 = v1.14.0. For later releases, `git show <tag>:QuestieTrace.lua` has the number, so this list does not have to be kept up to date.
 
+## 24
+
+- **Added** `SoftInteractObject`, the GUID and name of each world object the client offers the player to interact with (`PLAYER_SOFT_INTERACT_CHANGED`), on Forever. **Consumers**: the GUID has the object's ID, so this names objects that are only clicked, with no loot window and no GUID in their tooltip, and places them where the player stood. It only has entries when the player has the interact key on (`softTargetInteract` 2 or 3, in `GetCVar`): the CVar is 1 by default, so a session without entries does not mean that no object was near. An empty `name` is an object whose name the client did not give within about four seconds; the ID and the position are still good.
+- **Added** `softtargetinteract` to the recorded CVars of `GetCVar`. **Consumers**: sessions below 24 do not say whether the interact key was on.
+
 ## 23
 
 - **Added** `GetActiveLevel[index]` and `GetAvailableLevel[index]`, the quest level of each quest of a `QUEST_GREETING` list, as `{ questID, level }`, on clients that have the APIs and a quest ID for the index. **Consumers**: the quest log is the only other place a quest level is recorded outside the gossip lists (`C_GossipInfo.GetAvailableQuests` and `GetActiveQuests`, which carry `questLevel`), so a quest that is turned in without being accepted (the same NPC starts and finishes it) has no level without them. The quest ID is recorded with the level in the same sample, so no pairing with other streams is needed or safe: they only record changes. Sessions below 23 have none.
