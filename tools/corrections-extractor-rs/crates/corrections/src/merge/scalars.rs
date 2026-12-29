@@ -144,7 +144,18 @@ impl<T: Clone + Eq + Hash> ScalarSummary<T> {
     pub fn aggregate_newest(&self) -> IndexMap<i64, T> {
         self.entities
             .iter()
-            .map(|(&id, groups)| (id, newest_winner(groups.values().collect()).value.clone()))
+            .map(|(&id, groups)| (id, newest_winner(groups.values().collect(), false).value.clone()))
+            .collect()
+    }
+
+    /// Like [`Self::aggregate_newest`], but a value another value took over from does not win,
+    /// though sessions that still report it are the newest: the taking value first appeared later
+    /// and has [`NEWEST_MIN_SHARE_SINCE_FIRST`] of the sessions since. For a quest Blizzard moved to
+    /// another zone, where some clients keep reporting the old one.
+    pub fn aggregate_newest_taken_over(&self) -> IndexMap<i64, T> {
+        self.entities
+            .iter()
+            .map(|(&id, groups)| (id, newest_winner(groups.values().collect(), true).value.clone()))
             .collect()
     }
 
@@ -200,7 +211,7 @@ fn newest_name(all: Vec<&ScalarGroup<String>>) -> String {
     let best = all.iter().map(|group| group.timed_session_count).max().unwrap_or(0);
     let is_strong =
         |group: &ScalarGroup<String>| group.timed_session_count >= VARIANT_MIN_SESSIONS && group.timed_session_count as f64 >= best as f64 * VARIANT_MIN_SHARE;
-    let winner = newest_winner(all.clone());
+    let winner = newest_winner(all.clone(), false);
     if !is_strong(winner) {
         return winner.value.clone();
     }
@@ -359,10 +370,14 @@ fn sessions_from_day_on<T>(all: &[&ScalarGroup<T>]) -> Vec<(i32, u32)> {
     days
 }
 
+fn first_day<T>(group: &ScalarGroup<T>) -> Option<i32> {
+    group.session_days.first().map(|&(day, _)| day)
+}
+
 /// The share of the timed sessions since the group's first day that saw the group's value. The
 /// day of the first session counts whole, so sessions of that day before it count against it.
 fn share_since_first<T>(group: &ScalarGroup<T>, sessions_from_day_on: &[(i32, u32)]) -> f64 {
-    let Some(&(first_day, _)) = group.session_days.first() else {
+    let Some(first_day) = first_day(group) else {
         return 0.0;
     };
     let from_first_day = sessions_from_day_on
@@ -375,7 +390,7 @@ fn share_since_first<T>(group: &ScalarGroup<T>, sessions_from_day_on: &[(i32, u3
 /// Only values seen in [`NEWEST_MIN_SESSIONS`] sessions can win by being newest, and of those only
 /// the ones with [`NEWEST_MIN_SHARE`] of the best supported value's sessions or
 /// [`NEWEST_MIN_SHARE_SINCE_FIRST`] of the sessions since their first.
-fn newest_winner<T>(mut all: Vec<&ScalarGroup<T>>) -> &ScalarGroup<T> {
+fn newest_winner<T>(mut all: Vec<&ScalarGroup<T>>, taken_over: bool) -> &ScalarGroup<T> {
     let best = all.iter().map(|group| group.timed_session_count).max().unwrap_or(0);
     let from_day_on = std::cell::OnceCell::new();
     let mut candidates: Vec<&ScalarGroup<T>> = all
@@ -387,6 +402,15 @@ fn newest_winner<T>(mut all: Vec<&ScalarGroup<T>>) -> &ScalarGroup<T> {
                     || share_since_first(g, from_day_on.get_or_init(|| sessions_from_day_on(&all))) >= NEWEST_MIN_SHARE_SINCE_FIRST)
         })
         .collect();
+    if taken_over {
+        let from_day_on = from_day_on.get_or_init(|| sessions_from_day_on(&all));
+        let takers: Vec<&ScalarGroup<T>> = candidates
+            .iter()
+            .copied()
+            .filter(|g| share_since_first(g, from_day_on) >= NEWEST_MIN_SHARE_SINCE_FIRST)
+            .collect();
+        candidates.retain(|g| !takers.iter().any(|taker| first_day(taker) > first_day(g)));
+    }
     // Candidates were seen in timed sessions, so they all have a newest session time.
     candidates.sort_by(|a, b| newest_first(session_time(a), session_time(b)).then_with(|| default_order(a, b)));
     if let Some(winner) = candidates.first() {
@@ -526,6 +550,26 @@ mod tests {
         let mut sessions = repeated("Dungeon", 0..45, 50);
         sessions.push(("Outside", 45));
         assert_eq!(seen_on_days(&sessions).aggregate_newest()[&1], "Dungeon");
+    }
+
+    #[test]
+    fn should_let_a_value_win_that_took_over_though_the_old_one_is_still_reported_in_the_newest_sessions() {
+        let mut sessions = repeated("Dungeon", 0..40, 50);
+        sessions.extend(repeated("Dungeon", 40..46, 5));
+        sessions.extend(repeated("Outside", 40..46, 50));
+        sessions.push(("Dungeon", 46));
+        let summary = seen_on_days(&sessions);
+        assert_eq!(summary.aggregate_newest()[&1], "Dungeon");
+        assert_eq!(summary.aggregate_newest_taken_over()[&1], "Outside");
+    }
+
+    #[test]
+    fn should_decide_as_without_taking_over_when_no_value_first_appeared_later_and_dominates() {
+        let mut sessions = repeated("Corruptor's", 0..45, 50);
+        sessions.extend(repeated("Minion's", 0..45, 10));
+        sessions.push(("Minion's", 45));
+        let summary = seen_on_days(&sessions);
+        assert_eq!(summary.aggregate_newest_taken_over(), summary.aggregate_newest());
     }
 
     /// A quest revealing its objectives in stages: one, then two. The higher count wins once two
