@@ -601,8 +601,8 @@ pub fn finalize(mut acc: Accumulator, source_file_count: usize, generated_at: &s
     };
 
     // Blizzard moves quests to other zones (Loch Modan took over some of Dun Morogh's in November
-    // 2026): the newest zone wins.
-    let zone_or_sort = acc.zone_or_sort.aggregate_newest();
+    // 2026): the newest zone wins, also when clients still report the old one.
+    let zone_or_sort = acc.zone_or_sort.aggregate_newest_taken_over();
     // For the quests above the Classic maximum, the faction each session saw it as: their starters
     // and finishers are merged once per faction too, for the Dynamic Corrections. Quests known from
     // Classic already have their faction corrections in QuestieDB.
