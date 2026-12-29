@@ -239,6 +239,17 @@ items, and no unit other than the player. The name is sanitized, restricted (sec
 
 - `UNIT_SPELLCAST_SENT` *(private trigger, not recorded)*
 
+### SoftInteract tracker
+
+Records the GUID and name of the world object the client offers for interaction. Forever only.
+It only gets events when the player has the interact key on (`softTargetInteract` 2 or 3).
+
+Privacy: soft interact also targets NPCs and players, and the event's arguments are their GUIDs.
+The event is never recorded itself. Only `GameObject-` GUIDs are kept (`Core.ParseGUIDKind`), the name is only read
+while `UnitGUID("softinteract")` is that GUID, and it is sanitized. Restricted (secret) values are skipped.
+
+- `PLAYER_SOFT_INTERACT_CHANGED` *(private trigger, not recorded)*
+
 ### GroupState tracker
 
 Triggers `IsInGroup` and `GetNumGroupMembers` sampling.
