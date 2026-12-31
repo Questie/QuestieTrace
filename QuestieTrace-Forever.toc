@@ -1,6 +1,6 @@
 ## Interface: 16001
-## Title: QuestieTrace|cFF00FF00 v1.17.0|r
-## Version: 1.17.0
+## Title: QuestieTrace|cFF00FF00 v1.18.0|r
+## Version: 1.18.0
 ## Author: Logon/TheCrux(BreakBB)
 ## Notes: Data collection addon for Questie
 ## Notes-deDE: Datensammlungs-Addon für Questie
